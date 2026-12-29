@@ -798,6 +798,7 @@ def transcribe_audio(
     *,
     max_rms: float | None = None,
     speech_started: bool | None = None,
+    vad_chunks: int | None = None,
 ) -> str:
     """Transcribe WAV bytes via configurable failover chain with 429 cooldowns & silence gates."""
     if not isinstance(wav_bytes, (bytes, bytearray, memoryview)):
@@ -805,6 +806,18 @@ def transcribe_audio(
     wav_bytes = bytes(wav_bytes)
     effective_rms = max_rms if max_rms is not None else _wav_max_rms(wav_bytes)
     speech_flag = bool(speech_started) if speech_started is not None else False
+    no_vad_floor = max(float(_cfg.STT_MIN_RMS), 0.0020)
+    if (
+        not speech_flag
+        and vad_chunks == 0
+        and effective_rms is not None
+        and effective_rms < no_vad_floor
+    ):
+        log.info(
+            "[AUDIO] Skipped STT (no speech detected) | max_rms=%.4f vad_chunks=0 speech_started=False",
+            effective_rms,
+        )
+        return ""
     if effective_rms is not None and effective_rms <= float(_cfg.STT_MIN_RMS) and not speech_flag:
         log.info(
             "[AUDIO] Skipped STT (silent clip) | max_rms=%.4f stt_min_rms=%.4f speech_started=%s",
@@ -927,6 +940,9 @@ class AudioManager:
         self._on_wake_detect: Callable | None = None
         self._on_wake_complete: Callable | None = None
         self._on_wake_error: Callable[[Exception], None] | None = None
+        self._on_wake_trigger: Callable[[str, float], None] | None = None
+        self._wake_cooldown_until = 0.0
+        self._wake_cooldown_seconds = 2.0
         self._wake_active_token = None
         self._wake_capture: WakeCapture | None = None
         self._wake_phrase = "hey mivi"
@@ -948,6 +964,10 @@ class AudioManager:
         self._cap_active_wait = False
         self._cap_speech_started = False
         self._cap_start_time = 0.0
+        self._cap_settle_ms = 0
+        self._cap_settle_until = 0.0
+        self._cap_no_speech_start = 0.0
+        self._cap_exit_reason = ""
         self._cap_speech_start = 0.0
         self._cap_last_voice = 0.0
         self._last_capture_meta: dict[str, object] = {}
@@ -962,6 +982,9 @@ class AudioManager:
 
         # LIVE_MODE callback.
         self._live_cb: Callable[[np.ndarray], None] | None = None
+
+        # Lightweight secondary frame taps (e.g. voice memos / screen recording audio).
+        self._frame_taps: dict[str, Callable[[np.ndarray], None]] = {}
 
         # Calibration sample collector (reuses the single stream).
         self._cal_event: threading.Event | None = None
@@ -988,13 +1011,18 @@ class AudioManager:
         with self._lock:
             return self._cap_speech_started
 
-    def has_captured_audio(self, min_seconds: float = 0.35) -> bool:
-        """Return True whenever speech_started is set OR >= min_seconds of audio frames are buffered."""
-        min_samples = max(1, int(float(min_seconds) * self._sample_rate))
+    def has_captured_audio(self, min_non_silent_seconds: float = 0.15) -> bool:
+        """Return True ONLY if speech_started is True OR non-silent energy exceeds min_voice_rms."""
         with self._lock:
             if self._mode != AudioMode.CAPTURING:
                 return False
-            return bool(self._cap_speech_started or self._cap_buffered_samples >= min_samples)
+            if self._cap_speech_started:
+                return True
+            non_silent_s = self._cap_non_silent_samples / float(self._sample_rate)
+            return bool(
+                non_silent_s >= float(min_non_silent_seconds)
+                and self._cap_max_rms >= float(_cfg.MIN_VOICE_RMS)
+            )
 
     def capture_diagnostics(self) -> dict[str, object]:
         """Return a snapshot of capture state for hotkey diagnostics logging."""
@@ -1032,6 +1060,26 @@ class AudioManager:
             self._cap_speech_started = False
             self._cap_speech_start = 0.0
             self._cap_last_voice = 0.0
+            self._cap_settle_ms = 0
+            self._cap_settle_until = 0.0
+            self._cap_no_speech_start = 0.0
+            self._cap_exit_reason = ""
+
+    def clear_capture_events(self) -> None:
+        """Clear stale abort/force-commit flags before starting a fresh listen session."""
+        self._force_abort.clear()
+        self._force_commit.clear()
+
+    def last_exit_reason(self) -> str:
+        with self._lock:
+            return self._cap_exit_reason
+
+    def _drain_wake_queue(self) -> None:
+        while True:
+            try:
+                self._wake_queue.get_nowait()
+            except queue.Empty:
+                break
 
     def last_capture_meta(self) -> dict[str, object]:
         with self._lock:
@@ -1049,10 +1097,18 @@ class AudioManager:
             self._speech_gate = SpeechGate()
         return self._speech_gate
 
-    def configure_wake(self, on_detect, on_complete, on_error) -> None:
+    def configure_wake(
+        self,
+        on_detect,
+        on_complete=None,
+        on_error=None,
+        *,
+        on_wake_trigger=None,
+    ) -> None:
         self._on_wake_detect = on_detect
         self._on_wake_complete = on_complete
         self._on_wake_error = on_error
+        self._on_wake_trigger = on_wake_trigger
 
     def start(self) -> None:
         """Open the single persistent microphone stream and health monitor."""
@@ -1201,12 +1257,15 @@ class AudioManager:
         mode: str,
         *,
         active_wait: bool = False,
+        flush_preroll: bool = False,
+        settle_ms: int = 0,
         barge_cb: Callable[[], None] | None = None,
         live_cb: Callable[[np.ndarray], None] | None = None,
     ) -> None:
         """Switch mic routing atomically without closing/reopening the InputStream."""
         if mode == AudioMode.CAPTURING:
             self._get_gate().reset()
+        settle_clamped = max(0, int(settle_ms))
         with self._lock:
             prev_mode = self._mode
             self._mode = mode
@@ -1218,12 +1277,18 @@ class AudioManager:
                 self._wake_buf = np.empty((0,), dtype=np.int16)
                 self._wake_active_token = None
                 self._wake_capture = None
+                self._drain_wake_queue()
             elif mode == AudioMode.CAPTURING:
+                now = time.monotonic()
                 self._force_commit.clear()
                 self._force_abort.clear()
                 self._cap_active_wait = bool(active_wait)
                 self._cap_speech_started = not bool(active_wait)
-                self._cap_start_time = time.monotonic()
+                self._cap_start_time = now
+                self._cap_settle_ms = settle_clamped
+                self._cap_settle_until = now + (settle_clamped / 1000.0)
+                self._cap_no_speech_start = self._cap_settle_until
+                self._cap_exit_reason = ""
                 self._cap_speech_start = 0.0
                 self._cap_last_voice = 0.0
                 self._cap_buffered_samples = 0
@@ -1233,10 +1298,14 @@ class AudioManager:
                 self._cap_peak = 0.0
                 self._cap_max_rms = 0.0
                 self._cap_max_vad_prob = None
-                self._cap_last_log_at = self._cap_start_time
+                self._cap_last_log_at = now
                 self._cap_raw_chunks = []
                 self._cap_raw_samples = 0
-                if active_wait:
+                if flush_preroll:
+                    self._preroll.clear()
+                    self._preroll_samples = 0
+                    self._cap_chunks = []
+                elif active_wait:
                     self._cap_chunks = []
                 else:
                     self._cap_chunks = list(self._preroll)
@@ -1250,8 +1319,18 @@ class AudioManager:
             elif mode == AudioMode.PAUSED:
                 self._barge_cb = None
                 self._live_cb = None
-        if prev_mode != mode:
-            log.info("[AUDIO] Mode %s -> %s (device_index=%s)", prev_mode, mode, dev_idx)
+        if prev_mode != mode or mode == AudioMode.CAPTURING:
+            if mode == AudioMode.CAPTURING:
+                log.info(
+                    "[AUDIO] Mode %s -> %s (device_index=%s flush_preroll=%s settle_ms=%d)",
+                    prev_mode,
+                    mode,
+                    dev_idx,
+                    bool(flush_preroll),
+                    settle_clamped,
+                )
+            else:
+                log.info("[AUDIO] Mode %s -> %s (device_index=%s)", prev_mode, mode, dev_idx)
 
     def calibrate(self, duration: float = AMBIENT_CALIBRATE_STARTUP_SECONDS) -> float:
         """Measure ambient room RMS on the active persistent stream (no duplicate stream)."""
@@ -1277,6 +1356,23 @@ class AudioManager:
         floor = set_ambient_rms(ambient)
         log.info("[AUDIO] Calibrated ambient=%.4f, proximity_floor=%.4f", ambient, floor)
         return floor
+
+    def add_frame_tap(self, name: str, callback: Callable[[np.ndarray], None]) -> None:
+        """Attach a non-blocking secondary audio tap piggybacking on the shared 16 kHz stream."""
+        key = str(name or "").strip()
+        if not key or not callable(callback):
+            return
+        with self._lock:
+            self._frame_taps[key] = callback
+        log.info("[AUDIO] Frame tap added: %s", key)
+
+    def remove_frame_tap(self, name: str) -> None:
+        """Detach a secondary audio tap cleanly without disturbing the main stream."""
+        key = str(name or "").strip()
+        with self._lock:
+            removed = self._frame_taps.pop(key, None)
+        if removed is not None:
+            log.info("[AUDIO] Frame tap removed: %s", key)
 
     def notify_tts_started(self) -> None:
         """Restart the 400ms BARGE_IN grace window right when TTS audio begins playing."""
@@ -1315,12 +1411,29 @@ class AudioManager:
 
         with self._lock:
             self._last_frame_at = now
+            taps = list(self._frame_taps.values()) if self._frame_taps else []
             # Collect calibration samples seamlessly if requested.
             if self._cal_event is not None:
                 self._cal_samples.append(rms)
                 if len(self._cal_samples) >= self._cal_target:
                     self._cal_event.set()
 
+            # Discard residual wake-word tail during post-wake settle drain before touching preroll or VAD.
+            if self._mode == AudioMode.CAPTURING and now < self._cap_settle_until:
+                skip_main = True
+            else:
+                skip_main = False
+
+        if taps:
+            for tap_cb in taps:
+                try:
+                    tap_cb(chunk)
+                except Exception:
+                    pass
+        if skip_main:
+            return
+
+        with self._lock:
             # Maintain 0.3s rolling pre-roll ring buffer across active modes.
             max_samples = round(PRE_ROLL_SECONDS * self._sample_rate)
             self._preroll.append(chunk)
@@ -1348,12 +1461,13 @@ class AudioManager:
                 else:
                     self._barge_loud_count = 0
             elif mode == AudioMode.IDLE_WAKE:
-                from config import WAKEWORD_FRAME_SAMPLES
+                if now >= self._wake_cooldown_until:
+                    from config import WAKEWORD_FRAME_SAMPLES
 
-                self._wake_buf = np.concatenate((self._wake_buf, chunk)) if self._wake_buf.size else chunk
-                while self._wake_buf.size >= WAKEWORD_FRAME_SAMPLES:
-                    wake_frames.append(self._wake_buf[:WAKEWORD_FRAME_SAMPLES].copy())
-                    self._wake_buf = self._wake_buf[WAKEWORD_FRAME_SAMPLES:].copy()
+                    self._wake_buf = np.concatenate((self._wake_buf, chunk)) if self._wake_buf.size else chunk
+                    while self._wake_buf.size >= WAKEWORD_FRAME_SAMPLES:
+                        wake_frames.append(self._wake_buf[:WAKEWORD_FRAME_SAMPLES].copy())
+                        self._wake_buf = self._wake_buf[WAKEWORD_FRAME_SAMPLES:].copy()
             elif mode == AudioMode.CAPTURING:
                 self._level = norm_level
 
@@ -1489,6 +1603,13 @@ class AudioManager:
             if capturing:
                 self._mode = AudioMode.PAUSED
             self._level = 0.0
+        no_vad_floor = max(float(_cfg.STT_MIN_RMS), 0.0020)
+        if not speech_started and vad_chunks == 0 and max_rms < no_vad_floor:
+            log.info(
+                "[AUDIO] Skipped STT (no speech detected) | max_rms=%.4f vad_chunks=0 speech_started=False",
+                max_rms,
+            )
+            return None
         if max_rms <= float(_cfg.STT_MIN_RMS) and not speech_started:
             log.info(
                 "[AUDIO] Skipped STT (silent clip) | max_rms=%.4f stt_min_rms=%.4f speech_started=%s",
@@ -1530,6 +1651,7 @@ class AudioManager:
             max_rms = self._cap_max_rms
             max_vad = self._cap_max_vad_prob
             dev_idx = self._device_index
+            self._cap_exit_reason = "abort_event"
             self._cap_chunks = []
             self._cap_raw_chunks = []
             self._cap_raw_samples = 0
@@ -1561,27 +1683,42 @@ class AudioManager:
         max_listen = max(0.5, float(_cfg.MAX_LISTEN_SECONDS))
         while not cancel_event.wait(0.025):
             if self._force_abort.is_set():
+                with self._lock:
+                    self._cap_exit_reason = "abort_event"
+                log.info("[AUDIO] Capture wait ended: abort_event")
                 return False
             if self._force_commit.is_set():
+                with self._lock:
+                    self._cap_exit_reason = "force_commit"
                 return True
             with self._lock:
                 if self._mode != AudioMode.CAPTURING:
+                    self._cap_exit_reason = "mode_changed"
+                    log.info("[AUDIO] Capture wait ended: mode_changed (%s)", self._mode)
                     return False
                 started = self._cap_start_time
+                settle_ms = self._cap_settle_ms
+                no_speech_start = self._cap_no_speech_start
                 last_voice = self._cap_last_voice
                 speech_started = self._cap_speech_started
                 max_vad = self._cap_max_vad_prob
             now = time.monotonic()
             elapsed = now - started
+            no_speech_base = no_speech_start if settle_ms > 0 else started
+            elapsed_no_speech = max(0.0, now - no_speech_base)
             # Absolute wall-clock ceiling measured from capture start regardless of speech_started.
             if elapsed >= max_listen:
                 if speech_started:
+                    with self._lock:
+                        self._cap_exit_reason = "max_listen_cap"
                     log.info(
                         "[AUDIO] Max listen cap reached (%.1fs) | max_vad_prob=%s",
                         elapsed,
                         f"{max_vad:.3f}" if max_vad is not None else "none",
                     )
                     return True
+                with self._lock:
+                    self._cap_exit_reason = "max_listen_cap_no_speech"
                 log.info(
                     "[AUDIO] Max listen cap reached with no speech (%.1fs) | max_vad_prob=%s",
                     elapsed,
@@ -1589,19 +1726,27 @@ class AudioManager:
                 )
                 return False
             if speech_started and last_voice and now - last_voice >= float(_cfg.VAD_SILENCE_STOP_SECONDS):
+                with self._lock:
+                    self._cap_exit_reason = "silence_auto_submit"
                 log.info(
                     "[AUDIO] Silence auto-submit after %.2fs non-speech | max_vad_prob=%s",
                     now - last_voice,
                     f"{max_vad:.3f}" if max_vad is not None else "none",
                 )
                 return True
-            if not speech_started and elapsed >= no_speech_limit:
+            if not speech_started and elapsed_no_speech >= no_speech_limit:
+                with self._lock:
+                    self._cap_exit_reason = "no_speech_timeout"
                 log.info(
-                    "[AUDIO] No speech detected within %.1fs; aborting capture | max_vad_prob=%s",
+                    "[AUDIO] No speech detected within %.1fs (post_settle=%.2fs); aborting capture | max_vad_prob=%s",
                     no_speech_limit,
+                    elapsed_no_speech,
                     f"{max_vad:.3f}" if max_vad is not None else "none",
                 )
                 return False
+        with self._lock:
+            self._cap_exit_reason = "cancel_event"
+        log.info("[AUDIO] Capture wait ended: cancel_event")
         return False
 
     def stop_capture(self) -> bytes | None:
@@ -1637,6 +1782,7 @@ class AudioManager:
                 "peak": peak,
                 "vad_chunks": vad_chunks,
                 "max_vad_prob": max_vad,
+                "exit_reason": self._cap_exit_reason,
             }
             self._cap_chunks = []
             self._cap_raw_chunks = []
@@ -1651,7 +1797,20 @@ class AudioManager:
             self._level = 0.0
         if not capturing or (not committed and ((active_wait and not speech_started) or duration < MIN_RECORD_SECONDS)):
             return None
+        no_vad_floor = max(float(_cfg.STT_MIN_RMS), 0.0020)
+        if not speech_started and vad_chunks == 0 and max_rms < no_vad_floor:
+            with self._lock:
+                self._cap_exit_reason = "no_speech_detected"
+                self._last_capture_meta["exit_reason"] = "no_speech_detected"
+            log.info(
+                "[AUDIO] Skipped STT (no speech detected) | max_rms=%.4f vad_chunks=0 speech_started=False",
+                max_rms,
+            )
+            return None
         if max_rms <= float(_cfg.STT_MIN_RMS) and not speech_started:
+            with self._lock:
+                self._cap_exit_reason = "silent_clip"
+                self._last_capture_meta["exit_reason"] = "silent_clip"
             log.info(
                 "[AUDIO] Skipped STT (silent clip) | max_rms=%.4f stt_min_rms=%.4f speech_started=%s",
                 max_rms,
@@ -1670,6 +1829,42 @@ class AudioManager:
             speech_started,
         )
         return self._encode_wav_chunks(chunks, save_debug=True, peak=peak, max_rms=max_rms)
+
+    def _handle_wake_prediction(
+        self, model, frame: np.ndarray, *, threshold: float, now: float | None = None
+    ) -> bool:
+        """Evaluate one 1280-sample frame on the unified async wake handoff path."""
+        cur = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if self._mode != AudioMode.IDLE_WAKE or cur < self._wake_cooldown_until:
+                if hasattr(model, "reset"):
+                    model.reset()
+                return False
+        scores = model.predict(frame.reshape(-1))
+        top_score = float(max(scores.values(), default=0.0))
+        if top_score <= float(threshold):
+            return False
+        if hasattr(model, "reset"):
+            model.reset()
+        with self._lock:
+            self._wake_cooldown_until = cur + self._wake_cooldown_seconds
+            self._wake_buf = np.empty((0,), dtype=np.int16)
+            self._drain_wake_queue()
+            phrase = self._wake_phrase
+            cb = self._on_wake_trigger
+        log.info(
+            "[WAKE] Detected '%s' (score=%.2f) -> resetting wake buffer & dispatching start_active_listen",
+            phrase,
+            top_score,
+        )
+        if cb is not None:
+            threading.Thread(
+                target=cb,
+                args=(phrase, top_score),
+                name="MiviWakeDispatch",
+                daemon=True,
+            ).start()
+        return True
 
     def _wake_worker(self) -> None:
         try:
@@ -1697,7 +1892,12 @@ class AudioManager:
                 if self.mode != AudioMode.IDLE_WAKE:
                     self._wake_capture = None
                     self._wake_active_token = None
+                    with self._lock:
+                        self._wake_buf = np.empty((0,), dtype=np.int16)
                     model.reset()
+                    continue
+                if self._on_wake_trigger is not None:
+                    self._handle_wake_prediction(model, frame, threshold=WAKEWORD_THRESHOLD)
                     continue
                 if self._wake_capture is not None:
                     if self._wake_capture.feed(frame):
@@ -2093,8 +2293,21 @@ class BargeInListener:
             on_barge_in()
 
 
+_elevenlabs_lock = threading.Lock()
+_elevenlabs_disabled_session = False
+_elevenlabs_cooldown_until = 0.0
+
+
+def reset_tts_circuit_breaker() -> None:
+    """Reset the ElevenLabs per-session circuit breaker and cooldown (for tests)."""
+    global _elevenlabs_disabled_session, _elevenlabs_cooldown_until
+    with _elevenlabs_lock:
+        _elevenlabs_disabled_session = False
+        _elevenlabs_cooldown_until = 0.0
+
+
 class TTSPlayer:
-    """Synthesizes replies with edge-tts, or opt-in ElevenLabs."""
+    """Synthesizes replies with edge-tts, or opt-in ElevenLabs with circuit breaker."""
 
     def __init__(self) -> None:
         self._mixer_lock = threading.Lock()
@@ -2138,8 +2351,12 @@ class TTSPlayer:
         return self._stop_event.is_set() or (cancel_event is not None and cancel_event.is_set())
 
     def _synthesize_elevenlabs(self, text: str) -> bytes | None:
+        global _elevenlabs_disabled_session, _elevenlabs_cooldown_until
         if not is_configured_key(ELEVENLABS_API_KEY):
             return None
+        with _elevenlabs_lock:
+            if _elevenlabs_disabled_session or time.monotonic() < _elevenlabs_cooldown_until:
+                return None
 
         voice_id = (
             ELEVENLABS_VOICE_ID
@@ -2165,7 +2382,27 @@ class TTSPlayer:
             if resp.status_code == 200 and resp.content:
                 log.info("[AUDIO] TTS synthesized via ElevenLabs")
                 return resp.content
+            if resp.status_code in (401, 402):
+                with _elevenlabs_lock:
+                    already = _elevenlabs_disabled_session
+                    _elevenlabs_disabled_session = True
+                if not already:
+                    log.warning(
+                        "[AUDIO] ElevenLabs disabled for session (HTTP %s quota/billing) — using edge-tts",
+                        resp.status_code,
+                    )
+                return None
+            if resp.status_code == 429:
+                with _elevenlabs_lock:
+                    _elevenlabs_cooldown_until = time.monotonic() + 900.0
+                log.warning("[AUDIO] ElevenLabs HTTP 429 — 15m cooldown, using edge-tts")
+                return None
             log.warning("[AUDIO] ElevenLabs failed (HTTP %s) — falling back to edge-tts", resp.status_code)
+            return None
+        except requests.Timeout:
+            with _elevenlabs_lock:
+                _elevenlabs_cooldown_until = time.monotonic() + 900.0
+            log.warning("[AUDIO] ElevenLabs timeout — 15m cooldown, using edge-tts")
             return None
         except Exception as exc:
             log.warning("[AUDIO] ElevenLabs error (%s) — falling back to edge-tts", exc)
@@ -2240,7 +2477,7 @@ class TTSPlayer:
                     busy = pygame.mixer.get_init() and pygame.mixer.music.get_busy()
                 if not busy:
                     break
-                time.sleep(0.04)
+                time.sleep(0.03)
         except Exception as exc:
             log.error("[AUDIO] TTS playback error: %s", exc)
         finally:

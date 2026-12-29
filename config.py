@@ -23,9 +23,10 @@ CONFIG_FILE = BASE_DIR / "config.yaml"
 CONFIG_EXAMPLE_FILE = BASE_DIR / "config.example.yaml"
 
 _DEFAULT_WHISPER_PROMPT = (
-    "Open Chrome, close tab, switch tab, VS Code, YouTube, Spotify, Notepad, "
-    "Explorer, Downloads, Desktop, minimize, maximize, snap left, snap right, "
-    "arrange windows, take screenshot, paste screenshot, organize folder, "
+    "Open Chrome, close tab, switch tab, what tabs are open, which tabs are open, "
+    "switch window, switch to Chrome, scroll to the bottom, paste screenshot, "
+    "VS Code, YouTube, Spotify, Notepad, Explorer, Downloads, Desktop, minimize, "
+    "maximize, snap left, snap right, arrange windows, take screenshot, organize folder, "
     "save note, lock screen, sleep, standby, exit."
 )
 
@@ -141,6 +142,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "bridge_port": 17373,
         "use_separate_cdp_profile": False,
     },
+    "capture": {
+        "recordings_dir": "notes/recordings",
+        "default_fps": 30,
+        "prefer_hardware_encoder": True,
+        "auto_dnd_on_record": False,
+    },
     "plugins": {
         "core_os": True,
         "browser": True,
@@ -175,6 +182,22 @@ APP_FALLBACK_URLS: dict[str, str] = {
     "codex": "https://chatgpt.com/codex",
     "spotify": "https://open.spotify.com/",
     "youtube": "https://www.youtube.com/",
+}
+
+SITE_URLS: dict[str, str] = {
+    "youtube": "https://www.youtube.com/",
+    "gmail": "https://mail.google.com/",
+    "github": "https://github.com/",
+    "gemini": "https://gemini.google.com/",
+    "chatgpt": "https://chatgpt.com/",
+    "whatsapp": "https://web.whatsapp.com/",
+    "google": "https://www.google.com/",
+    "reddit": "https://www.reddit.com/",
+    "x": "https://x.com/",
+    "twitter": "https://x.com/",
+    "linkedin": "https://www.linkedin.com/",
+    "cloudflare": "https://dash.cloudflare.com/",
+    "supabase": "https://supabase.com/dashboard",
 }
 
 # Workspace layouts now live in macros.yaml; kept empty by default for backwards compatibility.
@@ -258,6 +281,10 @@ NOTES_DIR = BASE_DIR / "notes"
 JOURNAL_DIR = NOTES_DIR / "journal"
 LISTS_DIR = NOTES_DIR / "lists"
 WA_PROFILE_DIR = NOTES_DIR / "wa_profile"
+RECORDINGS_DIR = NOTES_DIR / "recordings"
+CAPTURE_DEFAULT_FPS = 30
+CAPTURE_PREFER_HW_ENCODER = True
+CAPTURE_AUTO_DND_ON_RECORD = False
 SNIPPETS_FILE = BASE_DIR / "snippets.json"
 STT_LANGUAGE = "en"
 RECORDING_TAIL_SECONDS = 0.2
@@ -410,6 +437,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     global VISION_MAX_WIDTH, VISION_JPEG_QUALITY, VISION_TIMEOUT_SECONDS
     global GROQ_VISION_MODEL, OPENROUTER_VISION_MODEL, OPENROUTER_VISION_BACKUP_MODEL, GEMINI_VISION_MODEL
     global BROWSER_BRIDGE_PORT, USE_SEPARATE_CDP_PROFILE
+    global RECORDINGS_DIR, CAPTURE_DEFAULT_FPS, CAPTURE_PREFER_HW_ENCODER, CAPTURE_AUTO_DND_ON_RECORD
 
     cfg = load_yaml_config(config_path=config_path)
     RAW_CONFIG.clear()
@@ -420,10 +448,17 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     models = cfg.get("models") or {}
     paths = cfg.get("paths") or {}
     browser = cfg.get("browser") or {}
+    capture = cfg.get("capture") or {}
     plugins = cfg.get("plugins") or {}
 
     BROWSER_BRIDGE_PORT = int(browser.get("bridge_port", 17373))
     USE_SEPARATE_CDP_PROFILE = bool(browser.get("use_separate_cdp_profile", False))
+    try:
+        CAPTURE_DEFAULT_FPS = max(5, min(60, int(capture.get("default_fps", 30))))
+    except (TypeError, ValueError):
+        CAPTURE_DEFAULT_FPS = 30
+    CAPTURE_PREFER_HW_ENCODER = bool(capture.get("prefer_hardware_encoder", True))
+    CAPTURE_AUTO_DND_ON_RECORD = bool(capture.get("auto_dnd_on_record", False))
 
     PTT_HOTKEY = str(hotkeys.get("ptt_toggle") or "f8").strip().lower()
     KILL_HOTKEY = str(hotkeys.get("kill") or "ctrl+shift+m").strip().lower()
@@ -447,6 +482,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     JOURNAL_DIR = NOTES_DIR / "journal"
     LISTS_DIR = NOTES_DIR / "lists"
     WA_PROFILE_DIR = NOTES_DIR / "wa_profile"
+    RECORDINGS_DIR = _resolve_path(capture.get("recordings_dir") or "notes/recordings", NOTES_DIR / "recordings")
 
     raw_dirs = paths.get("allowed_dirs")
     ALLOWED_DIRS[:] = _build_allowed_dirs(

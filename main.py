@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import atexit
 import os
 import re
 import signal
@@ -132,6 +133,25 @@ def _expand_domains_for_retry(transcript: str) -> list[str]:
     return extras
 
 
+_DESTRUCTIVE_QUESTION_TOOLS: frozenset[str] = frozenset({
+    "close_app", "force_kill_app", "trash_file",
+})
+_INTERROGATIVE_HINT_RE = re.compile(r"\b(?:are open|is open|what|which)\b", re.IGNORECASE)
+_DESTRUCTIVE_VERB_RE = re.compile(
+    r"\b(?:close|quit|exit|kill|delete|trash|remove|uninstall)\b", re.IGNORECASE
+)
+
+
+def is_interrogative_without_destructive_verb(text: str) -> bool:
+    """Block destructive tools when a question/status phrase has no close/delete verb."""
+    cleaned = (text or "").strip()
+    return bool(
+        cleaned
+        and _INTERROGATIVE_HINT_RE.search(cleaned)
+        and not _DESTRUCTIVE_VERB_RE.search(cleaned)
+    )
+
+
 def should_speak_reply(
     *,
     from_text: bool,
@@ -139,12 +159,13 @@ def should_speak_reply(
     has_failure: bool = False,
     is_confirmation: bool = False,
 ) -> bool:
-    """Gate TTS playback so silent-text and untrusted turns do not leak unwanted audio."""
+    """Gate TTS on silent-text mode only; keep voice read-only queries audible.
+
+    ``untrusted`` still enforces code-level write/send/delete confirmation guardrails.
+    """
+    del untrusted, has_failure, is_confirmation
     if from_text and bool(_cfg.SILENT_TEXT_REPLIES):
         return False
-    if untrusted and not is_confirmation:
-        return False
-    del has_failure
     return True
 
 
@@ -191,6 +212,8 @@ class MiviController:
         self._f8_held = False
         self._f8_lock = threading.Lock()
         self._last_f8_press_at = 0.0
+        self._last_wake_start_at = 0.0
+        self._wake_cooldown_seconds = 1.5
         self._sleep_after_this_turn = False
         self._committed_session_id: int | None = None
         self._active_mode = False
@@ -234,6 +257,7 @@ class MiviController:
         self._pill.cancel_clicked.connect(self._handle_cancel_button)
         self._pill.text_command_submitted.connect(self._on_text_command)
         self._pill.reload_config_requested.connect(self.reload_config_and_macros)
+        self._pill.stop_recording_requested.connect(self._stop_active_recording)
         self._pill.set_wake_word_enabled(self._wake_enabled)
         self._pill.set_voice_engine(self._tts.use_elevenlabs)
         self._pill.set_live_mode_enabled(False)
@@ -265,8 +289,15 @@ class MiviController:
 
         # Single persistent microphone stream owned by AudioManager.
         self._audio_manager = AudioManager()
+        import capture_tools
+        capture_tools.set_audio_manager(self._audio_manager)
+        capture_tools.set_recording_indicator_callback(self._pill.recording_indicator_requested.emit)
+        atexit.register(capture_tools.shutdown_all_recordings)
         self._audio_manager.configure_wake(
-            self._on_wake_detect, self._on_wake_complete, self._on_wake_error
+            None,
+            None,
+            self._on_wake_error,
+            on_wake_trigger=self._on_wake_word,
         )
         self._audio_manager.start()
 
@@ -326,6 +357,11 @@ class MiviController:
         self._clipboard.stop()
         self._battery.stop()
         reminders.stop()
+        try:
+            import capture_tools
+            capture_tools.shutdown_all_recordings()
+        except Exception:
+            pass
         try:
             import chrome_bridge
             chrome_bridge.stop_bridge()
@@ -563,6 +599,17 @@ class MiviController:
         with self._lock:
             self._provider = provider
 
+    def _stop_active_recording(self) -> None:
+        def run() -> None:
+            import capture_tools
+            res = capture_tools.stop_active_recording()
+            ok = bool(res.get("ok"))
+            msg = str(res.get("status") or res.get("reason") or "Stopped recording.")
+            self._pill.state_changed.emit("action" if ok else "error", "", msg)
+            self._pill.collapse_requested.emit(2600)
+
+        threading.Thread(target=run, name="MiviStopRec", daemon=True).start()
+
     def _quick_screenshot(self) -> None:
         def capture() -> None:
             ok, status = take_screenshot()
@@ -640,26 +687,109 @@ class MiviController:
             daemon=True,
         ).start()
 
-    def _start_active_listen(self, reset_timer: bool = True) -> None:
+    def _on_wake_word(self, phrase: str = "", score: float = 0.0) -> None:
+        del phrase, score
+        # Always dispatch outside any audio callback or wake worker thread.
+        threading.Thread(
+            target=self.start_active_listen,
+            kwargs={"source": "wake_word", "reset_timer": True},
+            name="MiviWakeStart",
+            daemon=True,
+        ).start()
+
+    def start_active_listen(self, source: str = "f8", reset_timer: bool = True) -> bool:
+        """Unified thread-safe session entry point for both F8 and wake-word activation."""
+        src = (source or "f8").strip().lower()
+        is_wake = src == "wake_word"
+        now = time.monotonic()
         with self._lock:
-            if self._shutting_down:
-                return
-            preroll = self._wake.take_preroll()
+            if self._shutting_down or self._live_active:
+                return False
+            am = self._audio_manager
+            am_capturing = bool(am is not None and am.is_capturing)
+            if is_wake:
+                if not self._wake_enabled:
+                    log.info("[WAKE] Ignored wake trigger (wake disabled)")
+                    return False
+                if self._active_mode or self._busy or am_capturing:
+                    log.info(
+                        "[WAKE] Ignored duplicate wake trigger (active=%s busy=%s capturing=%s)",
+                        self._active_mode,
+                        self._busy,
+                        am_capturing,
+                    )
+                    return False
+                if (
+                    self._last_wake_start_at > 0.0
+                    and (now - self._last_wake_start_at) < self._wake_cooldown_seconds
+                ):
+                    log.info(
+                        "[WAKE] Ignored wake trigger within cooldown (%.2fs < %.2fs)",
+                        now - self._last_wake_start_at,
+                        self._wake_cooldown_seconds,
+                    )
+                    return False
+                self._last_wake_start_at = now
+            elif reset_timer and (self._active_mode or am_capturing):
+                log.info(
+                    "[HOTKEY] Ignored duplicate start_active_listen(source=%s) (active=%s capturing=%s)",
+                    src,
+                    self._active_mode,
+                    am_capturing,
+                )
+                return False
+
+            preroll = None if is_wake else self._wake.take_preroll()
             self._wake.pause()
             self._active_cancel.set()
+            self._sleep_after_this_turn = False
             self._active_mode = True
             if reset_timer:
-                self._active_deadline = time.monotonic() + ACTIVE_SESSION_SECONDS
+                self._active_deadline = now + ACTIVE_SESSION_SECONDS
             self._session_id += 1
             session_id = self._session_id
             cancel_event = self._active_cancel = threading.Event()
             ready = self._recording_ready = threading.Event()
             self._busy = True
+
+        flush_preroll = is_wake
+        settle_ms = 250 if is_wake else 0
+        if am is not None:
+            if hasattr(am, "clear_capture_events"):
+                am.clear_capture_events()
+            if hasattr(am, "reset_capture_diagnostics"):
+                am.reset_capture_diagnostics()
+
+        if is_wake:
+            log.info(
+                "[WAKE] start_active_listen(source=wake_word) | flushed_preroll=%s settle_ms=%d active=True",
+                flush_preroll,
+                settle_ms,
+            )
+        else:
+            log.info(
+                "[HOTKEY] start_active_listen(source=%s) | flushed_preroll=%s settle_ms=%d active=True reset_timer=%s",
+                src,
+                flush_preroll,
+                settle_ms,
+                reset_timer,
+            )
+
         threading.Thread(
             target=self._begin_listening,
             args=(session_id, cancel_event, ready, preroll, True, True),
+            kwargs={
+                "flush_preroll": flush_preroll,
+                "settle_ms": settle_ms,
+                "source": src,
+            },
             daemon=True,
         ).start()
+        return True
+
+    def _start_active_listen(self, reset_timer: bool = True) -> bool:
+        src = "f8" if reset_timer else "session_continue"
+        return self.start_active_listen(source=src, reset_timer=reset_timer)
 
     def _start_tap_listen(self) -> None:
         with self._lock:
@@ -1172,6 +1302,10 @@ class MiviController:
         preroll=None,
         tap: bool = False,
         active_wait: bool = False,
+        *,
+        flush_preroll: bool = False,
+        settle_ms: int = 0,
+        source: str = "f8",
     ) -> None:
         try:
             with self._audio_lock:
@@ -1179,7 +1313,12 @@ class MiviController:
                     return
                 self._tts.stop()
                 if self._audio_manager is not None:
-                    self._audio_manager.set_mode(AudioMode.CAPTURING, active_wait=active_wait)
+                    self._audio_manager.set_mode(
+                        AudioMode.CAPTURING,
+                        active_wait=active_wait,
+                        flush_preroll=flush_preroll,
+                        settle_ms=settle_ms,
+                    )
                 else:
                     self._barge_in.stop()
                     self._wake.pause(wait=True)
@@ -1196,6 +1335,7 @@ class MiviController:
                     threading.Thread(
                         target=self._finish_tap_listen,
                         args=(session_id, cancel_event, ready, active_wait),
+                        kwargs={"source": source},
                         daemon=True,
                     ).start()
         except Exception as exc:
@@ -1218,14 +1358,18 @@ class MiviController:
         cancel_event: threading.Event,
         ready: threading.Event,
         active_wait: bool = False,
+        *,
+        source: str = "f8",
     ) -> None:
         ready.wait()
         start_timeout = None
+        tag = "[WAKE]" if source == "wake_word" else "[AUDIO]"
         if active_wait:
             with self._lock:
                 remaining = self._active_deadline - time.monotonic()
             if remaining <= 0:
                 if not self._is_stale(session_id, cancel_event):
+                    log.info("%s Capture exited early (source=%s reason=active_deadline_expired)", tag, source)
                     if self._audio_manager is not None:
                         self._audio_manager.set_mode(AudioMode.PAUSED)
                     else:
@@ -1243,15 +1387,20 @@ class MiviController:
         if waiter.wait_for_silence(cancel_event, start_timeout=start_timeout) and not self._is_stale(
             session_id, cancel_event
         ):
+            reason = waiter.last_exit_reason() if hasattr(waiter, "last_exit_reason") else ""
+            if source == "wake_word":
+                log.info("[WAKE] Capture completed (source=%s reason=%s)", source, reason or "speech_ended")
             with self._lock:
                 already_committed = self._committed_session_id == session_id
             if not already_committed:
-                self._finish_listening_and_process(session_id, cancel_event, ready)
+                self._finish_listening_and_process(session_id, cancel_event, ready, source=source)
         elif not self._is_stale(session_id, cancel_event):
             with self._lock:
                 already_committed = self._committed_session_id == session_id
             if already_committed:
                 return
+            reason = waiter.last_exit_reason() if hasattr(waiter, "last_exit_reason") else ""
+            log.info("%s Capture exited early (source=%s reason=%s)", tag, source, reason or "no_speech_timeout")
             if self._audio_manager is not None:
                 self._audio_manager.set_mode(AudioMode.PAUSED)
             else:
@@ -1268,7 +1417,12 @@ class MiviController:
             self._finish_session(session_id)
 
     def _finish_listening_and_process(
-        self, session_id: int, cancel_event: threading.Event, ready: threading.Event
+        self,
+        session_id: int,
+        cancel_event: threading.Event,
+        ready: threading.Event,
+        *,
+        source: str = "f8",
     ) -> None:
         try:
             ready.wait()
@@ -1280,21 +1434,36 @@ class MiviController:
                     if self._audio_manager is not None
                     else self._recorder.stop()
                 )
-            self._process_audio(wav_bytes, session_id, cancel_event)
+            self._process_audio(wav_bytes, session_id, cancel_event, source=source)
         finally:
             self._finish_session(session_id)
 
-    def _process_audio(self, wav_bytes: bytes | None, session_id: int,
-                       cancel_event: threading.Event, wake_phrase: str = "") -> None:
+    def _process_audio(
+        self,
+        wav_bytes: bytes | None,
+        session_id: int,
+        cancel_event: threading.Event,
+        wake_phrase: str = "",
+        *,
+        source: str = "",
+    ) -> None:
         if self._is_stale(session_id, cancel_event):
             return
 
+        tag = "[WAKE]" if source == "wake_word" else "[AUDIO]"
         with self._lock:
             journal_capture = self._journal_pending == "recording"
             if journal_capture:
                 self._journal_pending = None
 
         if not wav_bytes:
+            meta = (
+                self._audio_manager.last_capture_meta()
+                if (self._audio_manager is not None and hasattr(self._audio_manager, "last_capture_meta"))
+                else {}
+            )
+            reason = (meta.get("exit_reason") if isinstance(meta, dict) else "") or "empty_wav"
+            log.info("%s Capture exited early (source=%s reason=%s)", tag, source or "default", reason)
             self._pill.state_changed.emit("idle", "", "")
             return
 
@@ -1311,6 +1480,7 @@ class MiviController:
                     wav_bytes,
                     max_rms=meta.get("max_rms"),
                     speech_started=meta.get("speech_started"),
+                    vad_chunks=meta.get("vad_chunks"),
                 )
             else:
                 transcript = transcribe_audio(wav_bytes)
@@ -1336,6 +1506,7 @@ class MiviController:
             return
 
         if not transcript:
+            log.info("%s Capture exited early (source=%s reason=empty_stt)", tag, source or "default")
             self._pill.emotion_requested.emit("confused", 1800)
             self._pill.state_changed.emit("action", "", "Didn't catch that")
             self._pill.collapse_requested.emit(1500)
@@ -1542,6 +1713,13 @@ class MiviController:
             tool_name = str(action.get("tool") or "")
             tool_args = action.get("args") or {}
             last_domain = TOOL_TO_DOMAIN.get(tool_name, last_domain)
+            if tool_name in _DESTRUCTIVE_QUESTION_TOOLS and is_interrogative_without_destructive_verb(transcript):
+                reason = f"Blocked '{tool_name}' on an interrogative phrase without a close/delete verb."
+                log.warning("[TOOL] %s -> FAIL (%s)", tool_name, reason)
+                failures.append(reason)
+                last_status = reason
+                self._pill.state_changed.emit("error", transcript, reason)
+                continue
             needs_confirm, confirm_reason = self._requires_pending_confirmation(
                 tool_name, tool_args, turn_saw_untrusted
             )
@@ -1653,7 +1831,8 @@ class MiviController:
                                               "uia_list_elements", "uia_find_element", "uia_click", "uia_fill_field",
                                               "click_dom_target", "get_page_summary_text",
                                               "list_chrome_profiles", "switch_chrome_profile",
-                                              "open_youtube_item", "play_youtube_index",
+                                              "open_youtube_item", "play_youtube_index", "youtube_control",
+                                              "screen_recorder", "voice_memo", "screen_utility",
                                               "read_and_summarize_file", "trash_file", "empty_recycle_bin",
                                               "gmail_list_unread", "gmail_read", "gmail_draft", "gmail_send",
                                               "cal_list_events", "cal_add_event", "telegram_send", "slack_send",
@@ -1682,8 +1861,6 @@ class MiviController:
             has_failure=bool(failures),
         ):
             self._speak_with_barge_in(spoken_reply, session_id, cancel_event, allow_barge_in=True)
-        elif turn_saw_untrusted and not skip_tts:
-            log.info("[AUDIO] TTS suppressed for untrusted-content turn (displayed visually).")
 
         if self._is_stale(session_id, cancel_event):
             return

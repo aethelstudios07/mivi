@@ -267,6 +267,224 @@ class AudioPipelineTests(unittest.TestCase):
         reopen_fn.assert_not_called()
         ctrl._audio_manager.set_mode.assert_called_with(audio_io.AudioMode.IDLE_WAKE)
 
+    def test_wake_trigger_clears_stale_events_resets_oww_and_enters_capturing(self) -> None:
+        with patch.object(main, "AudioRecorder"), patch.object(main, "TTSPlayer") as tts, \
+             patch.object(main, "MiviPill"), patch.object(main, "WakeWordListener"), \
+             patch.object(main, "BargeInListener"):
+            tts.return_value.muted = True
+            ctrl = main.MiviController(Mock())
+
+        gate = Mock()
+        gate.reset = Mock()
+        gate.is_speech.return_value = (False, 0.0)
+        am = audio_io.AudioManager(speech_gate=gate)
+        # Pollute stale abort/commit events, wake buffer, wake queue, and diagnostics.
+        am._force_abort.set()
+        am._force_commit.set()
+        am._wake_buf = np.full((640,), 500, dtype=np.int16)
+        am._wake_queue.put_nowait(np.full((1280,), 500, dtype=np.int16))
+        am._cap_frame_count = 42
+        am._cap_speech_started = True
+        am.set_mode(audio_io.AudioMode.IDLE_WAKE)
+        # Re-set stale events & queued frame right before wake fires.
+        am._force_abort.set()
+        am._force_commit.set()
+        am._wake_buf = np.full((640,), 500, dtype=np.int16)
+        am._wake_queue.put_nowait(np.full((1280,), 500, dtype=np.int16))
+
+        dispatched = threading.Event()
+        entered = threading.Event()
+
+        def trigger_handler(phrase: str, score: float) -> None:
+            self.assertEqual(phrase, "hey jarvis")
+            self.assertGreater(score, 0.5)
+            dispatched.set()
+            ctrl.start_active_listen(source="wake_word", reset_timer=True)
+            # Wait briefly for _begin_listening daemon thread to switch AudioManager mode.
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not am.is_capturing:
+                time.sleep(0.01)
+            entered.set()
+
+        am._wake_phrase = "hey jarvis"
+        am.configure_wake(None, None, None, on_wake_trigger=trigger_handler)
+        ctrl._audio_manager = am
+        ctrl._wake_enabled = True
+
+        fake_oww = Mock()
+        fake_oww.predict.return_value = {"hey_jarvis": 0.92}
+        fake_frame = np.full((1280,), 1000, dtype=np.int16)
+
+        with self.assertLogs("mivi", level="INFO") as cm:
+            fired = am._handle_wake_prediction(fake_oww, fake_frame, threshold=0.5, now=100.0)
+            self.assertTrue(fired)
+            self.assertTrue(dispatched.wait(2.0))
+            self.assertTrue(entered.wait(2.0))
+            # Let _begin_listening finish signaling pill state cleanly.
+            ctrl._recording_ready.wait(timeout=2.0)
+
+        fake_oww.reset.assert_called_once()
+        self.assertEqual(am._wake_buf.size, 0)
+        self.assertTrue(am._wake_queue.empty())
+        self.assertFalse(am._force_abort.is_set())
+        self.assertFalse(am._force_commit.is_set())
+        self.assertTrue(ctrl._active_mode)
+        self.assertFalse(ctrl._sleep_after_this_turn)
+        self.assertEqual(am.mode, audio_io.AudioMode.CAPTURING)
+        joined = "\n".join(cm.output)
+        self.assertIn("[WAKE] Detected 'hey jarvis' (score=0.92)", joined)
+        self.assertIn("[WAKE] start_active_listen(source=wake_word) | flushed_preroll=True settle_ms=250 active=True", joined)
+        am.abort_capture()
+
+    def test_wake_flushes_preroll_and_settle_tail_without_premature_submit(self) -> None:
+        old_ambient = audio_io.get_ambient_rms()
+        clock = [200.0]
+        try:
+            audio_io.set_ambient_rms(0.0002)
+            fake_vad = Mock()
+            fake_vad.probability.return_value = 0.95
+            gate = audio_io.SpeechGate(vad=fake_vad, threshold=0.55)
+            am = audio_io.AudioManager(speech_gate=gate)
+
+            # Seed pre-roll with loud residual "jarvis" audio.
+            loud_tail = np.full((512, 1), 4000, dtype=np.int16)
+            for _ in range(10):
+                am._preroll.append(loud_tail)
+                am._preroll_samples += loud_tail.size
+
+            with patch.object(audio_io.time, "monotonic", side_effect=lambda: clock[0]), \
+                 patch.object(config, "NO_SPEECH_TIMEOUT_SECONDS", 6.0), \
+                 patch.object(config, "MAX_LISTEN_SECONDS", 12.0), \
+                 patch.object(config, "VAD_SILENCE_STOP_SECONDS", 1.1):
+                am.set_mode(
+                    audio_io.AudioMode.CAPTURING,
+                    active_wait=True,
+                    flush_preroll=True,
+                    settle_ms=250,
+                )
+                self.assertEqual(len(am._preroll), 0)
+                self.assertEqual(am._preroll_samples, 0)
+
+                # Loud residual frames during the first 250ms MUST be discarded.
+                for t in (200.03, 200.10, 200.20, 200.24):
+                    clock[0] = t
+                    am._on_audio(loud_tail, 512, None, None)
+
+                fake_vad.probability.assert_not_called()
+                diag = am.capture_diagnostics()
+                self.assertEqual(diag["frames"], 0)
+                self.assertEqual(diag["vad_chunks"], 0)
+                self.assertFalse(diag["speech_started"])
+                self.assertEqual(len(am._preroll), 0)
+
+                # At t=206.20 (6.20s after wake start, but only 5.95s post-settle), timeout must NOT fire yet.
+                clock[0] = 206.20
+                cancel = threading.Event()
+                timer = threading.Timer(0.06, cancel.set)
+                timer.start()
+                try:
+                    self.assertFalse(am.wait_for_silence(cancel, start_timeout=60.0))
+                finally:
+                    timer.cancel()
+                self.assertEqual(am.last_exit_reason(), "cancel_event")
+
+                # At t=206.30 (6.05s post-settle), no_speech_timeout fires cleanly.
+                clock[0] = 206.30
+                self.assertFalse(am.wait_for_silence(threading.Event(), start_timeout=60.0))
+                self.assertEqual(am.last_exit_reason(), "no_speech_timeout")
+        finally:
+            audio_io.set_ambient_rms(old_ambient)
+
+    def test_wake_speech_after_1_5s_captures_and_auto_submits_after_silence(self) -> None:
+        old_ambient = audio_io.get_ambient_rms()
+        clock = [300.0]
+        try:
+            audio_io.set_ambient_rms(0.0002)
+            fake_vad = Mock()
+            gate = audio_io.SpeechGate(vad=fake_vad, threshold=0.55)
+            am = audio_io.AudioManager(speech_gate=gate)
+
+            with patch.object(audio_io.time, "monotonic", side_effect=lambda: clock[0]), \
+                 patch.object(config, "NO_SPEECH_TIMEOUT_SECONDS", 6.0), \
+                 patch.object(config, "MAX_LISTEN_SECONDS", 12.0), \
+                 patch.object(config, "VAD_SILENCE_STOP_SECONDS", 1.1):
+                am.set_mode(
+                    audio_io.AudioMode.CAPTURING,
+                    active_wait=True,
+                    flush_preroll=True,
+                    settle_ms=250,
+                )
+                # First 200ms loud wake tail ignored.
+                tail = np.full((512, 1), 3500, dtype=np.int16)
+                clock[0] = 300.10
+                am._on_audio(tail, 512, None, None)
+                self.assertFalse(am.has_speech)
+
+                # User begins speaking 1.5s after "hey jarvis".
+                fake_vad.probability.return_value = 0.93
+                voice = np.full((512, 1), 300, dtype=np.int16)
+                for i in range(10):
+                    clock[0] = 301.50 + i * 0.032
+                    am._on_audio(voice, 512, None, None)
+                self.assertTrue(am.has_speech)
+                self.assertTrue(am.has_captured_audio())
+
+                # 1.15s of trailing silence triggers clean silence_auto_submit.
+                fake_vad.probability.return_value = 0.05
+                quiet = np.full((512, 1), 10, dtype=np.int16)
+                clock[0] = 302.95
+                am._on_audio(quiet, 512, None, None)
+                self.assertTrue(am.wait_for_silence(threading.Event(), start_timeout=60.0))
+                self.assertEqual(am.last_exit_reason(), "silence_auto_submit")
+
+                with patch.object(audio_io.time, "sleep"):
+                    wav = am.stop_capture()
+                self.assertIsNotNone(wav)
+                self.assertTrue(wav.startswith(b"RIFF"))
+        finally:
+            audio_io.set_ambient_rms(old_ambient)
+
+    def test_double_wake_within_cooldown_ignored_and_does_not_abort_capture(self) -> None:
+        with patch.object(main, "AudioRecorder"), patch.object(main, "TTSPlayer") as tts, \
+             patch.object(main, "MiviPill"), patch.object(main, "WakeWordListener"), \
+             patch.object(main, "BargeInListener"):
+            tts.return_value.muted = True
+            ctrl = main.MiviController(Mock())
+
+        gate = Mock()
+        gate.reset = Mock()
+        gate.is_speech.return_value = (False, 0.0)
+        am = audio_io.AudioManager(speech_gate=gate)
+        am._wake_phrase = "hey jarvis"
+        trigger_calls: list[tuple[str, float]] = []
+        am.configure_wake(None, None, None, on_wake_trigger=lambda p, s: trigger_calls.append((p, s)))
+        am.set_mode(audio_io.AudioMode.IDLE_WAKE)
+        ctrl._audio_manager = am
+        ctrl._wake_enabled = True
+
+        fake_oww = Mock()
+        fake_oww.predict.return_value = {"hey_jarvis": 0.90}
+        frame = np.full((1280,), 1000, dtype=np.int16)
+
+        # First wake fires; controller starts active listen.
+        self.assertTrue(am._handle_wake_prediction(fake_oww, frame, threshold=0.5, now=500.0))
+        self.assertTrue(ctrl.start_active_listen(source="wake_word", reset_timer=True))
+        ctrl._recording_ready.wait(timeout=2.0)
+        first_sid = ctrl._session_id
+        self.assertEqual(am.mode, audio_io.AudioMode.CAPTURING)
+        self.assertTrue(ctrl._active_mode)
+
+        # Second wake inside cooldown is ignored at both AudioManager and MiviController layers.
+        self.assertFalse(am._handle_wake_prediction(fake_oww, frame, threshold=0.5, now=500.8))
+        self.assertFalse(ctrl.start_active_listen(source="wake_word", reset_timer=True))
+
+        # Active capture MUST remain uninterrupted with the exact same session_id.
+        self.assertEqual(ctrl._session_id, first_sid)
+        self.assertEqual(am.mode, audio_io.AudioMode.CAPTURING)
+        self.assertTrue(ctrl._active_mode)
+        self.assertFalse(am._force_abort.is_set())
+        am.abort_capture()
+
 
 if __name__ == "__main__":
     unittest.main()

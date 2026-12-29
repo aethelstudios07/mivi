@@ -263,7 +263,8 @@ def _unlock_and_focus_hwnd(hwnd: int) -> None:
 
 
 def _enum_visible_windows() -> list[tuple[int, str]]:
-    """Return [(hwnd, title)] for visible top-level windows (excluding Mivi)."""
+    """Return [(hwnd, title)] for visible, non-zero-size, top-level app windows (excluding Mivi)."""
+    import win32con
     import win32gui
 
     found: list[tuple[int, str]] = []
@@ -271,6 +272,15 @@ def _enum_visible_windows() -> list[tuple[int, str]]:
     def callback(hwnd, _extra):
         if not win32gui.IsWindowVisible(hwnd):
             return True
+        try:
+            ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+            if ex_style & win32con.WS_EX_TOOLWINDOW:
+                return True
+            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+            if (right - left) <= 0 or (bottom - top) <= 0:
+                return True
+        except Exception:
+            pass
         title = (win32gui.GetWindowText(hwnd) or "").strip()
         if not title or title.lower() == "mivi":
             return True
@@ -863,15 +873,167 @@ def take_screenshot(mode: str = "full", save: bool = True) -> tuple[bool, str]:
         return False, f"Couldn't capture screenshot: {exc}"
 
 
-def paste_screenshot(app: str | None = None, mode: str = "full", press_enter: bool = False,
-                     cancel_event: threading.Event | None = None) -> tuple[bool, str]:
-    """Capture the original view, optionally focus an app, and paste the image."""
+_WEB_CHAT_TARGETS: frozenset[str] = frozenset({
+    "gemini", "chatgpt", "codex", "claude", "whatsapp",
+})
+
+
+def _clipboard_has_image() -> bool:
+    try:
+        import pyperclipimg
+        from PIL import Image
+
+        img = pyperclipimg.paste()
+        ok = isinstance(img, Image.Image)
+        if ok:
+            img.close()
+        return ok
+    except Exception:
+        return False
+
+
+def _focus_web_composer(target_hint: str, is_chrome: bool) -> tuple[bool, str]:
+    """Focus a web chat composer via bridge.focus_input -> UIA -> Vision look_and_click."""
+    from logger_setup import get_logger
+
+    log = get_logger("tools")
+    # (a) Chrome Extension Bridge lightweight focus_input RPC.
+    try:
+        import chrome_bridge
+
+        if chrome_bridge.is_connected():
+            ok, res = chrome_bridge.focus_input(target=target_hint or None)
+            if ok:
+                log.info("[TOOL] Composer focused via chrome_bridge.focus_input (target=%r)", target_hint)
+                return True, "bridge"
+            log.info("[TOOL] chrome_bridge.focus_input missed (%s); trying UIA.", res)
+    except Exception as exc:
+        log.debug("[TOOL] chrome_bridge.focus_input error: %s", exc)
+
+    # (b) UIA composer fallback.
+    try:
+        import uia_tools
+
+        for cand in (
+            f"{target_hint} prompt" if target_hint else "",
+            f"Ask {target_hint.title()}" if target_hint else "",
+            "prompt",
+            "message",
+        ):
+            if not cand:
+                continue
+            found = uia_tools.uia_find_element(cand)
+            if found:
+                ok_c, _msg = uia_tools.uia_click(cand, confirmed=False)
+                if ok_c:
+                    log.info("[UIA] Composer focused via UIA (%r)", cand)
+                    return True, "uia"
+    except Exception as exc:
+        log.debug("[UIA] Composer focus error: %s", exc)
+
+    # (c) Vision look_and_click fallback.
+    if is_chrome or target_hint:
+        try:
+            import vision_tools
+
+            desc = f"the {target_hint} prompt input box" if target_hint else "the chat composer input box"
+            ok_v, msg_v = vision_tools.look_and_click(desc, confirmed=False)
+            if ok_v:
+                log.info("[VISION] Composer focused via look_and_click (%r)", desc)
+                return True, "vision"
+            return False, f"Couldn't focus composer: {msg_v}"
+        except Exception as exc:
+            return False, f"Couldn't focus composer: {exc}"
+    return False, "No composer target matched."
+
+
+def paste_screenshot(
+    app: str | None = None,
+    mode: str = "full",
+    press_enter: bool = False,
+    cancel_event: threading.Event | None = None,
+    *,
+    target: str | None = None,
+    reuse_clipboard: bool = True,
+) -> tuple[bool, str]:
+    """Reuse clipboard image by default (or capture fresh), focus composer if web chat, and paste."""
+    from logger_setup import get_logger
+
+    log = get_logger("tools")
     if cancel_event is not None and cancel_event.is_set():
         return False, "Canceled"
-    ok, status = take_screenshot(mode=mode, save=False)
-    if not ok:
-        return False, status
-    return _paste_clipboard_image(app, press_enter, cancel_event)
+
+    source_kind = "clipboard_reused"
+    if reuse_clipboard and _clipboard_has_image():
+        pass
+    else:
+        source_kind = "fresh_capture"
+        ok, status = take_screenshot(mode=mode, save=False)
+        if not ok:
+            return False, status
+
+    eff_target = str(target or app or "").strip().lower()
+    active = get_active_window_context()
+    fg_proc = str(active.get("process") or "").lower()
+    is_chrome = fg_proc == "chrome.exe"
+
+    # Focus the target app/window first if explicitly named.
+    focus_app = "chrome" if eff_target in _WEB_CHAT_TARGETS else (app or target)
+    if focus_app:
+        ok_f, status_f = switch_app(focus_app)
+        if not ok_f:
+            log.info(
+                "[TOOL] paste_screenshot | source=%s target=%r composer=False error=%s",
+                source_kind, eff_target, status_f,
+            )
+            return False, status_f
+        is_chrome = is_chrome or focus_app.lower() == "chrome"
+        if cancel_event is not None:
+            if cancel_event.wait(0.25):
+                return False, "Canceled"
+        else:
+            time.sleep(0.25)
+
+    composer_focused = False
+    composer_via = "none"
+    if eff_target in _WEB_CHAT_TARGETS or is_chrome:
+        composer_focused, composer_via = _focus_web_composer(eff_target, is_chrome)
+        if eff_target in _WEB_CHAT_TARGETS and not composer_focused:
+            log.info(
+                "[TOOL] paste_screenshot | source=%s target=%r composer=False via=%s",
+                source_kind, eff_target, composer_via,
+            )
+            return False, composer_via or f"Couldn't focus {eff_target} composer."
+        if composer_focused:
+            time.sleep(0.12)
+
+    fg_ok, fg_reason, fg_now = _verify_foreground_for_input(target_hint=eff_target or focus_app or "")
+    if not fg_ok:
+        log.warning(
+            "[TOOL] paste_screenshot blocked | source=%s target=%r fg=%r reason=%s",
+            source_kind, eff_target, fg_now.get("process", ""), fg_reason,
+        )
+        return False, fg_reason
+
+    log.info(
+        "[TOOL] paste_screenshot | source=%s target_win=%r composer_focused=%s via=%s",
+        source_kind,
+        str(fg_now.get("title") or fg_now.get("process") or "")[:60],
+        composer_focused,
+        composer_via,
+    )
+    try:
+        pyautogui.hotkey("ctrl", "v")
+        if press_enter:
+            time.sleep(0.12)
+            if cancel_event is not None and cancel_event.is_set():
+                return False, "Canceled before Enter"
+            pyautogui.press("enter")
+        return True, "Pasted"
+    except pyautogui.FailSafeException:
+        return False, "Action aborted (PyAutoGUI failsafe triggered)"
+    except Exception as exc:
+        return False, f"Couldn't paste screenshot: {exc}"
 
 
 def paste_last_screenshot(app: str | None = None, press_enter: bool = False,
@@ -1083,8 +1245,9 @@ def open_app(name: str) -> tuple[bool, str]:
         except OSError as exc:
             return False, f"Couldn't open {raw}: {exc}"
 
-    # 5. Final fallback: live Start Menu search
-    return native_apps.open_via_start_search(raw)
+    # Never auto-fallback to Start Menu search (prevents Bing/Edge hijacking).
+    reason = f"App '{raw}' not found."
+    return ToolResult(False, reason, verified=False, reason=reason, data={})
 
 
 def open_via_start_search(app_name: str) -> tuple[bool, str]:
@@ -1199,11 +1362,19 @@ def close_app(name: str) -> tuple[bool, str]:
         return False, f"Windows requires admin privileges to close {raw}."
     return False, f"No {raw} window or running process found."
 
+_GENERIC_FOCUS_TARGETS: frozenset[str] = frozenset({
+    "window", "app", "this", "that", "it", "the window", "this window", "active window",
+})
+
+
 def focus_window(name: str) -> tuple[bool, str]:
-    """Reliably focus a matching visible window on Windows 11 and verify focus."""
+    """Reliably focus a matching visible top-level app window on Windows 11 and verify focus."""
+    raw_l = re.sub(r"\s+", " ", (name or "").strip().lower())
+    if not raw_l or raw_l in _GENERIC_FOCUS_TARGETS:
+        return False, "Which app should I focus?"
     app_key = _canonical_app_name(name)
-    if not app_key:
-        return False, "No app name specified."
+    if not app_key or app_key in _GENERIC_FOCUS_TARGETS:
+        return False, "Which app should I focus?"
 
     if os.name == "nt":
         try:
@@ -1213,11 +1384,17 @@ def focus_window(name: str) -> tuple[bool, str]:
             if best is not None:
                 hwnd, title = best
                 _unlock_and_focus_hwnd(hwnd)
-                time.sleep(0.4)
+                time.sleep(0.25)
                 fg_hwnd = win32gui.GetForegroundWindow()
+                if fg_hwnd != hwnd:
+                    # Retry AttachThreadInput focus unlock once if Windows blocked foreground switch.
+                    _unlock_and_focus_hwnd(hwnd)
+                    time.sleep(0.25)
+                    fg_hwnd = win32gui.GetForegroundWindow()
                 fg_title = (win32gui.GetWindowText(fg_hwnd) or "").strip() if fg_hwnd else ""
                 if fg_hwnd == hwnd or _title_matches_target(fg_title, app_key):
-                    return True, f"Done — switched to {title}."
+                    label = app_key.title() if len(app_key) <= 14 else title[:24]
+                    return True, f"Switched to {label}"
                 return False, f"Tried to switch to {title}, but {fg_title or 'another window'} is still focused."
         except ImportError:
             pass
@@ -1243,11 +1420,32 @@ def switch_app(name: str) -> tuple[bool, str]:
 def open_url(url: str) -> tuple[bool, str]:
     try:
         clean_url = _sanitize_url(url)
-        webbrowser.open(clean_url, new=2)
         host = urlparse(clean_url).netloc
-        return True, f"Opening {host}..."
+        # Prefer Chrome Extension Bridge on the user's real Chrome profile (never Start Menu).
+        try:
+            import chrome_bridge
+
+            if chrome_bridge.is_connected():
+                ok_b, res_b = chrome_bridge.new_tab(clean_url)
+                if ok_b:
+                    chrome_wins = _find_matching_windows("chrome")
+                    if chrome_wins:
+                        try:
+                            _force_foreground(chrome_wins[0])
+                        except Exception:
+                            pass
+                    return ToolResult(
+                        True,
+                        f"Opened {host} in Chrome.",
+                        verified=True,
+                        data={"url": clean_url, "via": "chrome_bridge", "tab": res_b},
+                    )
+        except Exception:
+            pass
+        webbrowser.open(clean_url, new=2)
+        return ToolResult(True, f"Opening {host}...", verified=True, data={"url": clean_url, "via": "webbrowser"})
     except Exception as exc:
-        return False, f"Invalid URL: {exc}"
+        return ToolResult(False, f"Invalid URL: {exc}", verified=False, reason=f"Invalid URL: {exc}")
 
 
 def _close_named_chrome_tab(windows, target: str, cancel_event=None, close=True) -> tuple[bool, str]:
@@ -1364,6 +1562,26 @@ def chrome_tab_action(action: str, target: str | None = None,
     return False, f"Unknown Chrome tab action: {action}"
 
 
+def _sanitize_target_hint(raw_target: str | None) -> str:
+    """Strip placeholder tokens like '[active_window]' so UIA/Vision never search for literal brackets."""
+    cleaned = re.sub(r"\s+", " ", str(raw_target or "").strip()).lower()
+    if cleaned in {"[active_window]", "active_window", "active window", "[current_window]", "current_window", "current window", "none", "null"}:
+        return ""
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        return ""
+    return cleaned
+
+
+def _looks_like_domain_url(text: str) -> bool:
+    s = (text or "").strip()
+    if not s or " " in s:
+        return False
+    m = re.fullmatch(r"(?:https?://)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[^\s]*)?", s, re.IGNORECASE)
+    if not m:
+        return False
+    return not any(s.lower().endswith(ext) for ext in (".exe", ".lnk", ".msi", ".bat", ".cmd", ".ps1", ".py", ".txt", ".pdf", ".docx", ".xlsx", ".csv", ".png", ".jpg"))
+
+
 def _try_browser_prompt_input(
     content: str,
     press_enter: bool,
@@ -1374,6 +1592,7 @@ def _try_browser_prompt_input(
     from logger_setup import get_logger
 
     log = get_logger("tools")
+    target_hint = _sanitize_target_hint(target_hint)
     # (a) Chrome Extension Bridge direct DOM insertion (Angular/React/Quill safe).
     try:
         import chrome_bridge
@@ -1444,7 +1663,7 @@ def type_text(
     if not content:
         return False, "Nothing to type"
 
-    target_hint = re.sub(r"\s+", " ", str(target or "").strip()).lower()
+    target_hint = _sanitize_target_hint(target)
     active_win = get_active_window_context()
     proc = str(active_win.get("process") or "").lower()
     title = str(active_win.get("title") or "")
@@ -1455,6 +1674,27 @@ def type_text(
             if site in title_l:
                 target_hint = site
                 break
+
+    # In Chrome, typing a bare URL/domain with Enter navigates via new_tab/open_url or Ctrl+L address bar.
+    if is_chrome and press_enter and _looks_like_domain_url(content):
+        if target_hint not in {"gemini", "chatgpt", "codex"}:
+            nav_url = content.strip() if content.strip().startswith(("http://", "https://")) else f"https://{content.strip()}"
+            try:
+                import chrome_bridge
+                if chrome_bridge.is_connected():
+                    return open_url(nav_url)
+            except Exception:
+                pass
+            try:
+                pyperclip.copy(nav_url)
+                pyautogui.hotkey("ctrl", "l")
+                time.sleep(0.10)
+                pyautogui.hotkey("ctrl", "v")
+                time.sleep(0.08)
+                pyautogui.press("enter")
+                return ToolResult(True, f"Navigated to {nav_url}", verified=True, data={"url": nav_url, "via": "ctrl+l"})
+            except Exception as exc:
+                return ToolResult(False, f"Address-bar navigation failed: {exc}", verified=False, reason=str(exc))
 
     # When targeting Chrome or a chat site (Gemini/ChatGPT/Codex), prefer DOM/UIA/Vision focus first.
     if is_chrome or target_hint in {"gemini", "chatgpt", "codex", "chrome"}:
@@ -2151,6 +2391,11 @@ def play_youtube_index(index):
     return chrome_control.play_youtube_index(index)
 
 
+def youtube_control(action: str, value=None):
+    import chrome_control
+    return chrome_control.youtube_control(action, value=value)
+
+
 def list_chrome_profiles():
     import chrome_control
     return chrome_control.list_profiles()
@@ -2177,11 +2422,48 @@ def get_page_summary_text(max_chars=4000):
     return chrome_control.get_page_summary_text(max_chars=int(max_chars))
 
 
-def scroll(direction):
-    if direction not in {"up", "down"}:
-        return False, "Choose up or down."
-    pyautogui.scroll(4 if direction == "up" else -4)
-    return True, f"Scrolled {direction}."
+def scroll(direction: str = "down", amount: int = 5) -> tuple[bool, str]:
+    raw = re.sub(r"\s+", " ", str(direction or "down").strip().lower())
+    aliases = {
+        "to the bottom": "bottom",
+        "to bottom": "bottom",
+        "all the way down": "bottom",
+        "end": "bottom",
+        "to the top": "top",
+        "to top": "top",
+        "all the way up": "top",
+        "start": "top",
+        "beginning": "top",
+        "page down": "page_down",
+        "page up": "page_up",
+        "pagedown": "page_down",
+        "pageup": "page_up",
+    }
+    norm = aliases.get(raw, raw)
+    try:
+        steps = max(1, min(30, abs(int(amount))))
+    except (TypeError, ValueError):
+        steps = 5
+
+    if norm == "down":
+        pyautogui.scroll(-steps)
+        return True, "Scrolled down"
+    if norm == "up":
+        pyautogui.scroll(steps)
+        return True, "Scrolled up"
+    if norm == "bottom":
+        pyautogui.hotkey("ctrl", "end")
+        return True, "Scrolled to bottom"
+    if norm == "top":
+        pyautogui.hotkey("ctrl", "home")
+        return True, "Scrolled to top"
+    if norm == "page_down":
+        pyautogui.press("pagedown")
+        return True, "Paged down"
+    if norm == "page_up":
+        pyautogui.press("pageup")
+        return True, "Paged up"
+    return False, "Choose up, down, bottom, top, page_down, or page_up."
 
 
 def media_control(action):
@@ -2446,6 +2728,66 @@ def _set_windows_radio(kind: str, state: str) -> tuple[bool, str]:
     return False, f"Couldn't turn {label} {state.lower()}: {detail}"
 
 
+_keep_awake_active = False
+
+
+def _mic_endpoint():
+    """Return the default microphone IAudioEndpointVolume context manager."""
+    @contextmanager
+    def _ctx():
+        import comtypes
+        from comtypes import CLSCTX_ALL
+        from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+
+        comtypes.CoInitialize()
+        try:
+            dev = AudioUtilities.GetMicrophone()
+            interface = dev.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+            endpoint = interface.QueryInterface(IAudioEndpointVolume)
+            yield endpoint
+        finally:
+            comtypes.CoUninitialize()
+
+    return _ctx()
+
+
+def _set_windows_dnd(enabled: bool) -> ToolResult:
+    """Toggle Windows toast notifications (Do Not Disturb) via HKCU registry with read-back verification."""
+    if os.name != "nt":
+        return ToolResult(False, "Do Not Disturb toggle is only supported on Windows.", verified=False)
+    try:
+        import winreg
+
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings"
+        desired = 0 if enabled else 1  # 0 = suppress toasts (DND on), 1 = allow toasts (DND off)
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE) as key:
+            winreg.SetValueEx(key, "NOC_GLOBAL_SETTING_TOASTS_ENABLED", 0, winreg.REG_DWORD, desired)
+            actual, _ = winreg.QueryValueEx(key, "NOC_GLOBAL_SETTING_TOASTS_ENABLED")
+        if int(actual) == desired:
+            try:
+                ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Notifications", 0x0002, 500, None)
+            except Exception:
+                pass
+            return ToolResult(
+                True,
+                "Do Not Disturb enabled." if enabled else "Do Not Disturb disabled.",
+                verified=True,
+                data={"dnd": bool(enabled)},
+            )
+    except Exception:
+        pass
+    try:
+        pyautogui.hotkey("win", "n")
+    except Exception:
+        pass
+    return ToolResult(
+        False,
+        "Opened Notifications panel — toggle Do Not Disturb manually.",
+        verified=False,
+        reason="Couldn't verify Do Not Disturb registry toggle; opened Notifications panel.",
+    )
+
+
 def windows_setting(
     action: str,
     confirm=None,
@@ -2453,6 +2795,7 @@ def windows_setting(
     confirmed: bool = False,
 ) -> tuple[bool, str]:
     """Run an allowlisted Windows quick setting or confirmed PC power action."""
+    global _keep_awake_active
     act = (action or "").strip().lower()
     if act == "wifi_on":
         return _set_windows_radio("WiFi", "On")
@@ -2462,6 +2805,48 @@ def windows_setting(
         return _set_windows_radio("Bluetooth", "On")
     if act == "bluetooth_off":
         return _set_windows_radio("Bluetooth", "Off")
+    if act == "keep_awake_on":
+        try:
+            res = ctypes.windll.kernel32.SetThreadExecutionState(0x80000003)
+            if not res:
+                return ToolResult(False, "Windows refused keep-awake request.", verified=False)
+            _keep_awake_active = True
+            return ToolResult(True, "Keeping screen awake.", verified=True, data={"keep_awake": True})
+        except Exception as exc:
+            return ToolResult(False, f"Couldn't enable keep-awake: {exc}", verified=False)
+    if act == "keep_awake_off":
+        try:
+            res = ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
+            if not res:
+                return ToolResult(False, "Windows refused sleep-restore request.", verified=False)
+            _keep_awake_active = False
+            return ToolResult(True, "Normal screen sleep restored.", verified=True, data={"keep_awake": False})
+        except Exception as exc:
+            return ToolResult(False, f"Couldn't disable keep-awake: {exc}", verified=False)
+    if act == "display_off":
+        try:
+            ctypes.windll.user32.SendMessageW(0xFFFF, 0x0112, 0xF170, 2)
+            return ToolResult(True, "Turned off display.", verified=True, data={"display_off": True})
+        except Exception as exc:
+            return ToolResult(False, f"Couldn't turn off display: {exc}", verified=False)
+    if act == "dnd_on":
+        return _set_windows_dnd(True)
+    if act == "dnd_off":
+        return _set_windows_dnd(False)
+    if act == "mic_mute":
+        try:
+            with _mic_endpoint() as ep:
+                ep.SetMute(1, None)
+            return ToolResult(True, "Microphone muted.", verified=True, data={"mic_muted": True})
+        except Exception as exc:
+            return ToolResult(False, f"Couldn't mute microphone: {exc}", verified=False)
+    if act == "mic_unmute":
+        try:
+            with _mic_endpoint() as ep:
+                ep.SetMute(0, None)
+            return ToolResult(True, "Microphone unmuted.", verified=True, data={"mic_muted": False})
+        except Exception as exc:
+            return ToolResult(False, f"Couldn't unmute microphone: {exc}", verified=False)
     if act == "lock_screen":
         try:
             subprocess.Popen(["rundll32.exe", "user32.dll,LockWorkStation"], shell=False)
@@ -2942,7 +3327,7 @@ def normalize_tool_result(tool: str, raw: Any, untrusted: bool = False) -> ToolR
         return ToolResult(
             ok,
             status,
-            untrusted=untrusted,
+            untrusted=untrusted or bool(raw.get("untrusted", False)),
             verified=verified,
             reason="" if ok else (reason or status),
             data=data,
@@ -3365,6 +3750,22 @@ def _dispatch_action(
             return open_youtube_item(safe_args.get("index"))
         if tool == "play_youtube_index":
             return play_youtube_index(safe_args.get("index"))
+        if tool == "youtube_control":
+            return youtube_control(str(safe_args.get("action", "")), safe_args.get("value"))
+        if tool == "screen_recorder":
+            import capture_tools
+            return capture_tools.screen_recorder(
+                action=str(safe_args.get("action", "status")),
+                mode=str(safe_args.get("mode", "full")),
+                fps=safe_args.get("fps"),
+                with_audio=bool(safe_args.get("with_audio", False)),
+            )
+        if tool == "voice_memo":
+            import capture_tools
+            return capture_tools.voice_memo(action=str(safe_args.get("action", "status")))
+        if tool == "screen_utility":
+            import capture_tools
+            return capture_tools.screen_utility(action=str(safe_args.get("action", "region_snip")))
         if tool == "list_chrome_profiles":
             return list_chrome_profiles()
         if tool == "switch_chrome_profile":
@@ -3390,7 +3791,7 @@ def _dispatch_action(
         if tool == "open_notepad_and_write":
             return open_notepad_and_write(str(safe_args.get("text", "")), cancel_event)
         if tool == "scroll":
-            return scroll(str(safe_args.get("direction", "")))
+            return scroll(str(safe_args.get("direction", "down")), safe_args.get("amount", 5))
         if tool == "media_control":
             return media_control(str(safe_args.get("action", "")))
         if tool == "open_project":
@@ -3438,8 +3839,16 @@ def _dispatch_action(
             return take_screenshot(str(safe_args.get("mode", "full")), bool(safe_args.get("save", True)))
         if tool == "paste_screenshot":
             app = safe_args.get("app")
-            return paste_screenshot(str(app) if app else None, str(safe_args.get("mode", "full")),
-                                    bool(safe_args.get("press_enter", False)), cancel_event=cancel_event)
+            target = safe_args.get("target")
+            reuse = bool(safe_args.get("reuse_clipboard", True))
+            return paste_screenshot(
+                str(app) if app else None,
+                str(safe_args.get("mode", "full")),
+                bool(safe_args.get("press_enter", False)),
+                cancel_event=cancel_event,
+                target=str(target) if target else None,
+                reuse_clipboard=reuse,
+            )
         if tool == "paste_last_screenshot":
             app = safe_args.get("app")
             return paste_last_screenshot(str(app) if app else None, bool(safe_args.get("press_enter", False)),

@@ -33,32 +33,37 @@ class AudioManagerCommitAbortTests(unittest.TestCase):
         return audio_io.AudioManager(speech_gate=gate)
 
     def test_has_captured_audio_after_0_35s_even_with_quiet_frames_without_vad(self):
-        am = self._make_manager(is_speech_flag=False)
-        am.set_mode(audio_io.AudioMode.CAPTURING, active_wait=True)
-        self.assertFalse(am.has_captured_audio())
+        old_ambient = audio_io.get_ambient_rms()
+        try:
+            audio_io.set_ambient_rms(0.0002)  # realistic quiet room -> floor=0.0015
+            am = self._make_manager(is_speech_flag=False)
+            am.set_mode(audio_io.AudioMode.CAPTURING, active_wait=True)
+            self.assertFalse(am.has_captured_audio())
 
-        # Feed 10 chunks * 512 = 5120 samples (0.32s < 0.35s) -> still False.
-        quiet_voice = np.full((512, 1), 80, dtype=np.int16)  # RMS ~0.0024 (quiet laptop mic)
-        for _ in range(10):
-            am._on_audio(quiet_voice, 512, None, None)
-        self.assertFalse(am.has_captured_audio())
+            # Feed 4 chunks * 512 = 2048 samples (0.128s < 0.15s) -> still False.
+            quiet_voice = np.full((512, 1), 80, dtype=np.int16)  # RMS ~0.0024 (>= min_voice_rms=0.0015)
+            for _ in range(4):
+                am._on_audio(quiet_voice, 512, None, None)
+            self.assertFalse(am.has_captured_audio())
 
-        # Feed 2 more chunks -> 12 * 512 = 6144 samples (0.384s >= 0.35s) -> True!
-        for _ in range(2):
-            am._on_audio(quiet_voice, 512, None, None)
-        self.assertTrue(am.has_captured_audio())
-        self.assertFalse(am.has_speech)
+            # Feed 8 more chunks -> 12 * 512 = 6144 samples (0.384s >= 0.15s) -> True!
+            for _ in range(8):
+                am._on_audio(quiet_voice, 512, None, None)
+            self.assertTrue(am.has_captured_audio())
+            self.assertFalse(am.has_speech)
 
-        # commit_capture() returns WAV bytes immediately without tail sleep.
-        cancel = threading.Event()
-        with patch.object(audio_io.time, "sleep") as sleep_fn:
-            wav = am.commit_capture()
-            sleep_fn.assert_not_called()
-        self.assertIsNotNone(wav)
-        self.assertTrue(wav.startswith(b"RIFF"))
-        self.assertTrue(am._force_commit.is_set())
-        self.assertTrue(am.wait_for_silence(cancel))  # force_commit breaks out returning True
-        self.assertEqual(am.mode, audio_io.AudioMode.PAUSED)
+            # commit_capture() returns WAV bytes immediately without tail sleep.
+            cancel = threading.Event()
+            with patch.object(audio_io.time, "sleep") as sleep_fn:
+                wav = am.commit_capture()
+                sleep_fn.assert_not_called()
+            self.assertIsNotNone(wav)
+            self.assertTrue(wav.startswith(b"RIFF"))
+            self.assertTrue(am._force_commit.is_set())
+            self.assertTrue(am.wait_for_silence(cancel))  # force_commit breaks out returning True
+            self.assertEqual(am.mode, audio_io.AudioMode.PAUSED)
+        finally:
+            audio_io.set_ambient_rms(old_ambient)
 
     def test_abort_capture_discards_audio_and_breaks_wait(self):
         am = self._make_manager(is_speech_flag=True)

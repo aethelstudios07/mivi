@@ -59,15 +59,20 @@ def _build_domain_schemas() -> dict[str, dict[str, str]]:
         "input_clipboard": {
             "type_text": '{"text": string, "press_enter": optional bool, "target": optional string}',
             "press_key": '{"key": string}',
-            "scroll": '{"direction": "up"|"down"}',
+            "scroll": '{"direction": "up"|"down"|"bottom"|"top"|"page_down"|"page_up", "amount": optional integer}',
             "paste_from_history": '{"index": integer}  (1 is most recent)',
             "insert_snippet": '{"name": string}',
             "transform_selected_text": '{"instruction": string}',
             "take_screenshot": '{"mode": "full"|"active", "save": optional bool}',
-            "paste_screenshot": '{"app": optional string, "mode": "full"|"active", "press_enter": optional bool}',
+            "paste_screenshot": '{"app": optional string, "target": optional string, "reuse_clipboard": optional bool, "mode": "full"|"active", "press_enter": optional bool}',
             "paste_last_screenshot": '{"app": optional string, "press_enter": optional bool}',
             "find_on_page": '{"query": string}',
             "zoom": '{"action": "in"|"out"|"reset"}',
+        },
+        "capture_media": {
+            "screen_recorder": '{"action": "start"|"stop"|"status"|"open_latest"|"region", "mode": optional "full"|"active", "fps": optional integer, "with_audio": optional bool}',
+            "voice_memo": '{"action": "start"|"stop"|"status"|"transcribe_last"}',
+            "screen_utility": '{"action": "region_snip"|"pick_color"|"copy_text"}',
         },
         "system_media": {
             "set_volume": '{"level": number}  (0-100)',
@@ -75,7 +80,7 @@ def _build_domain_schemas() -> dict[str, dict[str, str]]:
             "media_key": '{"action": "play_pause"|"next"|"prev"}',
             "media_control": '{"action": "play"|"pause"|"next"|"prev"}',
             "set_brightness": '{"level": number}  (0-100)',
-            "windows_setting": '{"action": "wifi_on"|"wifi_off"|"bluetooth_on"|"bluetooth_off"|"lock_screen"|"sleep"|"restart"|"shutdown"}  (sleep/restart/shutdown require explicit PC mention + confirmation)',
+            "windows_setting": '{"action": "wifi_on"|"wifi_off"|"bluetooth_on"|"bluetooth_off"|"keep_awake_on"|"keep_awake_off"|"display_off"|"dnd_on"|"dnd_off"|"mic_mute"|"mic_unmute"|"lock_screen"|"sleep"|"restart"|"shutdown"}  (sleep/restart/shutdown require explicit PC mention + confirmation)',
             "system_status": '{}',
             "set_timer": '{"minutes": number, "label": optional string}',
             "open_windows_panel": '{"panel": "quick_settings"|"notifications"|"sound_output"|"clipboard"}',
@@ -91,8 +96,8 @@ def _build_domain_schemas() -> dict[str, dict[str, str]]:
             "list_chrome_profiles": '{}  (lists local Chrome profiles)',
             "switch_chrome_profile": '{"profile": string}  (opens/switches to a named Chrome profile and verifies focus)',
             "play_youtube": '{"query": string}',
-            "open_youtube_item": '{"index": integer}  (plays non-ad, non-Short YouTube card #index with playback verification)',
-            "play_youtube_index": '{"index": integer}  (alias for open_youtube_item)',
+            "play_youtube_index": '{"index": integer}  (plays non-ad, non-Short YouTube card #index in visual reading order)',
+            "youtube_control": '{"action": "play"|"pause"|"toggle_play"|"miniplayer"|"exit_miniplayer"|"fullscreen"|"exit_fullscreen"|"theater"|"default_view"|"mute"|"unmute"|"volume"|"volume_up"|"volume_down"|"seek_relative"|"seek_to"|"speed"|"captions"|"next"|"previous"|"skip_ad"|"like"|"dislike"|"subscribe"|"search"|"status", "value": optional any}',
             "click_dom_target": '{"target": optional string, "index": optional integer}',
             "get_page_summary_text": '{"max_chars": optional integer}',
             "play_spotify": '{"query": string}',
@@ -177,7 +182,7 @@ TOOL_TO_PLUGIN: dict[str, str] = {
     tool: (
         _COMMS_TOOL_PLUGINS[tool]
         if domain == "comms"
-        else ("core_os" if domain in {"apps_windows", "input_clipboard", "system_media"} else domain)
+        else ("core_os" if domain in {"apps_windows", "input_clipboard", "capture_media", "system_media"} else domain)
     )
     for domain, tools_map in DOMAIN_SCHEMAS.items()
     for tool in tools_map
@@ -211,7 +216,9 @@ def get_enabled_domain_schemas() -> dict[str, dict[str, str]]:
 
 _DOMAIN_KEYWORDS: dict[str, re.Pattern[str]] = {
     "browser": re.compile(
-        r"\b(?:tab|tabs|chrome|profile|profiles|browser|url|website|youtube|video|spotify|song|music|zoom|find on page|google\.com|http)\b",
+        r"\b(?:tab|tabs|chrome|profile|profiles|browser|url|website|youtube|yotube|video|spotify|song|music|"
+        r"miniplayer|mini player|fullscreen|full screen|theater|theatre|skip ad|rewind|forward|captions|subtitles|"
+        r"speed|like|dislike|subscribe|restart|zoom|find on page|google\.com|http)\b",
         re.IGNORECASE,
     ),
     "files": re.compile(
@@ -243,10 +250,16 @@ _DOMAIN_KEYWORDS: dict[str, re.Pattern[str]] = {
         r"\b(?:type|press|scroll|paste|clipboard|copy|screenshot|snippet|rewrite|grammar|find on page|zoom)\b",
         re.IGNORECASE,
     ),
+    "capture_media": re.compile(
+        r"\b(?:record|recording|recordings|screen record|voice memo|memo|region|snip|snipping|color|colour|pick color|"
+        r"extract text|copy text|ocr|transcribe)\b",
+        re.IGNORECASE,
+    ),
     "system_media": re.compile(
-        r"\b(?:volume|mute|brightness|timer|wifi|wi-fi|bluetooth|lock|restart|shutdown|shut down|"
-        r"sleep|standby|rest|cpu|ram|battery|system|force kill|quick settings|notifications|sound output|"
-        r"what did they|system audio|meeting audio|play|pause|next song|previous song|quit|exit)\b",
+        r"\b(?:volume|mute|mic|microphone|brightness|timer|wifi|wi-fi|bluetooth|lock|restart|shutdown|shut down|"
+        r"sleep|standby|rest|awake|caffeine|display off|screen off|dnd|do not disturb|cpu|ram|battery|system|force kill|"
+        r"quick settings|notifications|sound output|what did they|system audio|meeting audio|play|pause|next song|"
+        r"previous song|quit|exit)\b",
         re.IGNORECASE,
     ),
 }

@@ -270,6 +270,8 @@ class MiviPill(QWidget):
     cancel_clicked = pyqtSignal()
     text_command_submitted = pyqtSignal(str)
     reload_config_requested = pyqtSignal()
+    recording_indicator_requested = pyqtSignal(bool, str)
+    stop_recording_requested = pyqtSignal()
 
     def __init__(self, level_provider: Callable[[], float] | None = None,
                  settings: QSettings | None = None) -> None:
@@ -335,6 +337,11 @@ class MiviPill(QWidget):
         self._confirm_expiry_timer.timeout.connect(self._clear_pending_confirm)
         self.pending_confirm_requested.connect(self._show_pending_confirm)
         self.pending_confirm_cleared.connect(self._clear_pending_confirm)
+        self.recording_indicator_requested.connect(self.set_recording_indicator)
+
+        self._rec_active = False
+        self._rec_kind = "screen"
+        self._last_rec_step = -1
 
         self._state = "idle"
         self._user_text = ""
@@ -618,6 +625,13 @@ class MiviPill(QWidget):
         hairline.setObjectName("hairline")
         hairline.setFrameShape(QFrame.Shape.HLine)
         layout.addWidget(hairline)
+
+        self._stop_rec_btn = QPushButton("Stop Recording", card)
+        self._stop_rec_btn.setObjectName("quitBtn")
+        self._stop_rec_btn.setFixedHeight(26)
+        self._stop_rec_btn.clicked.connect(lambda checked=False: self._drawer_action(self.stop_recording_requested.emit))
+        self._stop_rec_btn.hide()
+        layout.addWidget(self._stop_rec_btn)
 
         # Rows 3-4: Clean 2-row utility grid (consistent height and spacing)
         grid = QGridLayout()
@@ -1223,6 +1237,18 @@ class MiviPill(QWidget):
         if self._fx_timer.interval() != ACTIVE_FPS_MS:
             self._fx_timer.setInterval(ACTIVE_FPS_MS)
 
+    def set_recording_indicator(self, active: bool, kind: str = "screen") -> None:
+        """Show/hide the subtle breathing crimson dot near the pill's left edge and drawer Stop button."""
+        self._rec_active = bool(active)
+        self._rec_kind = str(kind or "screen").strip().lower()
+        if hasattr(self, "_stop_rec_btn") and self._stop_rec_btn is not None:
+            self._stop_rec_btn.setText("Stop Voice Memo" if self._rec_kind == "memo" else "Stop Recording")
+            self._stop_rec_btn.setVisible(self._rec_active)
+            if hasattr(self, "_drawer") and self._drawer is not None:
+                self._drawer.adjustSize()
+        self._wake_fx()
+        self.update()
+
     def enterEvent(self, event) -> None:  # noqa: N802
         self._wake_fx()
         super().enterEvent(event)
@@ -1296,12 +1322,14 @@ class MiviPill(QWidget):
             if self._fx_timer.interval() != IDLE_FPS_MS:
                 self._fx_timer.setInterval(IDLE_FPS_MS)
             breath_step = int((now - self._epoch) * 1.8 / 0.35)
+            rec_step = int((now - self._epoch) * 3.8 / 0.25) if self._rec_active else -1
             gaze_changed = (
                 abs(self._gaze.x() - prev_gaze.x()) > 0.004
                 or abs(self._gaze.y() - prev_gaze.y()) > 0.004
             )
-            if breath_step != self._last_breath_step or gaze_changed:
+            if breath_step != self._last_breath_step or rec_step != self._last_rec_step or gaze_changed:
                 self._last_breath_step = breath_step
+                self._last_rec_step = rec_step
                 self.update()
             return
 
@@ -1450,6 +1478,16 @@ class MiviPill(QWidget):
 
         cx, cy = self._eye_center_local(left, w, m)
         self._draw_eyes(painter, cx, cy)
+
+        # Subtle breathing crimson dot near the left edge during screen/memo recording.
+        if self._rec_active:
+            pulse = 0.5 + 0.5 * math.sin((time.monotonic() - self._epoch) * 3.8)
+            dot_alpha = int(145 + 110 * pulse)
+            rec_x = left + 16.0
+            rec_y = m + (13.0 if self._status_text else h / 2.0)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(229, 72, 77, dot_alpha))
+            painter.drawEllipse(QPointF(rec_x, rec_y), 3.0, 3.0)
 
         # Minimal flat recording dot (and optional REC badge controlled by config.SHOW_REC_BADGE).
         if self._state == "listening":

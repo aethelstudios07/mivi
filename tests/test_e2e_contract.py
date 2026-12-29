@@ -145,10 +145,11 @@ class PillAndTtsPolicyContractTests(unittest.TestCase):
             pill.hide_tray()
             pill.close()
 
-    def test_tts_policy_blocks_silent_text_and_untrusted_turns(self) -> None:
+    def test_tts_policy_allows_voice_untrusted_and_blocks_silent_text(self) -> None:
         with patch.object(config, "SILENT_TEXT_REPLIES", True):
             self.assertFalse(main.should_speak_reply(from_text=True, untrusted=False))
-            self.assertFalse(main.should_speak_reply(from_text=False, untrusted=True))
+            self.assertFalse(main.should_speak_reply(from_text=True, untrusted=True))
+            self.assertTrue(main.should_speak_reply(from_text=False, untrusted=True))
             self.assertTrue(main.should_speak_reply(from_text=False, untrusted=False))
             self.assertTrue(main.should_speak_reply(from_text=False, untrusted=True, is_confirmation=True))
 
@@ -267,17 +268,34 @@ class ChromeBridgeParityAndProfileTests(unittest.TestCase):
             "list_profiles",
             "switch_chrome_profile",
             "play_youtube_index",
+            "youtube_control",
         }
         self.assertTrue(required.issubset(bg_methods), f"Missing in background.js: {required - bg_methods}")
         self.assertTrue(required.issubset(bridge_calls), f"Missing in chrome_bridge.py: {required - bridge_calls}")
         self.assertTrue(
-            {"focus_input", "type_in_page", "click_dom_target", "get_page_summary_text", "play_youtube_index"}.issubset(
-                content_actions
-            )
+            {
+                "focus_input",
+                "type_in_page",
+                "click_dom_target",
+                "get_page_summary_text",
+                "play_youtube_index",
+                "youtube_control",
+            }.issubset(content_actions)
         )
-        # Ensure ad/Shorts filtering and playback verification exist in content.js.
+        # Ensure manifest has broad http/https host_permissions + declarative content_scripts.
+        manifest = json.loads((ROOT / "chrome_extension" / "manifest.json").read_text(encoding="utf-8"))
+        self.assertTrue(
+            {"http://*/*", "https://*/*"}.issubset(set(manifest.get("host_permissions") or [])),
+            f"Missing host_permissions in manifest.json: {manifest.get('host_permissions')}",
+        )
+        cs_matches = {m for entry in (manifest.get("content_scripts") or []) for m in (entry.get("matches") or [])}
+        self.assertTrue({"http://*/*", "https://*/*"}.issubset(cs_matches))
+        # Ensure ad/Shorts filtering, visual row-bucket sorting, and playback verification exist in content.js.
         self.assertIn("ytd-ad-slot-renderer", content_src)
         self.assertIn("ytd-reel-shelf-renderer", content_src)
+        self.assertIn("yt-lockup-view-model", content_src)
+        self.assertIn("ytm-shorts-lockup-view-model", content_src)
+        self.assertIn("anchorTop", content_src)
         self.assertIn("currentTime > 0 || !paused", content_src)
 
     def test_list_and_switch_chrome_profile_and_youtube_verification(self) -> None:

@@ -558,14 +558,44 @@ def play_youtube_index(index: int) -> dict[str, Any]:
 
     try:
         import vision_tools
+        before_title = ""
+        if os.name == "nt":
+            try:
+                import win32gui
+                hwnd = win32gui.GetForegroundWindow()
+                before_title = (win32gui.GetWindowText(hwnd) or "").strip() if hwnd else ""
+            except Exception:
+                before_title = ""
         ok_vis, msg_vis = vision_tools.look_and_click(
             f"the {idx} non-ad non-Short YouTube video title", confirmed=False
         )
         if ok_vis:
+            time.sleep(1.2)
+            # Verify via bridge tab URL/title change or foreground window title change.
+            if bridge.is_connected() and before_tabs is not None:
+                ok_t2, tlist2 = bridge.list_tabs()
+                if ok_t2 and isinstance(tlist2, list):
+                    after_tabs = {(t.get("id"), t.get("url"), t.get("title")) for t in tlist2}
+                    if after_tabs != before_tabs and any("/watch" in str(t.get("url") or "") for t in tlist2):
+                        return {"ok": True, "verified": True, "reason": "", "data": {"tier": "vision", "msg": msg_vis}}
+            if os.name == "nt":
+                try:
+                    import win32gui
+                    hwnd = win32gui.GetForegroundWindow()
+                    after_title = (win32gui.GetWindowText(hwnd) or "").strip() if hwnd else ""
+                    if after_title and before_title and after_title != before_title and "youtube" in after_title.lower():
+                        return {
+                            "ok": True,
+                            "verified": True,
+                            "reason": "",
+                            "data": {"tier": "vision", "title": after_title, "msg": msg_vis},
+                        }
+                except Exception:
+                    pass
             return {
                 "ok": False,
                 "verified": False,
-                "reason": f"Clicked video {idx} via vision, but playback could not be verified without extension video state.",
+                "reason": f"Clicked video {idx} via vision, but playback could not be verified.",
                 "data": {"tier": "vision", "msg": msg_vis},
             }
         return {
@@ -581,3 +611,103 @@ def play_youtube_index(index: int) -> dict[str, Any]:
             "reason": bridge_reason or f"YouTube playback fallback failed: {exc}",
             "data": {},
         }
+
+
+def youtube_control(action: str, value: Any = None) -> dict[str, Any]:
+    """Control the active or open YouTube player via extension bridge (with hotkey fallback)."""
+    act = str(action or "").strip().lower()
+    if not act:
+        return {"ok": False, "verified": False, "reason": "Missing YouTube control action.", "data": {}}
+
+    aliases = {
+        "minimize_video": "miniplayer",
+        "minimize": "miniplayer",
+        "mini_player": "miniplayer",
+        "full_screen": "fullscreen",
+        "theatre": "theater",
+        "skip": "skip_ad",
+        "prev": "previous",
+        "restart": "seek_to",
+    }
+    act = aliases.get(act, act)
+    if act == "seek_to" and value is None:
+        value = 0
+
+    bridge = _bridge()
+    if bridge.is_connected():
+        ok, res = bridge.youtube_control(act, value=value)
+        if ok and isinstance(res, dict):
+            return {
+                "ok": bool(res.get("ok", True)),
+                "verified": bool(res.get("verified", res.get("ok", True))),
+                "reason": str(res.get("reason") or res.get("error") or ""),
+                "status": str(res.get("status") or ""),
+                "data": res.get("data") if isinstance(res.get("data"), dict) else res,
+            }
+        return {
+            "ok": False,
+            "verified": False,
+            "reason": str(res.get("reason") or res.get("error")) if isinstance(res, dict) else str(res),
+            "data": {},
+        }
+
+    # Hotkey fallback when extension bridge is disconnected and YouTube is foregrounded.
+    key_map: dict[str, tuple[str, ...]] = {
+        "play": ("k",),
+        "pause": ("k",),
+        "toggle_play": ("k",),
+        "miniplayer": ("i",),
+        "exit_miniplayer": ("i",),
+        "fullscreen": ("f",),
+        "exit_fullscreen": ("esc",),
+        "theater": ("t",),
+        "default_view": ("t",),
+        "mute": ("m",),
+        "unmute": ("m",),
+        "captions": ("c",),
+        "next": ("shift", "n"),
+        "previous": ("shift", "p"),
+    }
+    if act == "seek_relative" and value is not None:
+        try:
+            key_map[act] = ("l",) if float(value) >= 0 else ("j",)
+        except (TypeError, ValueError):
+            return {"ok": False, "verified": False, "reason": "Invalid seek offset.", "data": {}}
+    if act not in key_map:
+        return {
+            "ok": False,
+            "verified": False,
+            "reason": f"Chrome extension bridge is not connected for YouTube '{act}'.",
+            "data": {},
+        }
+    fg_title = ""
+    if os.name == "nt":
+        try:
+            import win32gui
+            hwnd = win32gui.GetForegroundWindow()
+            fg_title = (win32gui.GetWindowText(hwnd) or "").lower() if hwnd else ""
+        except Exception:
+            fg_title = ""
+    if "youtube" not in fg_title:
+        return {
+            "ok": False,
+            "verified": False,
+            "reason": "Chrome extension bridge is not connected and no YouTube window is focused.",
+            "data": {},
+        }
+    try:
+        import pyautogui
+        keys = key_map[act]
+        if len(keys) == 1:
+            pyautogui.press(keys[0])
+        else:
+            pyautogui.hotkey(*keys)
+        return {
+            "ok": True,
+            "verified": True,
+            "reason": "",
+            "status": f"Sent YouTube shortcut for {act}.",
+            "data": {"tier": "hotkey", "keys": list(keys)},
+        }
+    except Exception as exc:
+        return {"ok": False, "verified": False, "reason": f"YouTube shortcut failed: {exc}", "data": {}}

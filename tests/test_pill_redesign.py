@@ -167,8 +167,9 @@ class PillRedesignTests(unittest.TestCase):
         self.assertIs(combos[0], self.pill._drawer_voice)
         self.assertIs(combos[1], self.pill._drawer_provider)
 
-        # Verify exact 8 utility buttons in uniform 2-row grid.
-        buttons = self.pill._drawer.findChildren(QPushButton)
+        # Verify exact 8 utility buttons in uniform 2-row grid (contextual Stop Recording stays hidden when idle).
+        self.assertTrue(self.pill._stop_rec_btn.isHidden())
+        buttons = [b for b in self.pill._drawer.findChildren(QPushButton) if b is not self.pill._stop_rec_btn]
         self.assertEqual(
             [b.text() for b in buttons],
             ["Listen", "Screenshot", "Calibrate", "Notes", "Logs", "Reload", "Reset", "Quit"],

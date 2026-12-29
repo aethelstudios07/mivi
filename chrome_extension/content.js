@@ -68,6 +68,19 @@
     if (host.includes("youtube.com") || hint.includes("youtube")) {
       prioritySelectors.push('input#search', 'input[name="search_query"]');
     }
+    if (host.includes("claude.ai") || hint.includes("claude")) {
+      prioritySelectors.push(
+        'div[contenteditable="true"].ProseMirror',
+        'fieldset [contenteditable="true"]',
+        '[contenteditable="true"][role="textbox"]'
+      );
+    }
+    if (host.includes("web.whatsapp.com") || hint.includes("whatsapp")) {
+      prioritySelectors.push(
+        'footer div[contenteditable="true"][role="textbox"]',
+        'div[contenteditable="true"][data-tab="10"]'
+      );
+    }
 
     for (const sel of prioritySelectors) {
       const matches = Array.from(document.querySelectorAll(sel)).filter(
@@ -260,13 +273,23 @@
       el.closest(
         "ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer, ytd-promoted-sparkles-web-renderer, " +
           "ytd-display-ad-renderer, ytd-reel-shelf-renderer, ytd-rich-shelf-renderer[is-shorts], " +
-          "ytd-shorts, ytd-reel-item-renderer, [aria-label*='Sponsored' i]"
+          "ytd-shorts, ytd-reel-item-renderer, ytm-shorts-lockup-view-model, [aria-label*='Sponsored' i]"
       )
     ) {
       return true;
     }
-    const card = el.closest("ytd-rich-item-renderer, ytd-video-renderer, ytd-grid-video-renderer");
+    const card = el.closest(
+      "ytd-rich-item-renderer, ytd-video-renderer, ytd-compact-video-renderer, ytd-grid-video-renderer, yt-lockup-view-model"
+    );
     if (card) {
+      if (
+        card.querySelector(
+          "ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer, ytd-promoted-sparkles-web-renderer, " +
+            "ytd-reel-item-renderer, ytm-shorts-lockup-view-model, ytd-reel-shelf-renderer, a[href*='/shorts/']"
+        )
+      ) {
+        return true;
+      }
       const badge = card.querySelector("ytd-badge-supported-renderer, .badge-style-type-ad");
       const badgeText = badge ? String(badge.textContent || "").toLowerCase() : "";
       if (/\b(?:ad|sponsored)\b/.test(badgeText)) return true;
@@ -274,19 +297,91 @@
     return false;
   }
 
+  function canonicalWatchKey(url) {
+    const vid = extractVideoId(url);
+    if (vid) return `v:${vid}`;
+    return String(url || "").split("#")[0];
+  }
+
   function listYouTubeVideoLinks() {
-    const selectors = [
-      "ytd-rich-item-renderer a#video-title-link",
-      "ytd-rich-item-renderer a#video-title",
-      "ytd-rich-grid-media a#video-title-link",
-      "ytd-rich-grid-media a#video-title",
-      "ytd-video-renderer a#video-title",
-      "ytd-grid-video-renderer a#video-title",
+    const cardSelector = [
+      "ytd-rich-item-renderer",
+      "ytd-video-renderer",
+      "ytd-compact-video-renderer",
+      "ytd-grid-video-renderer",
+      "yt-lockup-view-model",
     ].join(", ");
-    const links = Array.from(document.querySelectorAll(selectors)).filter(
-      (a) => a.href && isVisible(a) && !isYouTubeAdOrShort(a)
-    );
-    return Array.from(new Map(links.map((a) => [a.href, a])).values());
+    const linkSelectors = [
+      "a#video-title-link[href*='/watch?v=']",
+      "a#video-title[href*='/watch?v=']",
+      "a.yt-lockup-metadata-view-model-wiz__title[href*='/watch?v=']",
+      "a.yt-lockup-metadata-view-model__title[href*='/watch?v=']",
+      "a[href*='/watch?v=']",
+    ];
+
+    const byKey = new Map();
+    const cards = Array.from(document.querySelectorAll(cardSelector));
+    for (const card of cards) {
+      if (
+        card.closest(
+          "ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer, ytd-promoted-sparkles-web-renderer, " +
+            "ytd-reel-shelf-renderer, ytd-rich-shelf-renderer[is-shorts], ytd-shorts"
+        )
+      ) {
+        continue;
+      }
+      if (
+        card.querySelector(
+          "ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer, ytd-promoted-sparkles-web-renderer, " +
+            "ytd-reel-item-renderer, ytm-shorts-lockup-view-model, a[href*='/shorts/']"
+        )
+      ) {
+        continue;
+      }
+      const crect = card.getBoundingClientRect();
+      if (crect.width <= 80 || crect.height <= 60 || crect.bottom <= 0) {
+        continue;
+      }
+      let link = null;
+      for (const sel of linkSelectors) {
+        const found = Array.from(card.querySelectorAll(sel)).find(
+          (a) => a.href && !isYouTubeAdOrShort(a)
+        );
+        if (found) {
+          link = found;
+          break;
+        }
+      }
+      if (!link) continue;
+      const key = canonicalWatchKey(link.href);
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          link,
+          top: crect.top,
+          left: crect.left,
+        });
+      }
+    }
+
+    // Sort strictly by visual reading order: row-bucketed top (40px tolerance), then left ascending.
+    const items = Array.from(byKey.values()).sort((a, b) => a.top - b.top);
+    const rows = [];
+    for (const item of items) {
+      const lastRow = rows[rows.length - 1];
+      if (lastRow && Math.abs(item.top - lastRow.anchorTop) <= 40) {
+        lastRow.items.push(item);
+      } else {
+        rows.push({ anchorTop: item.top, items: [item] });
+      }
+    }
+    const ordered = [];
+    for (const row of rows) {
+      row.items.sort((a, b) => a.left - b.left);
+      for (const item of row.items) {
+        ordered.push(item.link);
+      }
+    }
+    return ordered;
   }
 
   function waitForYouTubePlayback(prevUrl, targetVideoId, timeoutMs) {
@@ -364,7 +459,274 @@
       url: targetUrl,
       prevUrl,
       videoId: extractVideoId(targetUrl),
+      totalCards: unique.length,
     };
+  }
+
+  function sendYouTubeKey(key, code, keyCode, shiftKey = false) {
+    const target = document.querySelector("#movie_player") || document.body;
+    const opts = { key, code, keyCode, which: keyCode, shiftKey: Boolean(shiftKey), bubbles: true, cancelable: true };
+    target.dispatchEvent(new KeyboardEvent("keydown", opts));
+    target.dispatchEvent(new KeyboardEvent("keyup", opts));
+  }
+
+  function clickPlayerButton(selectors) {
+    for (const sel of selectors) {
+      const el = Array.from(document.querySelectorAll(sel)).find((b) => isVisible(b) && !b.disabled);
+      if (el) {
+        el.click();
+        return el;
+      }
+    }
+    return null;
+  }
+
+  function getYouTubeStatus() {
+    const video = document.querySelector("video");
+    const miniplayer = Boolean(document.querySelector("ytd-miniplayer[active]"));
+    const fullscreen = Boolean(document.fullscreenElement);
+    const theater = Boolean(document.querySelector("ytd-watch-flexy[theater]"));
+    return {
+      title: String(document.title || "").replace(/\s*-\s*YouTube$/i, "").trim(),
+      url: String(location.href || ""),
+      hasVideo: Boolean(video),
+      paused: video ? Boolean(video.paused) : true,
+      currentTime: video ? Number((video.currentTime || 0).toFixed(1)) : 0,
+      duration: video && Number.isFinite(video.duration) ? Number(video.duration.toFixed(1)) : 0,
+      playbackRate: video ? Number(video.playbackRate || 1) : 1,
+      muted: video ? Boolean(video.muted) : false,
+      volume: video ? Math.round(Number(video.volume || 0) * 100) : 0,
+      miniplayer,
+      fullscreen,
+      theater,
+    };
+  }
+
+  async function youtubeControl(controlAction, value) {
+    const act = String(controlAction || "").trim().toLowerCase();
+    const video = document.querySelector("video");
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    if (act === "status") {
+      const st = getYouTubeStatus();
+      const stateWord = st.paused ? "Paused" : "Playing";
+      return { ok: true, verified: true, reason: "", data: st, status: `${stateWord}: ${st.title} (${st.currentTime}s / ${st.duration}s, ${st.playbackRate}x)` };
+    }
+    if (act === "search") {
+      const query = String(value || "").trim();
+      if (!query) return { ok: false, verified: false, reason: "Provide a YouTube search query.", error: "Provide a YouTube search query." };
+      const input = document.querySelector('input#search, input[name="search_query"]');
+      if (input) {
+        input.focus();
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+        if (setter) setter.call(input, query);
+        else input.value = query;
+        input.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: query }));
+        const form = input.closest("form");
+        if (form) form.submit();
+        else dispatchEnter(input);
+      } else {
+        location.href = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
+      }
+      return { ok: true, verified: true, reason: "", data: { query }, status: `Searching YouTube for ${query}.` };
+    }
+    if (act === "skip_ad") {
+      const btn = clickPlayerButton([".ytp-skip-ad-button", ".ytp-ad-skip-button-modern", ".ytp-ad-skip-button"]);
+      if (btn) {
+        return { ok: true, verified: true, reason: "", data: getYouTubeStatus(), status: "Skipped ad." };
+      }
+      return { ok: false, verified: false, reason: "No skippable ad button is visible.", error: "No skippable ad button is visible." };
+    }
+    if (act === "like" || act === "dislike") {
+      const sel = act === "like"
+        ? "#actions like-button-view-model button, #actions button[aria-label*='like this video' i]"
+        : "#actions dislike-button-view-model button, #actions button[aria-label*='dislike this video' i]";
+      const btn = clickPlayerButton([sel]);
+      if (!btn) return { ok: false, verified: false, reason: `Couldn't find ${act} button.`, error: `Couldn't find ${act} button.` };
+      await sleep(150);
+      const pressed = btn.getAttribute("aria-pressed");
+      return { ok: true, verified: true, reason: "", data: { pressed, ...getYouTubeStatus() }, status: act === "like" ? "Liked video." : "Disliked video." };
+    }
+    if (act === "subscribe") {
+      const btn = clickPlayerButton(["#subscribe-button button", "ytd-subscribe-button-renderer button"]);
+      if (!btn) return { ok: false, verified: false, reason: "Couldn't find subscribe button.", error: "Couldn't find subscribe button." };
+      const before = elementLabel(btn);
+      await sleep(150);
+      const after = elementLabel(btn);
+      return { ok: true, verified: true, reason: "", data: { before, after }, status: `Toggled subscribe (${after || before}).` };
+    }
+    if (act === "next" || act === "previous") {
+      const btn = act === "next"
+        ? clickPlayerButton([".ytp-next-button"])
+        : clickPlayerButton([".ytp-prev-button"]);
+      if (!btn) {
+        sendYouTubeKey(act === "next" ? "N" : "P", act === "next" ? "KeyN" : "KeyP", act === "next" ? 78 : 80, true);
+      }
+      return { ok: true, verified: true, reason: "", data: getYouTubeStatus(), status: act === "next" ? "Next video." : "Previous video." };
+    }
+    if (act === "miniplayer" || act === "minimize_video") {
+      if (document.querySelector("ytd-miniplayer[active]")) {
+        return { ok: true, verified: true, reason: "", data: getYouTubeStatus(), status: "Video is already in miniplayer." };
+      }
+      if (!clickPlayerButton([".ytp-miniplayer-button"])) {
+        sendYouTubeKey("i", "KeyI", 73, false);
+      }
+      await sleep(300);
+      const active = Boolean(document.querySelector("ytd-miniplayer[active]"));
+      return active
+        ? { ok: true, verified: true, reason: "", data: getYouTubeStatus(), status: "Minimized video to miniplayer." }
+        : { ok: false, verified: false, reason: "Miniplayer did not activate.", error: "Miniplayer did not activate." };
+    }
+    if (act === "exit_miniplayer") {
+      if (!document.querySelector("ytd-miniplayer[active]")) {
+        return { ok: true, verified: true, reason: "", data: getYouTubeStatus(), status: "Miniplayer is already closed." };
+      }
+      if (!clickPlayerButton([".ytp-miniplayer-expand-watch-page-button", ".ytp-miniplayer-button"])) {
+        sendYouTubeKey("i", "KeyI", 73, false);
+      }
+      await sleep(300);
+      const stillActive = Boolean(document.querySelector("ytd-miniplayer[active]"));
+      return !stillActive
+        ? { ok: true, verified: true, reason: "", data: getYouTubeStatus(), status: "Exited miniplayer." }
+        : { ok: false, verified: false, reason: "Could not exit miniplayer.", error: "Could not exit miniplayer." };
+    }
+    if (act === "fullscreen") {
+      if (document.fullscreenElement) {
+        return { ok: true, verified: true, reason: "", data: getYouTubeStatus(), status: "Already in fullscreen." };
+      }
+      if (!clickPlayerButton([".ytp-fullscreen-button"])) {
+        sendYouTubeKey("f", "KeyF", 70, false);
+      }
+      await sleep(250);
+      const okFs = Boolean(document.fullscreenElement || document.querySelector(".ytp-fullscreen-button[title*='Exit' i]"));
+      return okFs
+        ? { ok: true, verified: true, reason: "", data: getYouTubeStatus(), status: "Entered fullscreen." }
+        : { ok: false, verified: false, reason: "Fullscreen did not activate.", error: "Fullscreen did not activate." };
+    }
+    if (act === "exit_fullscreen") {
+      if (!document.fullscreenElement) {
+        return { ok: true, verified: true, reason: "", data: getYouTubeStatus(), status: "Not in fullscreen." };
+      }
+      try {
+        await document.exitFullscreen();
+      } catch {
+        if (!clickPlayerButton([".ytp-fullscreen-button"])) {
+          sendYouTubeKey("Escape", "Escape", 27, false);
+        }
+      }
+      await sleep(200);
+      return !document.fullscreenElement
+        ? { ok: true, verified: true, reason: "", data: getYouTubeStatus(), status: "Exited fullscreen." }
+        : { ok: false, verified: false, reason: "Could not exit fullscreen.", error: "Could not exit fullscreen." };
+    }
+    if (act === "theater") {
+      if (document.querySelector("ytd-watch-flexy[theater]")) {
+        return { ok: true, verified: true, reason: "", data: getYouTubeStatus(), status: "Already in theater mode." };
+      }
+      if (!clickPlayerButton([".ytp-size-button"])) {
+        sendYouTubeKey("t", "KeyT", 84, false);
+      }
+      await sleep(250);
+      const isTheater = Boolean(document.querySelector("ytd-watch-flexy[theater]"));
+      return isTheater
+        ? { ok: true, verified: true, reason: "", data: getYouTubeStatus(), status: "Theater mode on." }
+        : { ok: false, verified: false, reason: "Theater mode did not activate.", error: "Theater mode did not activate." };
+    }
+    if (act === "default_view") {
+      if (!document.querySelector("ytd-watch-flexy[theater]")) {
+        return { ok: true, verified: true, reason: "", data: getYouTubeStatus(), status: "Already in default view." };
+      }
+      if (!clickPlayerButton([".ytp-size-button"])) {
+        sendYouTubeKey("t", "KeyT", 84, false);
+      }
+      await sleep(250);
+      const isTheater = Boolean(document.querySelector("ytd-watch-flexy[theater]"));
+      return !isTheater
+        ? { ok: true, verified: true, reason: "", data: getYouTubeStatus(), status: "Default view restored." }
+        : { ok: false, verified: false, reason: "Could not restore default view.", error: "Could not restore default view." };
+    }
+    if (act === "captions") {
+      const btn = document.querySelector(".ytp-subtitles-button");
+      if (!btn || !isVisible(btn)) {
+        return { ok: false, verified: false, reason: "Captions button not found on this video.", error: "Captions button not found." };
+      }
+      const mode = String(value || "toggle").toLowerCase();
+      const pressed = btn.getAttribute("aria-pressed") === "true";
+      if (mode === "toggle" || (mode === "on" && !pressed) || (mode === "off" && pressed)) {
+        btn.click();
+        await sleep(150);
+      }
+      const after = btn.getAttribute("aria-pressed") === "true";
+      return { ok: true, verified: true, reason: "", data: { captionsOn: after, ...getYouTubeStatus() }, status: after ? "Captions on." : "Captions off." };
+    }
+
+    if (!video) {
+      return { ok: false, verified: false, reason: "No YouTube <video> element found on this page.", error: "No video element found." };
+    }
+    if (act === "play") {
+      try {
+        await video.play();
+      } catch (err) {
+        return { ok: false, verified: false, reason: `Playback blocked: ${err.message || err}`, error: String(err) };
+      }
+      return { ok: !video.paused, verified: !video.paused, reason: video.paused ? "Video stayed paused." : "", data: getYouTubeStatus(), status: "Playing." };
+    }
+    if (act === "pause") {
+      video.pause();
+      return { ok: Boolean(video.paused), verified: Boolean(video.paused), reason: video.paused ? "" : "Video stayed playing.", data: getYouTubeStatus(), status: "Paused." };
+    }
+    if (act === "toggle_play") {
+      if (video.paused) {
+        await video.play();
+        return { ok: !video.paused, verified: !video.paused, reason: "", data: getYouTubeStatus(), status: "Playing." };
+      }
+      video.pause();
+      return { ok: Boolean(video.paused), verified: Boolean(video.paused), data: getYouTubeStatus(), reason: "", status: "Paused." };
+    }
+    if (act === "mute") {
+      video.muted = true;
+      return { ok: Boolean(video.muted), verified: Boolean(video.muted), reason: "", data: getYouTubeStatus(), status: "Video muted." };
+    }
+    if (act === "unmute") {
+      video.muted = false;
+      return { ok: !video.muted, verified: !video.muted, reason: "", data: getYouTubeStatus(), status: "Video unmuted." };
+    }
+    if (act === "volume" || act === "volume_up" || act === "volume_down") {
+      if (act === "volume_up") video.volume = Math.min(1, Number(video.volume || 0) + 0.1);
+      else if (act === "volume_down") video.volume = Math.max(0, Number(video.volume || 0) - 0.1);
+      else {
+        let num = Number(value);
+        if (!Number.isFinite(num)) return { ok: false, verified: false, reason: "Invalid volume value.", error: "Invalid volume value." };
+        if (num > 1) num = num / 100;
+        video.volume = Math.max(0, Math.min(1, num));
+      }
+      return { ok: true, verified: true, reason: "", data: getYouTubeStatus(), status: `Video volume ${Math.round(video.volume * 100)}%.` };
+    }
+    if (act === "seek_relative") {
+      const delta = Number(value);
+      if (!Number.isFinite(delta)) return { ok: false, verified: false, reason: "Invalid seek offset.", error: "Invalid seek offset." };
+      const dur = Number.isFinite(video.duration) ? video.duration : Infinity;
+      video.currentTime = Math.max(0, Math.min(dur, Number(video.currentTime || 0) + delta));
+      return { ok: true, verified: true, reason: "", data: getYouTubeStatus(), status: `${delta >= 0 ? "Forwarded" : "Rewound"} ${Math.abs(delta)}s.` };
+    }
+    if (act === "seek_to") {
+      const targetSec = Number(value);
+      if (!Number.isFinite(targetSec) || targetSec < 0) return { ok: false, verified: false, reason: "Invalid timestamp.", error: "Invalid timestamp." };
+      const dur = Number.isFinite(video.duration) ? video.duration : targetSec;
+      video.currentTime = Math.max(0, Math.min(dur, targetSec));
+      return { ok: true, verified: true, reason: "", data: getYouTubeStatus(), status: targetSec === 0 ? "Restarted video." : `Jumped to ${Math.round(targetSec)}s.` };
+    }
+    if (act === "speed") {
+      let nextRate = 1;
+      if (value === "faster") nextRate = Number(video.playbackRate || 1) + 0.25;
+      else if (value === "slower") nextRate = Number(video.playbackRate || 1) - 0.25;
+      else if (value === "normal" || value === null || typeof value === "undefined") nextRate = 1.0;
+      else nextRate = Number(value);
+      if (!Number.isFinite(nextRate)) return { ok: false, verified: false, reason: "Invalid playback speed.", error: "Invalid playback speed." };
+      video.playbackRate = Math.max(0.25, Math.min(2.0, nextRate));
+      return { ok: true, verified: true, reason: "", data: getYouTubeStatus(), status: `Playback speed ${video.playbackRate}x.` };
+    }
+    return { ok: false, verified: false, reason: `Unsupported YouTube control action: ${act}`, error: `Unsupported action: ${act}` };
   }
 
   async function playYouTubeIndex(index) {
@@ -449,6 +811,10 @@
     }
     if (message.action === "play_youtube_index") {
       playYouTubeIndex(message.index).then(sendResponse);
+      return true;
+    }
+    if (message.action === "youtube_control") {
+      youtubeControl(message.controlAction, message.value).then(sendResponse);
       return true;
     }
     if (message.action === "verify_youtube_playback") {

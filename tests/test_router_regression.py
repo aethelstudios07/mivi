@@ -177,7 +177,7 @@ class FastLaneHitsTests(unittest.TestCase):
         self.assertEqual(fast_router.route_fast("lock screen")["actions"], [{"tool": "windows_setting", "args": {"action": "lock_screen"}}])
 
     def test_play_video_3(self):
-        self.assertEqual(fast_router.route_fast("play video 3")["actions"], [{"tool": "open_youtube_item", "args": {"index": 3}}])
+        self.assertEqual(fast_router.route_fast("play video 3")["actions"], [{"tool": "play_youtube_index", "args": {"index": 3}}])
 
     def test_custom_yaml_macro_trigger(self):
         with tempfile.TemporaryDirectory() as tmp:

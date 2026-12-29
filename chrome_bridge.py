@@ -289,3 +289,17 @@ def play_youtube_index(
     if tab_id is not None:
         params["id"] = int(tab_id)
     return _bridge_instance.call("play_youtube_index", params, timeout=timeout)
+
+
+def youtube_control(
+    action: str,
+    value: Any = None,
+    tab_id: int | None = None,
+    timeout: float = 5.0,
+) -> tuple[bool, Any]:
+    params: dict[str, Any] = {"action": str(action or "").strip().lower()}
+    if value is not None:
+        params["value"] = value
+    if tab_id is not None:
+        params["id"] = int(tab_id)
+    return _bridge_instance.call("youtube_control", params, timeout=timeout)

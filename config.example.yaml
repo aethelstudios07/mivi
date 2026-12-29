@@ -35,10 +35,11 @@ audio:
   silent_text_replies: true
   show_rec_badge: false
   whisper_prompt: >-
-    Open Chrome, close tab, switch tab, VS Code, YouTube, Spotify, Notepad,
-    Explorer, Downloads, Desktop, minimize, maximize, snap left, snap right,
-    arrange windows, take screenshot, paste screenshot, organize folder,
-    save note, lock screen, sleep, standby, exit.
+    Open Chrome, close tab, switch tab, what tabs are open, which tabs are open,
+    switch window, switch to Chrome, scroll to the bottom, paste screenshot,
+    VS Code, YouTube, Spotify, Notepad, Explorer, Downloads, Desktop, minimize,
+    maximize, snap left, snap right, arrange windows, take screenshot,
+    organize folder, save note, lock screen, sleep, standby, exit.
 
 models:
   llm_timeout_seconds: 12
@@ -112,6 +113,12 @@ browser:
   bridge_port: 17373
   # Keep false to control your real daily Chrome via chrome_extension/ without launching a blank profile.
   use_separate_cdp_profile: false
+
+capture:
+  recordings_dir: "notes/recordings"
+  default_fps: 30
+  prefer_hardware_encoder: true
+  auto_dnd_on_record: false
 
 plugins:
   core_os: true

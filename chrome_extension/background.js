@@ -252,6 +252,42 @@ async function handleRpc(method, params) {
     }
     return res;
   }
+  if (method === "youtube_control") {
+    let tab = null;
+    if (params.id) {
+      tab = { id: params.id };
+    } else {
+      const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      if (active.length && String(active[0].url || "").toLowerCase().includes("youtube.com")) {
+        tab = active[0];
+      } else {
+        const allTabs = await listTabs();
+        tab =
+          allTabs.find((t) => String(t.url || "").toLowerCase().includes("youtube.com/watch")) ||
+          allTabs.find((t) => String(t.url || "").toLowerCase().includes("youtube.com")) ||
+          null;
+        if (!tab) {
+          throw new Error("No YouTube tab is open.");
+        }
+        if (params.focus !== false) {
+          await chrome.tabs.update(tab.id, { active: true });
+          if (typeof tab.windowId === "number") {
+            await chrome.windows.update(tab.windowId, { focused: true });
+          }
+          await new Promise((r) => setTimeout(r, 120));
+        }
+      }
+    }
+    const res = await sendToTab(tab.id, {
+      action: "youtube_control",
+      controlAction: String(params.action || "").trim().toLowerCase(),
+      value: typeof params.value === "undefined" ? null : params.value,
+    });
+    if (!res || !res.ok) {
+      throw new Error((res && (res.reason || res.error)) || "YouTube control failed.");
+    }
+    return res;
+  }
   if (method === "click_dom_target") {
     const tab = params.id ? { id: params.id } : await getActiveTab();
     const res = await sendToTab(tab.id, {
