@@ -159,22 +159,23 @@ class SilentTextAndAdaptiveFPSTests(unittest.TestCase):
         pill.text_command_submitted.connect(submitted.append)
         pill.reload_config_requested.connect(lambda: reloaded.append(True))
         try:
-            pill._set_drawer_open(True)
-            self.assertTrue(pill._drawer_open)
+            pill._open_command_bar()
+            self.assertEqual(pill._state, "command_bar")
             self.assertFalse(bool(pill.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus))
+            self.assertFalse(pill._drawer_open)
 
             pill._cmd_input.setText("  volume 25  ")
             pill._submit_text_command()
             self.assertEqual(submitted, ["volume 25"])
             self.assertEqual(pill._cmd_input.text(), "")
-            self.assertFalse(pill._drawer_open)
+            self.assertEqual(pill._state, "idle")
             self.assertTrue(bool(pill.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus))
 
-            # Esc closes drawer cleanly.
-            pill._set_drawer_open(True)
+            # Esc closes command bar cleanly.
+            pill._open_command_bar()
             esc = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
             pill.eventFilter(pill._cmd_input, esc)
-            self.assertFalse(pill._drawer_open)
+            self.assertEqual(pill._state, "idle")
 
             # Reload signal wired cleanly.
             pill.reload_config_requested.emit()

@@ -1,33 +1,71 @@
-"""Floating, draggable Mivi pill with animated eyes and subtitles."""
+"""Floating, draggable Mivi pill with animated eyes, command bar, and dark-glass drawer."""
 
 from __future__ import annotations
 
+import ctypes
 import math
 import os
 import random
 import time
-import ctypes
 from collections import deque
 from typing import Callable
 
-from PyQt6.QtCore import (QEasingCurve, QEvent, QPoint, QPointF, QRectF, QSettings, Qt,
-                          QTimer, QVariantAnimation, pyqtSignal, pyqtSlot)
-from PyQt6.QtGui import (QAction, QColor, QCursor, QFont, QFontMetrics, QIcon, QPainter,
-                         QPainterPath, QPen, QPixmap)
-from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel,
-                             QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
-                             QSystemTrayIcon, QVBoxLayout, QWidget)
+from PyQt6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QPoint,
+    QPointF,
+    QRectF,
+    QSettings,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+    pyqtSignal,
+    pyqtSlot,
+)
+from PyQt6.QtGui import (
+    QAction,
+    QColor,
+    QCursor,
+    QFont,
+    QFontMetrics,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
+from PyQt6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSizePolicy,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
 
 from config import KILL_HOTKEY, NOTES_DIR
 from logger_setup import LOG_FILE, LOGS_DIR
 
 IDLE_WIDTH = 136
 IDLE_HEIGHT = 48
+COMMAND_BAR_WIDTH = 420
+COMMAND_BAR_HEIGHT = 50
 SHADOW_MARGIN = 7
 SUBTITLE_WIDTH = 352
-DRAWER_WIDTH = 430
-DRAWER_HEIGHT = 282
+DRAWER_WIDTH = 400
+DRAWER_HEIGHT = 188
 DRAWER_GAP = 8
+SINGLE_CLICK_DELAY_MS = 220
 ACTIVE_FPS_MS = 16
 IDLE_FPS_MS = 100
 IDLE_STILL_SECONDS = 1.5
@@ -60,16 +98,144 @@ class _ControlCard(QFrame):
         event.accept()
 
 
+class _DarkComboBox(QComboBox):
+    """Minimal flat combo box with a crisp painted chevron (no external icon assets)."""
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(
+            QColor(232, 232, 237, 155),
+            1.4,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+        p.setPen(pen)
+        cx = self.width() - 12.0
+        cy = self.height() / 2.0
+        chev = QPainterPath()
+        chev.moveTo(cx - 3.5, cy - 1.5)
+        chev.lineTo(cx, cy + 2.0)
+        chev.lineTo(cx + 3.5, cy - 1.5)
+        p.drawPath(chev)
+        p.end()
+
+
+class _PillToggle(QWidget):
+    """Minimal Apple-inspired capsule switch with smooth thumb interpolation."""
+
+    toggled = pyqtSignal(bool)
+
+    def __init__(self, label: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._label = label
+        self._checked = False
+        self._pos = 0.0
+        self._font = QFont("Segoe UI", 9)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(26)
+        text_w = QFontMetrics(self._font).horizontalAdvance(label)
+        self.setFixedWidth(34 + 8 + text_w + 4)
+
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(150)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_step)
+
+    def text(self) -> str:
+        return self._label
+
+    def isChecked(self) -> bool:  # noqa: N802
+        return self._checked
+
+    def setChecked(self, checked: bool) -> None:  # noqa: N802
+        value = bool(checked)
+        if self._checked == value:
+            return
+        self._checked = value
+        self._anim.stop()
+        self._anim.setStartValue(self._pos)
+        self._anim.setEndValue(1.0 if value else 0.0)
+        if self.isVisible():
+            self._anim.start()
+        else:
+            self._pos = 1.0 if value else 0.0
+            self.update()
+        self.toggled.emit(value)
+
+    def click(self) -> None:
+        self.setChecked(not self._checked)
+
+    def _on_step(self, value: object) -> None:
+        self._pos = float(value)
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.click()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        del event
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+
+        tw, th = 32.0, 18.0
+        ty = (self.height() - th) / 2.0
+        track = QRectF(0.5, ty, tw, th)
+
+        # Flat neutral track: muted translucent gray off, crisp soft light-gray on.
+        bg = QColor(
+            int(_lerp(255, 240, self._pos)),
+            int(_lerp(255, 240, self._pos)),
+            int(_lerp(255, 244, self._pos)),
+            int(_lerp(34, 228, self._pos)),
+        )
+        p.setPen(QPen(QColor(255, 255, 255, int(_lerp(22, 40, self._pos))), 1))
+        p.setBrush(bg)
+        p.drawRoundedRect(track, th / 2.0, th / 2.0)
+
+        # Capsule thumb
+        kd = 12.0
+        kx = _lerp(3.5, tw - kd - 2.5, self._pos)
+        ky = ty + (th - kd) / 2.0
+        thumb = QColor(
+            int(_lerp(215, 16, self._pos)),
+            int(_lerp(215, 16, self._pos)),
+            int(_lerp(222, 20, self._pos)),
+            245,
+        )
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(thumb)
+        p.drawEllipse(QRectF(kx, ky, kd, kd))
+
+        # Label
+        p.setFont(self._font)
+        p.setPen(QColor(232, 232, 237) if self._checked else QColor(174, 174, 182))
+        p.drawText(
+            QRectF(tw + 9.0, 0.0, self.width() - tw - 9.0, self.height()),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            self._label,
+        )
+        p.end()
+
+
 def _create_tray_icon() -> QIcon:
     pixmap = QPixmap(64, 64)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(QPen(QColor("#555565"), 2))
-    painter.setBrush(QColor("#0a0a0a"))
+    painter.setPen(QPen(QColor(255, 255, 255, 36), 1.5))
+    painter.setBrush(QColor("#0a0a0c"))
     painter.drawRoundedRect(QRectF(3, 12, 58, 40), 20, 20)
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor("#ffffff"))
+    painter.setBrush(QColor("#f5f5f7"))
     for x in (24, 40):
         painter.drawRoundedRect(QRectF(x - 4, 23, 8, 18), 4, 4)
     painter.end()
@@ -77,7 +243,7 @@ def _create_tray_icon() -> QIcon:
 
 
 class MiviPill(QWidget):
-    """Always-on-top overlay whose position survives size animations."""
+    """Always-on-top editorial dark-glass overlay with animated eyes and command bar."""
 
     state_changed = pyqtSignal(str, str, str)
     collapse_requested = pyqtSignal(int)
@@ -112,21 +278,29 @@ class MiviPill(QWidget):
         self.confirmation_requested.connect(self._confirm_action)
         self.emotion_requested.connect(self.set_emotion)
         self._level_provider = level_provider
+
         self._result_view = QPlainTextEdit(self)
         self._result_view.setReadOnly(True)
         self._result_view.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._result_view.setStyleSheet(
-            "QPlainTextEdit { background: #161618; color: #f5f5f7; border: 1px solid #2e2e36;"
-            " border-radius: 8px; padding: 6px; font-size: 12px; }")
+            "QPlainTextEdit { background: rgba(14, 15, 18, 240); color: #f5f5f7;"
+            " border: 1px solid rgba(255, 255, 255, 0.09);"
+            " border-radius: 10px; padding: 8px; font: 9.5pt 'Segoe UI'; }"
+        )
         self._result_view.hide()
+
         self._confirm_bar = QFrame(self)
         self._confirm_bar.setStyleSheet(
             "QFrame { background: transparent; }"
-            "QPushButton { color: #f5f5f7; background: #252529; border: 1px solid #3a3a44;"
-            " border-radius: 7px; padding: 3px 12px; font: 9pt 'Segoe UI'; }"
-            "QPushButton#confirmYes { background: #143326; border-color: #2ecc71; color: #b8f5d0; }"
-            "QPushButton#confirmYes:hover { background: #1c4734; }"
-            "QPushButton#confirmNo:hover { background: #3b2226; border-color: #e04f4f; }"
+            "QPushButton { color: #e8e8ed; background: rgba(255, 255, 255, 0.07);"
+            " border: 1px solid rgba(255, 255, 255, 0.11);"
+            " border-radius: 9px; padding: 4px 14px; font: 9pt 'Segoe UI'; }"
+            "QPushButton:hover { background: rgba(255, 255, 255, 0.13); }"
+            "QPushButton#confirmYes { background: rgba(46, 204, 113, 0.16);"
+            " border-color: rgba(46, 204, 113, 0.42); color: #d4f5e2; }"
+            "QPushButton#confirmYes:hover { background: rgba(46, 204, 113, 0.26); }"
+            "QPushButton#confirmNo:hover { background: rgba(224, 79, 79, 0.20);"
+            " border-color: rgba(224, 79, 79, 0.40); }"
         )
         confirm_layout = QHBoxLayout(self._confirm_bar)
         confirm_layout.setContentsMargins(0, 0, 0, 0)
@@ -142,11 +316,25 @@ class MiviPill(QWidget):
         confirm_layout.addWidget(no_btn)
         confirm_layout.addStretch()
         self._confirm_bar.hide()
+
+        # Minimal borderless command input embedded inside the pill in command_bar mode (no Send button).
+        self._cmd_input = QLineEdit(self)
+        self._cmd_input.setPlaceholderText("Ask Mivi...")
+        self._cmd_input.setStyleSheet(
+            "QLineEdit { background: transparent; color: #f5f5f7; border: none;"
+            " selection-background-color: rgba(255, 255, 255, 0.18);"
+            " font: 10.5pt 'Segoe UI'; padding: 0px 2px; }"
+        )
+        self._cmd_input.returnPressed.connect(self._submit_text_command)
+        self._cmd_input.installEventFilter(self)
+        self._cmd_input.hide()
+
         self._confirm_expiry_timer = QTimer(self)
         self._confirm_expiry_timer.setSingleShot(True)
         self._confirm_expiry_timer.timeout.connect(self._clear_pending_confirm)
         self.pending_confirm_requested.connect(self._show_pending_confirm)
         self.pending_confirm_cleared.connect(self._clear_pending_confirm)
+
         self._state = "idle"
         self._user_text = ""
         self._status_text = ""
@@ -155,6 +343,7 @@ class MiviPill(QWidget):
         self._from_header = self._to_header = self._size
         self._drawer_open = False
         self._drawer_amount = self._from_drawer = self._to_drawer = 0.0
+        self._bar_amount = self._from_bar = self._to_bar = 0.0
         self._from_size = self._size
         self._to_size = self._size
         self._center_x = 0.0
@@ -164,6 +353,7 @@ class MiviPill(QWidget):
         self._press_pos: QPoint | None = None
         self._press_origin: QPoint | None = None
         self._press_time = 0.0
+        self._pending_click_pos: QPoint | None = None
         self._dragging = False
         self._touch_active = False
         self._click_times: deque[float] = deque()
@@ -197,11 +387,10 @@ class MiviPill(QWidget):
         self._eye_width = 13.0
         self._eye_height = 23.0
         self._eye_y = 0.0
-        # Translation, rotation and squash each have a position and velocity.
         self._spring = [0.0] * 4
         self._velocity = [0.0] * 4
         self._user_font = QFont("Segoe UI", 9)
-        self._status_font = QFont("Segoe UI", 10, QFont.Weight.DemiBold)
+        self._status_font = QFont("Segoe UI", 10, QFont.Weight.Medium)
 
         self.setWindowTitle("Mivi")
         self.setAccessibleName("Mivi voice assistant")
@@ -220,7 +409,12 @@ class MiviPill(QWidget):
         self._anim.setEndValue(1.0)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.valueChanged.connect(self._on_anim_step)
-        self._anim.finished.connect(self._sync_drawer)
+        self._anim.finished.connect(self._on_anim_finished)
+
+        self._single_click_timer = QTimer(self)
+        self._single_click_timer.setSingleShot(True)
+        self._single_click_timer.setInterval(SINGLE_CLICK_DELAY_MS)
+        self._single_click_timer.timeout.connect(self._on_single_click_timeout)
 
         self._fx_timer = QTimer(self)
         self._fx_timer.setInterval(ACTIVE_FPS_MS)
@@ -239,14 +433,14 @@ class MiviPill(QWidget):
         self._drawer = self._build_drawer()
         self._outside_timer = QTimer(self)
         self._outside_timer.setInterval(40)
-        self._outside_timer.timeout.connect(self._check_drawer_dismissal)
+        self._outside_timer.timeout.connect(self._check_dismissal)
         self._outside_buttons = 0
         self.wake_status_changed.connect(self.set_wake_word_enabled)
         self.live_status_changed.connect(self.set_live_mode_enabled)
         self._tray: QSystemTrayIcon | None = None
         if QSystemTrayIcon.isSystemTrayAvailable():
             self._tray = QSystemTrayIcon(_create_tray_icon(), self)
-            self._tray.setToolTip("Mivi Voice Assistant (Hold F8 to speak)")
+            self._tray.setToolTip("Mivi Voice Assistant (F8 to speak, double-click to type)")
             self._tray.setContextMenu(self._menu)
             self._tray.show()
         self.reset_position(save=False)
@@ -262,6 +456,7 @@ class MiviPill(QWidget):
     @pyqtSlot(str, int)
     def _show_pending_confirm(self, message: str, expiry_ms: int = 15000) -> None:
         self._confirm_expiry_timer.stop()
+        self._set_drawer_open(False)
         self._apply_state("confirm", "", message)
         self._confirm_bar.show()
         self._confirm_bar.raise_()
@@ -302,93 +497,154 @@ class MiviPill(QWidget):
         card = _ControlCard(self)
         card.setObjectName("controlCard")
         card.setStyleSheet("""
-            QFrame#controlCard { background: #151517; border: 1px solid #2e2e36; border-radius: 14px; }
-            QLabel, QCheckBox { color: #e8e8eb; font: 9pt "Segoe UI"; background: transparent; }
-            QPushButton, QComboBox { color: #f5f5f7; background: #252529;
-                border: 1px solid #38383e; border-radius: 6px; padding: 4px 7px; font: 9pt "Segoe UI"; }
-            QPushButton:hover, QComboBox:hover { background: #333338; }
-            QPushButton#liveToggle:checked { background: #143326; border-color: #2ecc71; color: #b8f5d0; }
-            QLineEdit { color: #f5f5f7; background: #0f0f12; border: 1px solid #383842;
-                border-radius: 7px; padding: 5px 8px; font: 9pt "Segoe UI"; }
-            QLineEdit:focus { border-color: #6b6b80; }
-            QPushButton#sendCmd { background: #2d2d36; border-color: #4a4a58; padding: 5px 11px; }
-            QComboBox QAbstractItemView { color: #f5f5f7; background: #252529; }
+            QFrame#controlCard {
+                background: rgba(14, 15, 18, 240);
+                border: 1px solid rgba(255, 255, 255, 0.09);
+                border-radius: 16px;
+            }
+            QLabel {
+                color: rgba(232, 232, 237, 0.72);
+                font: 8.5pt "Segoe UI";
+                background: transparent;
+            }
+            QFrame#hairline {
+                background: rgba(255, 255, 255, 0.07);
+                border: none;
+                max-height: 1px;
+                min-height: 1px;
+            }
+            QComboBox {
+                color: #f0f0f5;
+                background: rgba(255, 255, 255, 0.05);
+                border: 1px solid rgba(255, 255, 255, 0.09);
+                border-radius: 8px;
+                padding: 3px 22px 3px 9px;
+                font: 8.5pt "Segoe UI";
+                min-height: 24px;
+            }
+            QComboBox:hover {
+                background: rgba(255, 255, 255, 0.09);
+                border-color: rgba(255, 255, 255, 0.14);
+            }
+            QComboBox::drop-down {
+                border: none;
+                width: 20px;
+                background: transparent;
+            }
+            QComboBox::down-arrow {
+                image: none;
+                width: 0px;
+                height: 0px;
+            }
+            QComboBox QAbstractItemView {
+                color: #f5f5f7;
+                background: #141519;
+                border: 1px solid rgba(255, 255, 255, 0.10);
+                selection-background-color: rgba(255, 255, 255, 0.12);
+                outline: 0;
+            }
+            QPushButton {
+                color: #e8e8ed;
+                background: rgba(255, 255, 255, 0.055);
+                border: 1px solid rgba(255, 255, 255, 0.08);
+                border-radius: 8px;
+                padding: 0px 4px;
+                font: 8.5pt "Segoe UI";
+            }
+            QPushButton:hover {
+                background: rgba(255, 255, 255, 0.115);
+                border-color: rgba(255, 255, 255, 0.14);
+            }
+            QPushButton:pressed {
+                background: rgba(255, 255, 255, 0.16);
+            }
+            QPushButton#quitBtn:hover {
+                background: rgba(220, 76, 76, 0.22);
+                border-color: rgba(220, 76, 76, 0.36);
+                color: #ffd8d8;
+            }
         """)
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(6)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(10)
 
-        def row():
-            box = QHBoxLayout()
-            box.setSpacing(6)
-            layout.addLayout(box)
-            return box
-
-        top = row()
-        top.addWidget(QLabel("Mivi controls", card))
-        top.addStretch()
-        reload_btn = QPushButton("Reload Config", card)
-        reload_btn.setToolTip("Reload config.yaml & macros.yaml")
-        reload_btn.clicked.connect(lambda: self._drawer_action(self.reload_config_requested.emit))
-        top.addWidget(reload_btn)
-        listen = QPushButton("Listen", card)
-        listen.clicked.connect(lambda: self._drawer_action(self.listen_requested.emit))
-        top.addWidget(listen)
-
-        cmd_row = row()
-        self._cmd_input = QLineEdit(card)
-        self._cmd_input.setPlaceholderText("Type a command...")
-        self._cmd_input.setClearButtonEnabled(True)
-        self._cmd_input.returnPressed.connect(self._submit_text_command)
-        self._cmd_input.installEventFilter(self)
-        cmd_row.addWidget(self._cmd_input, 1)
-        send_btn = QPushButton("Send", card)
-        send_btn.setObjectName("sendCmd")
-        send_btn.clicked.connect(self._submit_text_command)
-        cmd_row.addWidget(send_btn)
-        toggles = row()
-        self._drawer_wake = QCheckBox("Wake word", card)
+        # Row 1: Compact capsule switches (Wake, Mute, Live)
+        toggles = QHBoxLayout()
+        toggles.setSpacing(14)
+        self._drawer_wake = _PillToggle("Wake", card)
         self._drawer_wake.toggled.connect(self.wake_word_toggled.emit)
         toggles.addWidget(self._drawer_wake)
-        self._drawer_mute = QCheckBox("Mute TTS", card)
+
+        self._drawer_mute = _PillToggle("Mute", card)
         self._drawer_mute.toggled.connect(self.mute_toggled.emit)
         toggles.addWidget(self._drawer_mute)
+
+        self._drawer_live = _PillToggle("Live", card)
+        self._drawer_live.toggled.connect(self.live_mode_toggled.emit)
+        toggles.addWidget(self._drawer_live)
         toggles.addStretch()
-        voice = row()
-        voice.addWidget(QLabel("Voice", card))
-        voice.addStretch()
-        self._drawer_voice = QComboBox(card)
+        layout.addLayout(toggles)
+
+        # Row 2: Compact Voice & Provider selectors
+        selectors = QHBoxLayout()
+        selectors.setSpacing(10)
+        voice_col = QHBoxLayout()
+        voice_col.setSpacing(6)
+        voice_col.addWidget(QLabel("Voice", card))
+        self._drawer_voice = _DarkComboBox(card)
+        self._drawer_voice.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
         self._drawer_voice.addItems(["Edge TTS", "ElevenLabs"])
         self._drawer_voice.currentIndexChanged.connect(lambda i: self.voice_engine_changed.emit(i == 1))
-        voice.addWidget(self._drawer_voice)
-        provider = row()
-        provider.addWidget(QLabel("Provider", card))
-        provider.addStretch()
-        self._drawer_provider = QComboBox(card)
+        voice_col.addWidget(self._drawer_voice, 1)
+        selectors.addLayout(voice_col, 4)
+
+        prov_col = QHBoxLayout()
+        prov_col.setSpacing(6)
+        prov_col.addWidget(QLabel("Provider", card))
+        self._drawer_provider = _DarkComboBox(card)
+        self._drawer_provider.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
         self._drawer_provider.addItems(["Auto Failover", "Groq", "OpenRouter", "Gemini", "NVIDIA"])
         self._drawer_provider.currentTextChanged.connect(self.provider_changed.emit)
-        provider.addWidget(self._drawer_provider)
-        live_row = row()
-        self._drawer_live = QPushButton("Live Mode: OFF", card)
-        self._drawer_live.setObjectName("liveToggle")
-        self._drawer_live.setCheckable(True)
-        self._drawer_live.setChecked(False)
-        self._drawer_live.toggled.connect(self._on_live_button_toggled)
-        live_row.addWidget(self._drawer_live)
-        calibrate = QPushButton("Calibrate Mic", card)
-        calibrate.clicked.connect(lambda: self._drawer_action(self.calibrate_mic_requested.emit))
-        live_row.addWidget(calibrate)
-        actions = row()
-        for label, callback in (
-            ("Screenshot", lambda: self._drawer_action(self.screenshot_requested.emit)),
-            ("Open Notes", self._open_notes_folder),
-            ("View Logs", self._open_logs),
-            ("Reset Position", lambda: self._drawer_action(self.reset_position)),
-            ("Quit", lambda: self._drawer_action(self.quit_requested.emit)),
-        ):
-            button = QPushButton(label, card)
-            button.clicked.connect(lambda checked=False, fn=callback: fn())
-            actions.addWidget(button)
+        prov_col.addWidget(self._drawer_provider, 1)
+        selectors.addLayout(prov_col, 5)
+        layout.addLayout(selectors)
+
+        hairline = QFrame(card)
+        hairline.setObjectName("hairline")
+        hairline.setFrameShape(QFrame.Shape.HLine)
+        layout.addWidget(hairline)
+
+        # Rows 3-4: Clean 2-row utility grid (consistent height and spacing)
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(6)
+        buttons = (
+            (0, 0, "Listen", lambda: self._drawer_action(self.listen_requested.emit)),
+            (0, 1, "Screenshot", lambda: self._drawer_action(self.screenshot_requested.emit)),
+            (0, 2, "Calibrate", lambda: self._drawer_action(self.calibrate_mic_requested.emit)),
+            (0, 3, "Notes", self._open_notes_folder),
+            (1, 0, "Logs", self._open_logs),
+            (1, 1, "Reload", lambda: self._drawer_action(self.reload_config_requested.emit)),
+            (1, 2, "Reset", lambda: self._drawer_action(self.reset_position)),
+            (1, 3, "Quit", lambda: self._drawer_action(self.quit_requested.emit)),
+        )
+        for r, c, label, callback in buttons:
+            btn = QPushButton(label, card)
+            btn.setFixedHeight(28)
+            btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            if label == "Quit":
+                btn.setObjectName("quitBtn")
+            btn.clicked.connect(lambda checked=False, fn=callback: fn())
+            grid.addWidget(btn, r, c)
+        for c in range(4):
+            grid.setColumnStretch(c, 1)
+        layout.addLayout(grid)
+
         card.hide()
         return card
 
@@ -399,9 +655,10 @@ class MiviPill(QWidget):
     def _submit_text_command(self) -> None:
         text = self._cmd_input.text().strip()
         if not text:
+            self._close_command_bar()
             return
         self._cmd_input.clear()
-        self._set_drawer_open(False)
+        self._close_command_bar()
         self.text_command_submitted.emit(text)
 
     def _set_focusable(self, focusable: bool) -> None:
@@ -414,46 +671,97 @@ class MiviPill(QWidget):
         if was_visible:
             self.show()
 
+    def _open_command_bar(self) -> None:
+        """Expand horizontally into the frameless Ask Mivi... command bar (eyes move right)."""
+        self._single_click_timer.stop()
+        self._pending_click_pos = None
+        if self._drawer_open:
+            self._drawer_open = False
+        self._collapse_timer.stop()
+        self._confirm_bar.hide()
+        self._result_view.hide()
+        self._state = "command_bar"
+        self._user_text = ""
+        self._status_text = ""
+        self._blink_timer.stop()
+        self._blink_started = None
+        self._set_focusable(True)
+        self._outside_buttons = 0
+        self._outside_timer.start()
+        self._wake_fx()
+        self._resize_for_state()
+        QTimer.singleShot(40, self._focus_cmd_input)
+
+    def _close_command_bar(self) -> None:
+        if self._state != "command_bar":
+            return
+        self._outside_timer.stop()
+        self._cmd_input.clear()
+        self._cmd_input.clearFocus()
+        self._cmd_input.hide()
+        self._set_focusable(False)
+        self._apply_state("idle", "", "")
+
     def _set_drawer_open(self, opened: bool) -> None:
+        if opened and self._state == "command_bar":
+            self._close_command_bar()
         if self._drawer_open == opened:
             return
         self._drawer_open = opened
         self._wake_fx()
         if opened:
-            self._set_focusable(True)
             self._outside_buttons = 0
             self._outside_timer.start()
         else:
             self._outside_timer.stop()
-            self._cmd_input.clearFocus()
-            self._set_focusable(False)
         self._resize_for_state()
-        if opened:
-            QTimer.singleShot(30, self._focus_cmd_input)
 
     def _focus_cmd_input(self) -> None:
-        if self._drawer_open and self._drawer.isVisible():
+        if self._state == "command_bar":
+            self._sync_command_input()
             self.activateWindow()
             self._cmd_input.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _sync_command_input(self) -> None:
+        if self._state != "command_bar" and self._bar_amount <= 0.25:
+            self._cmd_input.hide()
+            return
+        m = SHADOW_MARGIN
+        w = min(self._header_size[0], self.width() - 2 * m)
+        h = min(self._header_size[1], self.height() - 2 * m)
+        left = (self.width() - w) / 2
+        if self._bar_amount > 0.28 and w > 180:
+            input_x = round(left + 22)
+            input_w = max(40, round(w - 106))
+            input_h = 28
+            input_y = round(m + (h - input_h) / 2)
+            self._cmd_input.setGeometry(input_x, input_y, input_w, input_h)
+            self._cmd_input.show()
+            self._cmd_input.raise_()
+        else:
+            self._cmd_input.hide()
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         if obj is getattr(self, "_cmd_input", None) and event.type() == QEvent.Type.KeyPress:
             if event.key() == Qt.Key.Key_Escape:
-                self._set_drawer_open(False)
+                self._close_command_bar()
                 return True
         return super().eventFilter(obj, event)
 
-    def _check_drawer_dismissal(self) -> None:
-        if not self._drawer_open or QApplication.activePopupWidget() is not None:
+    def _check_dismissal(self) -> None:
+        if (not self._drawer_open and self._state != "command_bar") or QApplication.activePopupWidget() is not None:
             return
         if os.name != "nt":
             return
-        # The pill does not take focus, so observe outside clicks and Escape globally.
         state = ctypes.windll.user32.GetAsyncKeyState
         buttons = (1 if state(0x01) & 0x8000 else 0) | (2 if state(0x02) & 0x8000 else 0)
-        if state(0x1B) & 0x8000 or (buttons & ~self._outside_buttons and
-                                   not self.geometry().contains(QCursor.pos())):
-            self._set_drawer_open(False)
+        esc_pressed = bool(state(0x1B) & 0x8000)
+        outside_click = bool(buttons & ~self._outside_buttons) and not self.geometry().contains(QCursor.pos())
+        if esc_pressed or outside_click:
+            if self._state == "command_bar":
+                self._close_command_bar()
+            if self._drawer_open:
+                self._set_drawer_open(False)
         self._outside_buttons = buttons
 
     def _sync_drawer(self) -> None:
@@ -462,19 +770,27 @@ class MiviPill(QWidget):
             return
         if self._drawer_amount <= 0.01:
             return
-        self._drawer.setGeometry((self.width() - DRAWER_WIDTH) // 2,
-                                 round(SHADOW_MARGIN + self._header_size[1] + DRAWER_GAP),
-                                 DRAWER_WIDTH, DRAWER_HEIGHT)
+        self._drawer.setGeometry(
+            (self.width() - DRAWER_WIDTH) // 2,
+            round(SHADOW_MARGIN + self._header_size[1] + DRAWER_GAP),
+            DRAWER_WIDTH,
+            DRAWER_HEIGHT,
+        )
         self._drawer.show()
         self._drawer.raise_()
+
+    def _on_anim_finished(self) -> None:
+        self._sync_drawer()
+        self._sync_command_input()
 
     def _build_menu(self) -> QMenu:
         menu = QMenu()
         menu.setStyleSheet("""
-            QMenu { background: #161618; color: #f5f5f7; border: 1px solid #3a3a4a;
-                    border-radius: 8px; padding: 4px; font: 9pt "Segoe UI"; }
-            QMenu::item { padding: 6px 14px; border-radius: 5px; }
-            QMenu::item:selected { background: #303038; }
+            QMenu { background: rgba(14, 15, 18, 245); color: #f0f0f5;
+                    border: 1px solid rgba(255, 255, 255, 0.10);
+                    border-radius: 10px; padding: 4px; font: 9pt "Segoe UI"; }
+            QMenu::item { padding: 6px 14px; border-radius: 6px; }
+            QMenu::item:selected { background: rgba(255, 255, 255, 0.10); }
         """)
         stop = QAction(f"Stop / Cancel ({KILL_HOTKEY.upper()})", menu)
         stop.triggered.connect(lambda checked=False: self.cancel_requested.emit())
@@ -483,6 +799,9 @@ class MiviPill(QWidget):
         self._wake_action.setCheckable(True)
         self._wake_action.triggered.connect(self.wake_word_toggled.emit)
         menu.addAction(self._wake_action)
+        type_action = QAction("Ask Mivi... (Double-click)", menu)
+        type_action.triggered.connect(lambda checked=False: self._open_command_bar())
+        menu.addAction(type_action)
         reset = QAction("Reset Position", menu)
         reset.triggered.connect(lambda checked=False: self.reset_position())
         menu.addAction(reset)
@@ -507,14 +826,9 @@ class MiviPill(QWidget):
         self._drawer_wake.setChecked(enabled)
         self._drawer_wake.blockSignals(False)
 
-    def _on_live_button_toggled(self, enabled: bool) -> None:
-        self._drawer_live.setText("Live Mode: ON" if enabled else "Live Mode: OFF")
-        self.live_mode_toggled.emit(enabled)
-
     def set_live_mode_enabled(self, enabled: bool) -> None:
         self._drawer_live.blockSignals(True)
         self._drawer_live.setChecked(bool(enabled))
-        self._drawer_live.setText("Live Mode: ON" if enabled else "Live Mode: OFF")
         self._drawer_live.blockSignals(False)
 
     def set_voice_engine(self, elevenlabs: bool) -> None:
@@ -572,7 +886,6 @@ class MiviPill(QWidget):
             y = int(_clamp(y, geo.y(), geo.y() + geo.height()))
             self._screen_name, self._center_x, self._top_y = name, x, y
             self._apply_geometry()
-            # Keep the anchor on the visible screen after resolution changes.
             self._center_x = self.x() + self.width() / 2
             self._top_y = self.y() + SHADOW_MARGIN
         except (TypeError, ValueError, OverflowError):
@@ -601,10 +914,13 @@ class MiviPill(QWidget):
         pos = self._bounded_position(pos, width, height, self._current_screen())
         self.setGeometry(pos.x(), pos.y(), width, height)
         if self._state == "result":
-            self._result_view.setGeometry(20, SHADOW_MARGIN + IDLE_HEIGHT + 5,
-                                          max(1, width - 40), max(1, round(self._header_size[1]) - 62))
+            self._result_view.setGeometry(
+                20, SHADOW_MARGIN + IDLE_HEIGHT + 5,
+                max(1, width - 40), max(1, round(self._header_size[1]) - 62),
+            )
         if self._state == "confirm":
             self._confirm_bar.setGeometry(20, SHADOW_MARGIN + 78, max(1, width - 40), 28)
+        self._sync_command_input()
 
     def _pointer_press(self, pos: QPoint) -> None:
         self._wake_fx()
@@ -671,12 +987,39 @@ class MiviPill(QWidget):
                 self.set_emotion("angry", 2000)
             else:
                 self.set_emotion("squinch", 350)
-            self._set_drawer_open(not self._drawer_open)
+
+            if self._state == "command_bar":
+                # Clicking the eyes region collapses command_bar cleanly.
+                local = self.mapFromGlobal(pos)
+                if local.x() >= self.width() - 88:
+                    self._close_command_bar()
+            elif self._single_click_timer.isActive():
+                self._single_click_timer.stop()
+                self._pending_click_pos = None
+                self._open_command_bar()
+            else:
+                self._pending_click_pos = pos
+                self._single_click_timer.start()
         self._press_pos = self._press_origin = None
         self._dragging = False
         self._last_drag_pos = None
         self._last_drag_dir = 0
         self._shake_reversals.clear()
+
+    def _on_single_click_timeout(self) -> None:
+        self._pending_click_pos = None
+        if self._state == "command_bar":
+            return
+        self._set_drawer_open(not self._drawer_open)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._single_click_timer.stop()
+            self._pending_click_pos = None
+            self._open_command_bar()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     @pyqtSlot(str, int)
     def set_emotion(self, emotion: str, duration_ms: int = 1800) -> None:
@@ -709,7 +1052,6 @@ class MiviPill(QWidget):
         local = self.mapFromGlobal(global_pos)
         dx = _clamp((local.x() - self.width() / 2) / max(1, self.width() / 2), -1, 1)
         dy = _clamp((local.y() - IDLE_HEIGHT / 2 - SHADOW_MARGIN) / (IDLE_HEIGHT / 2), -1, 1)
-        # A centered tap still gives a small upward flick.
         self._velocity[0] += (dx if abs(dx) > 0.15 else 0.25) * 65
         self._velocity[1] += (dy if abs(dy) > 0.15 else -0.65) * 50
         self._velocity[2] += (dx if abs(dx) > 0.15 else 0.25) * 80
@@ -767,6 +1109,13 @@ class MiviPill(QWidget):
 
     def _apply_state(self, state: str, user_text: str, status_text: str) -> None:
         self._collapse_timer.stop()
+        if self._state == "command_bar" and state != "command_bar":
+            self._cmd_input.clear()
+            self._cmd_input.clearFocus()
+            self._cmd_input.hide()
+            self._set_focusable(False)
+            if not self._drawer_open:
+                self._outside_timer.stop()
         if state == "error" and self._state != "error":
             self._error_started = time.monotonic()
         self._state = state
@@ -776,7 +1125,7 @@ class MiviPill(QWidget):
         self._confirm_bar.setVisible(state == "confirm")
         if state == "result":
             self._result_view.setPlainText(self._status_text)
-        if state == "listening":
+        if state == "listening" and not self._status_text:
             self._status_text = "Listening..."
         self._resize_for_state()
 
@@ -784,7 +1133,7 @@ class MiviPill(QWidget):
         self._blink_started = None
         self._double_pending = False
         self._second_blink = False
-        if state == "idle":
+        if state in {"idle", "command_bar"}:
             self._level = 0.0
             self._schedule_blink()
         self._wake_fx()
@@ -793,16 +1142,20 @@ class MiviPill(QWidget):
     def _resize_for_state(self) -> None:
         if self._state == "idle":
             header = (IDLE_WIDTH, IDLE_HEIGHT)
+        elif self._state == "command_bar":
+            header = (COMMAND_BAR_WIDTH, COMMAND_BAR_HEIGHT)
         elif self._state == "listening":
-            header = (200, 76)
+            header = (224, 76)
         elif self._state == "result":
             header = (SUBTITLE_WIDTH, 220)
         elif self._state == "confirm":
             header = (SUBTITLE_WIDTH, 118)
         else:
             header = (SUBTITLE_WIDTH, 98 if self._user_text else 76)
-        target = (max(header[0], DRAWER_WIDTH) if self._drawer_open else header[0],
-                  header[1] + DRAWER_GAP + DRAWER_HEIGHT if self._drawer_open else header[1])
+        target = (
+            max(header[0], DRAWER_WIDTH) if self._drawer_open else header[0],
+            header[1] + DRAWER_GAP + DRAWER_HEIGHT if self._drawer_open else header[1],
+        )
 
         self._anim.stop()
         self._from_size = self._size
@@ -811,11 +1164,18 @@ class MiviPill(QWidget):
         self._to_header = tuple(map(float, header))
         self._from_drawer = self._drawer_amount
         self._to_drawer = 1.0 if self._drawer_open else 0.0
-        if self._from_size != self._to_size or self._from_header != self._to_header:
-            self._anim.setDuration(280)
+        self._from_bar = self._bar_amount
+        self._to_bar = 1.0 if self._state == "command_bar" else 0.0
+        if (
+            self._from_size != self._to_size
+            or self._from_header != self._to_header
+            or self._from_bar != self._to_bar
+        ):
+            self._anim.setDuration(240 if self._state == "command_bar" else 260)
             self._anim.start()
         else:
             self._sync_drawer()
+            self._sync_command_input()
 
     def _schedule_collapse(self, delay_ms: int) -> None:
         self._collapse_timer.start(max(0, delay_ms))
@@ -828,8 +1188,10 @@ class MiviPill(QWidget):
         self._size = tuple(a + (b - a) * t for a, b in zip(self._from_size, self._to_size))
         self._header_size = tuple(a + (b - a) * t for a, b in zip(self._from_header, self._to_header))
         self._drawer_amount = _lerp(self._from_drawer, self._to_drawer, t)
+        self._bar_amount = _lerp(self._from_bar, self._to_bar, t)
         self._apply_geometry()
         self._sync_drawer()
+        self._sync_command_input()
         self.update()
 
     def _schedule_blink(self) -> None:
@@ -841,7 +1203,7 @@ class MiviPill(QWidget):
             self._blink_timer.start(random.randint(3000, 5000))
 
     def _start_blink(self) -> None:
-        if self._state == "idle":
+        if self._state in {"idle", "command_bar"}:
             now = time.monotonic()
             self._blink_started = now
             self._wake_fx(now)
@@ -943,6 +1305,14 @@ class MiviPill(QWidget):
 
         self.update()
 
+    def _eye_center_local(self, left: float, w: float, m: float) -> tuple[float, float]:
+        """Compute local eye pair center, gliding smoothly to the right in command_bar mode."""
+        center_x = left + w / 2.0
+        right_x = left + w - 42.0
+        cx = _lerp(center_x, right_x, self._bar_amount)
+        cy = m + (_lerp(IDLE_HEIGHT, COMMAND_BAR_HEIGHT, self._bar_amount)) / 2.0
+        return cx, cy
+
     def _update_gaze(self, now: float, dt: float, cursor: QPoint | None = None) -> None:
         if cursor is None:
             cursor = QCursor.pos()
@@ -950,12 +1320,18 @@ class MiviPill(QWidget):
             self._cursor_still_since = now
             self._idle_glance_until = 0.0
             self._last_cursor = cursor
-        eye_center = self.mapToGlobal(QPoint(self.width() // 2, SHADOW_MARGIN + IDLE_HEIGHT // 2))
+        m = SHADOW_MARGIN
+        w = min(self._header_size[0], self.width() - 2 * m)
+        left = (self.width() - w) / 2.0
+        lx, ly = self._eye_center_local(left, w, m)
+        eye_center = self.mapToGlobal(QPoint(round(lx), round(ly)))
         delta = cursor - eye_center
         distance = math.hypot(delta.x(), delta.y())
         divisor = max(240.0, distance)
         target = QPointF(delta.x() / divisor, delta.y() / divisor)
-        if self._state == "idle" and now - self._cursor_still_since > 2.5:
+        if self._state == "command_bar":
+            target = target * 0.25
+        elif self._state == "idle" and now - self._cursor_still_since > 2.5:
             if now >= self._idle_glance_next:
                 angle = random.uniform(0, 2 * math.pi)
                 self._idle_glance = QPointF(math.cos(angle) * 0.75, math.sin(angle) * 0.55)
@@ -968,13 +1344,17 @@ class MiviPill(QWidget):
         elif self._state in {"speaking", "action"}:
             target = target * 0.35
         alpha = 1 - math.exp(-9 * dt)
-        self._gaze = QPointF(_lerp(self._gaze.x(), target.x(), alpha),
-                             _lerp(self._gaze.y(), target.y(), alpha))
+        self._gaze = QPointF(
+            _lerp(self._gaze.x(), target.x(), alpha),
+            _lerp(self._gaze.y(), target.y(), alpha),
+        )
 
     def _update_eye_motion(self, now: float, dt: float) -> None:
         width, height, y = 13.0, 23.0, 0.0
         if now - self._boop_started < BOOP_SECONDS:
             width, height = 16.0, 28.0
+        elif self._state == "command_bar":
+            width, height = 10.5, 20.0
         elif self._state == "listening":
             width, height = 15.0 + self._level, 25.0 + self._level * 2
         elif self._state in {"speaking", "action"}:
@@ -990,7 +1370,6 @@ class MiviPill(QWidget):
         self._eye_y = _lerp(self._eye_y, y, alpha)
 
     def _step_spring(self, dt: float) -> None:
-        # Small integration steps keep the damped spring stable after a delayed frame.
         steps = max(1, math.ceil(dt / 0.008))
         step = dt / steps
         for _ in range(steps):
@@ -1021,82 +1400,71 @@ class MiviPill(QWidget):
         painter.rotate(_clamp(angle, -2.2, 2.2) * min(1.0, IDLE_WIDTH / w))
         painter.scale(1 + stretch, 1 - stretch * 1.5)
         painter.translate(-center.x(), -center.y())
-        radius = min(24, h / 2) if self._state == "result" else h / 2
+
+        radius = min(22, h / 2) if self._state == "result" else h / 2
         path = QPainterPath()
         path.addRoundedRect(rect, radius, radius)
-        # A quiet neutral rim and inner sheen define the capsule.
-        breath = (0.5 + 0.5 * math.sin((time.monotonic() - self._epoch) * 1.8)
-                  if self._state == "idle" else 0.5)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.fillPath(path, QColor("#0a0a0a"))
+
+        # Flat editorial dark-glass fill — no gradients, no neon glows.
+        painter.fillPath(path, QColor(12, 13, 16, 244))
+
         elapsed = time.monotonic() - self._flash_started
         flash = max(0.0, 1 - elapsed / 0.8) * abs(math.sin(elapsed * 18)) if elapsed < 0.8 else 0
-        rim = QColor(int(46 + 110 * flash), int(46 + 110 * flash), int(54 + 110 * flash))
-        rim_width = 1 + flash
+        rim = QColor(255, 255, 255, int(24 + 90 * flash))
+        rim_width = 1.0
         if self._emotion_draw and self._emotion_blend > 0.01:
             emo_elapsed = time.monotonic() - self._emotion_started
             b = self._emotion_blend
             if self._emotion_draw == "rewarding":
-                shimmer = 0.55 + 0.45 * math.sin(emo_elapsed * 6.0)
+                shimmer = 0.55 + 0.45 * math.sin(emo_elapsed * 5.0)
                 tint = QColor(245, 197, 66)
-                a = 0.48 * b * shimmer
+                a = 0.34 * b * shimmer
                 rim = QColor(
-                    int(_lerp(rim.red(), tint.red(), a)),
-                    int(_lerp(rim.green(), tint.green(), a)),
-                    int(_lerp(rim.blue(), tint.blue(), a)),
+                    int(_lerp(255, tint.red(), a)),
+                    int(_lerp(255, tint.green(), a)),
+                    int(_lerp(255, tint.blue(), a)),
+                    int(_lerp(24, 92, a)),
                 )
-                rim_width = max(rim_width, 1.0 + 0.7 * b * shimmer)
-            elif self._emotion_draw == "excited":
-                pulse = 0.5 + 0.5 * math.sin(emo_elapsed * 14.0)
-                a = 0.55 * b * pulse
-                rim = QColor(
-                    int(_lerp(rim.red(), 245, a)),
-                    int(_lerp(rim.green(), 245, a)),
-                    int(_lerp(rim.blue(), 250, a)),
-                )
-                rim_width = max(rim_width, 1.0 + 0.8 * b * pulse)
             elif self._emotion_draw == "angry":
-                a = 0.45 * b
-                rim = QColor(
-                    int(_lerp(rim.red(), 224, a)),
-                    int(_lerp(rim.green(), 79, a)),
-                    int(_lerp(rim.blue(), 79, a)),
-                )
-                rim_width = max(rim_width, 1.0 + 0.6 * b)
+                a = 0.38 * b
+                rim = QColor(224, 79, 79, int(_lerp(24, 110, a)))
             elif self._emotion_draw == "stressed":
-                a = 0.36 * b * (0.7 + 0.3 * math.sin(emo_elapsed * 10.0))
-                rim = QColor(
-                    int(_lerp(rim.red(), 245, a)),
-                    int(_lerp(rim.green(), 158, a)),
-                    int(_lerp(rim.blue(), 11, a)),
-                )
+                a = 0.30 * b
+                rim = QColor(245, 158, 11, int(_lerp(24, 96, a)))
+            elif self._emotion_draw == "excited":
+                pulse = 0.5 + 0.5 * math.sin(emo_elapsed * 12.0)
+                rim = QColor(255, 255, 255, int(24 + 44 * b * pulse))
+
         painter.setPen(QPen(rim, rim_width))
         painter.drawPath(path)
         painter.setClipPath(path)
 
-        cx = left + w / 2
-        cy = m + IDLE_HEIGHT / 2
-        # The faint reflection moves against the gaze.
-        reflection = QPainterPath()
-        shift = -self._gaze.x() * 3
-        lift = -self._gaze.y() * 0.5
-        reflection.moveTo(cx - w * 0.19 + shift, m + 1.5 + lift)
-        reflection.quadTo(cx + shift, m + 0.7 + lift, cx + w * 0.19 + shift, m + 1.5 + lift)
-        painter.setPen(QPen(QColor(205, 205, 210, int(20 + 10 * breath)), 1))
-        painter.drawPath(reflection)
+        # Subtle vertical hairline separating input field and eyes in command_bar mode.
+        if self._bar_amount > 0.45:
+            sep_x = left + w - 76.0
+            sep_alpha = int(22 * _clamp((self._bar_amount - 0.45) / 0.55, 0.0, 1.0))
+            painter.setPen(QPen(QColor(255, 255, 255, sep_alpha), 1))
+            painter.drawLine(QPointF(sep_x, m + 13), QPointF(sep_x, m + h - 13))
+
+        cx, cy = self._eye_center_local(left, w, m)
         self._draw_eyes(painter, cx, cy)
-        if self._state != "idle" or h > IDLE_HEIGHT:
+
+        if self._state not in {"idle", "command_bar"} or h > COMMAND_BAR_HEIGHT:
             opacity = max(0.0, min(1.0, (h - IDLE_HEIGHT) / 24))
             if opacity > 0.01 and self._state != "result":
                 painter.setOpacity(opacity)
                 if self._user_text:
-                    self._draw_line(painter, self._user_text, self._user_font, QColor("#a1a1ad"),
-                                    left + 22, m + 48, w - 44, 19)
+                    self._draw_line(
+                        painter, self._user_text, self._user_font, QColor(161, 161, 173),
+                        left + 22, m + 48, w - 44, 19,
+                    )
                     status_y = m + 68
                 else:
                     status_y = m + 48
-                self._draw_line(painter, self._status_text, self._status_font, QColor("#f5f5f7"),
-                                left + 22, status_y, w - 44, 22)
+                self._draw_line(
+                    painter, self._status_text, self._status_font, QColor("#f5f5f7"),
+                    left + 22, status_y, w - 44, 22,
+                )
         painter.end()
 
     @staticmethod
@@ -1117,23 +1485,19 @@ class MiviPill(QWidget):
             return
 
         width = self._eye_width
+        sep = _lerp(15.0, 12.0, self._bar_amount)
+        gaze_scale = _lerp(1.0, 0.5, self._bar_amount)
         painter.setPen(Qt.PenStyle.NoPen)
-        for index, offset in enumerate((-15, 15)):
+        painter.setBrush(QColor("#f5f5f7"))
+        for index, offset in enumerate((-sep, sep)):
             height = self._eye_height
             if self._blink_started is not None and now - self._boop_started >= BOOP_SECONDS:
                 delay = 0.065 * index if self._blink_kind == "asymmetric" else 0
                 t = _clamp((now - self._blink_started - delay) / 0.22, 0, 1)
                 height *= 1 - 0.94 * math.sin(math.pi * t) ** 2
-            x = cx + offset + _clamp(self._gaze.x(), -1, 1) * 6
-            y = cy + self._eye_y + _clamp(self._gaze.y(), -1, 1) * 4
-            for spread, alpha in ((2, 10), (1, 22)):
-                painter.setBrush(QColor(245, 245, 247, alpha))
-                painter.drawRoundedRect(QRectF(x - width / 2 - spread, y - height / 2 - spread,
-                                               width + spread * 2, height + spread * 2),
-                                        min(width, height) / 2 + spread,
-                                        min(width, height) / 2 + spread)
+            x = cx + offset + _clamp(self._gaze.x(), -1, 1) * 6 * gaze_scale
+            y = cy + self._eye_y + _clamp(self._gaze.y(), -1, 1) * 4 * gaze_scale
             eye = QRectF(x - width / 2, y - height / 2, width, height)
-            painter.setBrush(QColor("#f5f5f7"))
             radius = min(width, height) / 2
             painter.drawRoundedRect(eye, radius, radius)
 
@@ -1141,27 +1505,30 @@ class MiviPill(QWidget):
         self, painter: QPainter, cx: float, cy: float, now: float, emo: str, blend: float
     ) -> None:
         elapsed = max(0.0, now - self._emotion_started)
-        base_gaze_x = _clamp(self._gaze.x(), -1, 1) * 6
-        base_gaze_y = _clamp(self._gaze.y(), -1, 1) * 4
+        sep = _lerp(15.0, 12.0, self._bar_amount)
+        gaze_scale = _lerp(1.0, 0.5, self._bar_amount)
+        base_gaze_x = _clamp(self._gaze.x(), -1, 1) * 6 * gaze_scale
+        base_gaze_y = _clamp(self._gaze.y(), -1, 1) * 4 * gaze_scale
+        bg_cut = QColor(12, 13, 16, 255)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         def draw_stroke_eye(path: QPainterPath, stroke_width: float) -> None:
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            for spread, alpha in ((4.0, 14), (2.0, 28)):
-                painter.setPen(QPen(QColor(245, 245, 247, int(alpha * blend)),
-                                    stroke_width + spread, Qt.PenStyle.SolidLine,
-                                    Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-                painter.drawPath(path)
-            painter.setPen(QPen(QColor(245, 245, 247, int(255)),
-                                stroke_width, Qt.PenStyle.SolidLine,
-                                Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setPen(
+                QPen(
+                    QColor("#f5f5f7"),
+                    stroke_width,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin,
+                )
+            )
             painter.drawPath(path)
 
         if emo == "squinch":
-            # Tight > < chevrons with a quick compression bounce.
             squeeze = 1.0 - 0.22 * math.exp(-elapsed * 8.0) * math.cos(elapsed * 26.0)
-            for index, offset in enumerate((-15.0, 15.0)):
+            for index, offset in enumerate((-sep, sep)):
                 ex = cx + offset + base_gaze_x * 0.25
                 ey = cy + self._eye_y + base_gaze_y * 0.2
                 s = 6.5 * blend * squeeze
@@ -1170,27 +1537,25 @@ class MiviPill(QWidget):
                 chevron.moveTo(ex - sign * s, ey - s * 0.78)
                 chevron.lineTo(ex + sign * s, ey)
                 chevron.lineTo(ex - sign * s, ey + s * 0.78)
-                draw_stroke_eye(chevron, 3.8)
+                draw_stroke_eye(chevron, 3.6)
             painter.restore()
             return
 
         if emo in {"happy", "rewarding"}:
-            # Upward smiling arcs (^ ^) with a gentle float.
             lift = math.sin(elapsed * 5.0) * -2.2 * blend
-            for offset in (-15.0, 15.0):
+            for offset in (-sep, sep):
                 ex = cx + offset + base_gaze_x * 0.35
                 ey = cy + self._eye_y + lift + base_gaze_y * 0.25 + 2.0
-                w = 15.0 * blend + 2.0
-                h = 10.5 * blend + 1.0
+                w = 14.0 * blend + 2.0
+                h = 10.0 * blend + 1.0
                 arc = QPainterPath()
                 arc.moveTo(ex - w / 2, ey + h * 0.15)
                 arc.quadTo(ex, ey - h, ex + w / 2, ey + h * 0.15)
-                draw_stroke_eye(arc, 4.0)
+                draw_stroke_eye(arc, 3.8)
             painter.restore()
             return
 
-        # Solid-eye emotions: excited, angry, scared, stressed, flicker, confused, sleepy.
-        eye_offsets = (-15.0, 15.0)
+        eye_offsets = (-sep, sep)
         shake_x = 0.0
         shake_y = 0.0
         alpha_mult = 1.0
@@ -1199,34 +1564,33 @@ class MiviPill(QWidget):
         y_shifts = [0.0, 0.0]
 
         if emo == "excited":
-            width_mults = [1.0 + 0.24 * blend, 1.0 + 0.24 * blend]
-            height_mults = [1.0 + 0.18 * blend, 1.0 + 0.18 * blend]
-            hop = abs(math.sin(elapsed * 12.0)) * -4.2 * math.exp(-elapsed * 1.4)
+            width_mults = [1.0 + 0.22 * blend, 1.0 + 0.22 * blend]
+            height_mults = [1.0 + 0.16 * blend, 1.0 + 0.16 * blend]
+            hop = abs(math.sin(elapsed * 12.0)) * -4.0 * math.exp(-elapsed * 1.4)
             shake_y = hop * blend
         elif emo == "angry":
-            shake_x = math.sin(elapsed * 46.0) * 2.6 * math.exp(-elapsed * 2.2) * blend
+            shake_x = math.sin(elapsed * 46.0) * 2.4 * math.exp(-elapsed * 2.2) * blend
             width_mults = [1.0 + 0.08 * blend, 1.0 + 0.08 * blend]
             height_mults = [1.0 - 0.12 * blend, 1.0 - 0.12 * blend]
         elif emo == "scared":
-            eye_offsets = (-_lerp(15.0, 11.2, blend), _lerp(15.0, 11.2, blend))
+            eye_offsets = (-_lerp(sep, sep * 0.75, blend), _lerp(sep, sep * 0.75, blend))
             width_mults = [1.0 + 0.18 * blend, 1.0 + 0.18 * blend]
             height_mults = [1.0 + 0.28 * blend, 1.0 + 0.28 * blend]
-            shake_x = math.sin(elapsed * 65.0) * 1.2 * blend
-            shake_y = math.cos(elapsed * 77.0) * 0.9 * blend
+            shake_x = math.sin(elapsed * 65.0) * 1.1 * blend
+            shake_y = math.cos(elapsed * 77.0) * 0.8 * blend
         elif emo == "stressed":
             width_mults = [1.0 - 0.18 * blend, 1.0 - 0.18 * blend]
             height_mults = [1.0 - 0.28 * blend, 1.0 - 0.28 * blend]
-            shake_x = (math.sin(elapsed * 14.0) * 5.2 + math.sin(elapsed * 53.0) * 0.7) * blend
+            shake_x = (math.sin(elapsed * 14.0) * 4.8 + math.sin(elapsed * 53.0) * 0.6) * blend
             shake_y = math.cos(elapsed * 47.0) * 0.5 * blend
         elif emo == "flicker":
-            # 3-frame rapid opacity/height glitch flicker.
             frame = int(elapsed / 0.06)
             pattern = (0.15, 0.92, 0.12, 0.85, 0.25, 1.0)
             factor = pattern[frame] if frame < len(pattern) else 1.0
             alpha_mult = _lerp(1.0, factor, blend)
             h_factor = _lerp(1.0, 0.28 if factor < 0.4 else 1.0, blend)
             height_mults = [h_factor, h_factor]
-            shake_x = ((1.8 if frame % 2 else -1.8) if frame < 5 else 0.0) * blend
+            shake_x = ((1.6 if frame % 2 else -1.6) if frame < 5 else 0.0) * blend
         elif emo == "confused":
             width_mults = [1.0 + 0.16 * blend, 1.0 - 0.16 * blend]
             height_mults = [1.0 + 0.18 * blend, 1.0 - 0.26 * blend]
@@ -1244,20 +1608,12 @@ class MiviPill(QWidget):
             h = max(3.0, self._eye_height * height_mults[index])
             x = cx + offset + base_gaze_x * (0.3 if emo in {"angry", "stressed"} else 0.7) + shake_x
             y = cy + self._eye_y + base_gaze_y * 0.5 + y_shifts[index] + shake_y
-            for spread, alpha in ((2, 10), (1, 22)):
-                painter.setBrush(QColor(245, 245, 247, int(alpha * alpha_mult)))
-                painter.drawRoundedRect(
-                    QRectF(x - w / 2 - spread, y - h / 2 - spread, w + spread * 2, h + spread * 2),
-                    min(w, h) / 2 + spread,
-                    min(w, h) / 2 + spread,
-                )
             eye = QRectF(x - w / 2, y - h / 2, w, h)
             painter.setBrush(QColor(245, 245, 247, int(255 * alpha_mult)))
             radius = min(w, h) / 2
             painter.drawRoundedRect(eye, radius, radius)
 
             if emo == "angry":
-                # Slanted inner-brow cut (\ /) using the capsule dark background color.
                 cut = QPainterPath()
                 cut_depth = h * 0.52 * blend
                 if index == 0:
@@ -1269,10 +1625,9 @@ class MiviPill(QWidget):
                     cut.lineTo(eye.right() + 2, eye.top() - 2)
                     cut.lineTo(eye.left() - 2, eye.top() + cut_depth)
                 cut.closeSubpath()
-                painter.setBrush(QColor("#0a0a0a"))
+                painter.setBrush(bg_cut)
                 painter.drawPath(cut)
             elif emo == "sleepy":
-                # Half-lidded drooping eyelid mask across the top of each eye.
                 lid = QPainterPath()
                 lid_y = eye.top() + h * min(0.72, lid_drop)
                 lid.moveTo(eye.left() - 2, eye.top() - 2)
@@ -1280,8 +1635,7 @@ class MiviPill(QWidget):
                 lid.lineTo(eye.right() + 2, lid_y)
                 lid.quadTo(x, lid_y + 1.8 * blend, eye.left() - 2, lid_y)
                 lid.closeSubpath()
-                painter.setBrush(QColor("#0a0a0a"))
+                painter.setBrush(bg_cut)
                 painter.drawPath(lid)
 
         painter.restore()
-

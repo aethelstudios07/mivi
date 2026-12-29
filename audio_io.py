@@ -23,9 +23,10 @@ import requests
 import sounddevice as sd
 import soundfile as sf
 
-from logger_setup import get_logger
+from logger_setup import LOGS_DIR, get_logger
 
 log = get_logger("audio")
+LAST_CAPTURE_WAV = LOGS_DIR / "last_capture.wav"
 
 import config as _cfg
 from config import (
@@ -233,9 +234,13 @@ class SpeechGate:
         self._vad = vad if vad is not None else get_shared_vad()
         self._threshold = float(threshold)
         self._pending = np.empty((0,), dtype=np.int16)
+        self.last_vad_prob: float | None = None
+        self.last_skipped_below_floor: bool = False
 
     def reset(self) -> None:
         self._pending = np.empty((0,), dtype=np.int16)
+        self.last_vad_prob = None
+        self.last_skipped_below_floor = False
         self._vad.reset()
 
     def is_speech(self, chunk: np.ndarray) -> tuple[bool, float]:
@@ -255,8 +260,12 @@ class SpeechGate:
             frame_rms = float(np.sqrt(np.mean(np.square(frame.astype(np.float32) / 32768.0))))
             if frame_rms < floor:
                 # Keep Silero state clean without wasting CPU on dead quiet frames.
+                self.last_vad_prob = None
+                self.last_skipped_below_floor = True
                 continue
+            self.last_skipped_below_floor = False
             prob = self._vad.probability(frame)
+            self.last_vad_prob = prob
             if prob is None:
                 detected = True
             elif prob >= self._threshold:
@@ -475,18 +484,43 @@ _offline_whisper_model = None
 _offline_whisper_lock = threading.Lock()
 
 
+def _save_last_capture(wav_bytes: bytes, peak: float = 0.0, rms: float = 0.0) -> Path | None:
+    """Persist the most recent captured clip to logs/last_capture.wav (gitignored)."""
+    if not wav_bytes:
+        return None
+    try:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        LAST_CAPTURE_WAV.write_bytes(wav_bytes)
+        log.info(
+            "[AUDIO] Saved last capture -> %s (%d bytes, peak=%.4f, max_rms=%.4f).",
+            LAST_CAPTURE_WAV,
+            len(wav_bytes),
+            peak,
+            rms,
+        )
+        return LAST_CAPTURE_WAV
+    except OSError as exc:
+        log.warning("[AUDIO] Failed to save last_capture.wav: %s", exc)
+        return None
+
+
 def _transcribe_offline_faster_whisper(wav_bytes: bytes) -> str:
     """Lazy optional offline STT via faster-whisper (tiny.en, int8, CPU)."""
     global _offline_whisper_model
     try:
         from faster_whisper import WhisperModel
     except ImportError as exc:
+        log.warning("[AUDIO] Offline faster-whisper fallback unavailable (not installed): %s", exc)
         raise RuntimeError("Offline: check internet connection") from exc
 
     with _offline_whisper_lock:
         if _offline_whisper_model is None:
             log.info("[AUDIO] Loading optional faster-whisper tiny.en (int8, CPU)...")
-            _offline_whisper_model = WhisperModel("tiny.en", device="cpu", compute_type="int8")
+            try:
+                _offline_whisper_model = WhisperModel("tiny.en", device="cpu", compute_type="int8")
+            except Exception as exc:
+                log.warning("[ERROR] faster-whisper model load failed (%s): %s", type(exc).__name__, exc)
+                raise RuntimeError("Offline: check internet connection") from exc
         model = _offline_whisper_model
 
     temp_path: Path | None = None
@@ -497,10 +531,10 @@ def _transcribe_offline_faster_whisper(wav_bytes: bytes) -> str:
         temp_path.write_bytes(wav_bytes)
         segments, _info = model.transcribe(str(temp_path), language=_cfg.STT_LANGUAGE, beam_size=1)
         text = " ".join((seg.text or "").strip() for seg in segments).strip()
-        log.info("[AUDIO] Transcribed via offline faster-whisper (tiny.en)")
+        log.info("[AUDIO] Transcribed via offline faster-whisper (tiny.en): %r", text[:200])
         return text
     except Exception as exc:
-        log.warning("[ERROR] Offline faster-whisper failed: %s", exc)
+        log.warning("[ERROR] Offline faster-whisper failed (%s): %s", type(exc).__name__, exc)
         raise RuntimeError("Offline: check internet connection") from exc
     finally:
         if temp_path is not None:
@@ -513,6 +547,7 @@ def _transcribe_offline_faster_whisper(wav_bytes: bytes) -> str:
 def transcribe_audio(wav_bytes: bytes) -> str:
     """Transcribe WAV audio bytes via Groq Whisper, falling back to optional faster-whisper offline."""
     if not is_configured_key(GROQ_API_KEY):
+        log.warning("[AUDIO] STT aborted: GROQ_API_KEY is missing or placeholder.")
         raise RuntimeError("GROQ_API_KEY is missing in .env")
 
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
@@ -523,6 +558,13 @@ def transcribe_audio(wav_bytes: bytes) -> str:
         "prompt": _cfg.GROQ_STT_PROMPT,
     }
     files = {"file": ("command.wav", wav_bytes, "audio/wav")}
+    log.info(
+        "[AUDIO] STT request -> url=%s model=%s lang=%s wav_bytes=%d",
+        _cfg.GROQ_STT_URL,
+        _cfg.GROQ_STT_MODEL,
+        _cfg.STT_LANGUAGE,
+        len(wav_bytes or b""),
+    )
 
     try:
         resp = requests.post(
@@ -533,11 +575,17 @@ def transcribe_audio(wav_bytes: bytes) -> str:
             timeout=20,
         )
     except (requests.ConnectionError, requests.Timeout) as exc:
-        log.warning("[AUDIO] Groq STT unreachable (%s); trying offline fallback.", type(exc).__name__)
+        log.warning(
+            "[AUDIO] Groq STT unreachable (%s: %s); trying offline faster-whisper fallback.",
+            type(exc).__name__,
+            exc,
+        )
         return _transcribe_offline_faster_whisper(wav_bytes)
 
+    body_preview = (resp.text or "").strip().replace("\r", " ").replace("\n", " ")[:500]
+    log.info("[AUDIO] Groq STT response -> HTTP %d body=%r", resp.status_code, body_preview)
     if resp.status_code != 200:
-        detail = resp.text.strip()[:160]
+        detail = body_preview[:160]
         raise RuntimeError(f"Groq STT HTTP {resp.status_code}: {detail}")
 
     payload = resp.json()
@@ -596,13 +644,26 @@ class AudioManager:
         self._wake_capture: WakeCapture | None = None
         self._wake_phrase = "hey mivi"
 
-        # CAPTURING state (Silero VAD + proximity gate).
+        # CAPTURING state (Silero VAD + proximity gate + instant F8 commit/abort).
+        self._device_index: int | None = None
+        self._device_name = ""
         self._cap_chunks: list[np.ndarray] = []
+        self._cap_raw_chunks: list[np.ndarray] = []
+        self._cap_raw_samples = 0
+        self._cap_buffered_samples = 0
+        self._cap_non_silent_samples = 0
+        self._cap_frame_count = 0
+        self._cap_peak = 0.0
+        self._cap_max_rms = 0.0
+        self._cap_max_vad_prob: float | None = None
+        self._cap_last_log_at = 0.0
         self._cap_active_wait = False
         self._cap_speech_started = False
         self._cap_start_time = 0.0
         self._cap_speech_start = 0.0
         self._cap_last_voice = 0.0
+        self._force_commit = threading.Event()
+        self._force_abort = threading.Event()
 
         # BARGE_IN state.
         self._barge_started_at = 0.0
@@ -636,6 +697,34 @@ class AudioManager:
     def has_speech(self) -> bool:
         with self._lock:
             return self._cap_speech_started
+
+    def has_captured_audio(self, min_seconds: float = 0.35) -> bool:
+        """Return True whenever speech_started is set OR >= min_seconds of audio frames are buffered."""
+        min_samples = max(1, int(float(min_seconds) * self._sample_rate))
+        with self._lock:
+            if self._mode != AudioMode.CAPTURING:
+                return False
+            return bool(self._cap_speech_started or self._cap_buffered_samples >= min_samples)
+
+    def capture_diagnostics(self) -> dict[str, object]:
+        """Return a snapshot of capture state for hotkey diagnostics logging."""
+        with self._lock:
+            buffered_s = self._cap_buffered_samples / float(self._sample_rate)
+            return {
+                "device_index": self._device_index,
+                "mode": self._mode,
+                "frames": self._cap_frame_count,
+                "speech_started": self._cap_speech_started,
+                "buffered_s": round(buffered_s, 3),
+                "non_silent_s": round(self._cap_non_silent_samples / float(self._sample_rate), 3),
+                "peak": round(self._cap_peak, 4),
+                "max_rms": round(self._cap_max_rms, 4),
+                "max_vad_prob": (
+                    round(self._cap_max_vad_prob, 3) if self._cap_max_vad_prob is not None else None
+                ),
+                "raw_chunks": len(self._cap_raw_chunks),
+                "vad_chunks": len(self._cap_chunks),
+            }
 
     def _get_gate(self) -> SpeechGate:
         if self._speech_gate is None:
@@ -682,8 +771,22 @@ class AudioManager:
 
     def _open_stream(self) -> bool:
         self._close_stream()
+        dev_idx = None
+        dev_name = "default"
+        try:
+            default_pair = getattr(sd.default, "device", None)
+            if isinstance(default_pair, (list, tuple)) and default_pair:
+                dev_idx = int(default_pair[0]) if default_pair[0] is not None and default_pair[0] >= 0 else None
+            info = sd.query_devices(kind="input")
+            if isinstance(info, dict):
+                dev_name = str(info.get("name") or dev_name)
+                if dev_idx is None and info.get("index") is not None:
+                    dev_idx = int(info["index"])
+        except Exception as exc:
+            log.warning("[AUDIO] Could not query default input device: %s", exc)
         try:
             stream = sd.InputStream(
+                device=dev_idx,
                 samplerate=self._sample_rate,
                 channels=self._channels,
                 dtype="int16",
@@ -693,12 +796,18 @@ class AudioManager:
             stream.start()
             with self._lock:
                 self._stream = stream
+                self._device_index = dev_idx
+                self._device_name = dev_name
                 self._last_frame_at = time.monotonic()
             self._stream_error.clear()
-            log.info("[AUDIO] Persistent mic stream opened (16 kHz mono, 512-sample frames).")
+            log.info(
+                "[AUDIO] Persistent mic stream opened (device_index=%s, name=%r, 16 kHz mono, 512-sample frames).",
+                dev_idx,
+                dev_name,
+            )
             return True
         except Exception as exc:
-            log.warning("[AUDIO] Failed to open mic stream: %s", exc)
+            log.warning("[AUDIO] Failed to open mic stream (device_index=%s, name=%r): %s", dev_idx, dev_name, exc)
             return False
 
     def _close_stream(self) -> None:
@@ -753,22 +862,36 @@ class AudioManager:
         if mode == AudioMode.CAPTURING:
             self._get_gate().reset()
         with self._lock:
+            prev_mode = self._mode
             self._mode = mode
             self._level = 0.0
+            dev_idx = self._device_index
             if mode == AudioMode.IDLE_WAKE:
                 self._wake_buf = np.empty((0,), dtype=np.int16)
                 self._wake_active_token = None
                 self._wake_capture = None
             elif mode == AudioMode.CAPTURING:
+                self._force_commit.clear()
+                self._force_abort.clear()
                 self._cap_active_wait = bool(active_wait)
                 self._cap_speech_started = not bool(active_wait)
                 self._cap_start_time = time.monotonic()
                 self._cap_speech_start = 0.0
                 self._cap_last_voice = 0.0
+                self._cap_buffered_samples = 0
+                self._cap_non_silent_samples = 0
+                self._cap_frame_count = 0
+                self._cap_peak = 0.0
+                self._cap_max_rms = 0.0
+                self._cap_max_vad_prob = None
+                self._cap_last_log_at = self._cap_start_time
+                self._cap_raw_chunks = []
+                self._cap_raw_samples = 0
                 if active_wait:
                     self._cap_chunks = []
                 else:
                     self._cap_chunks = list(self._preroll)
+                    self._cap_buffered_samples = sum(c.size for c in self._cap_chunks)
             elif mode == AudioMode.BARGE_IN:
                 self._barge_started_at = time.monotonic()
                 self._barge_loud_count = 0
@@ -778,6 +901,8 @@ class AudioManager:
             elif mode == AudioMode.PAUSED:
                 self._barge_cb = None
                 self._live_cb = None
+        if prev_mode != mode:
+            log.info("[AUDIO] Mode %s -> %s (device_index=%s)", prev_mode, mode, dev_idx)
 
     def calibrate(self, duration: float = AMBIENT_CALIBRATE_STARTUP_SECONDS) -> float:
         """Measure ambient room RMS on the active persistent stream (no duplicate stream)."""
@@ -873,24 +998,172 @@ class AudioManager:
                 except queue.Full:
                     break
         elif mode == AudioMode.CAPTURING:
-            is_speech, _lvl = self._get_gate().is_speech(chunk)
+            gate = self._get_gate()
+            is_speech, _lvl = gate.is_speech(chunk)
+            peak = float(np.max(np.abs(chunk))) / 32768.0 if chunk.size else 0.0
+            vad_prob = getattr(gate, "last_vad_prob", None)
+            skipped_floor = bool(getattr(gate, "last_skipped_below_floor", False))
+            non_silent = is_speech or rms >= max(0.008, get_ambient_rms() * 1.6)
+            max_raw_samples = int((MAX_LISTEN_SECONDS + 1.0) * self._sample_rate)
+            log_snapshot = None
             with self._lock:
                 if self._mode != AudioMode.CAPTURING:
                     return
+                self._cap_frame_count += 1
+                self._cap_buffered_samples += chunk.size
+                if peak > self._cap_peak:
+                    self._cap_peak = peak
+                if rms > self._cap_max_rms:
+                    self._cap_max_rms = rms
+                if isinstance(vad_prob, (int, float)):
+                    if self._cap_max_vad_prob is None or vad_prob > self._cap_max_vad_prob:
+                        self._cap_max_vad_prob = float(vad_prob)
+                if non_silent:
+                    self._cap_non_silent_samples += chunk.size
                 if is_speech:
                     self._cap_last_voice = now
                     if self._cap_active_wait and not self._cap_speech_started:
                         self._cap_speech_started = True
                         self._cap_speech_start = now
+                        self._cap_raw_chunks = []
+                        self._cap_raw_samples = 0
                         if self._preroll:
                             self._cap_chunks.extend(self._preroll)
                 if not (self._cap_active_wait and not self._cap_speech_started):
                     self._cap_chunks.append(chunk)
+                else:
+                    # Buffer every frame during capture so quiet mics/early F8 commits never lose speech.
+                    self._cap_raw_chunks.append(chunk)
+                    self._cap_raw_samples += chunk.size
+                    while self._cap_raw_chunks and self._cap_raw_samples > max_raw_samples:
+                        dropped = self._cap_raw_chunks.pop(0)
+                        self._cap_raw_samples -= dropped.size
+                if now - self._cap_last_log_at >= 0.5:
+                    self._cap_last_log_at = now
+                    log_snapshot = (
+                        self._device_index,
+                        self._mode,
+                        self._cap_frame_count,
+                        self._cap_buffered_samples / float(self._sample_rate),
+                        peak,
+                        rms,
+                        get_proximity_floor(),
+                        f"skipped(rms<floor)" if skipped_floor else (
+                            f"{vad_prob:.3f}" if isinstance(vad_prob, (int, float)) else "none"
+                        ),
+                        self._cap_speech_started,
+                    )
+            if log_snapshot is not None:
+                log.info(
+                    "[AUDIO] CAPTURING | dev=%s mode=%s frames=%d buf=%.2fs peak=%.4f rms=%.4f floor=%.4f vad=%s speech=%s",
+                    *log_snapshot,
+                )
+
+    def _encode_wav_chunks(
+        self,
+        chunks: list[np.ndarray],
+        *,
+        save_debug: bool = True,
+        peak: float = 0.0,
+        max_rms: float = 0.0,
+    ) -> bytes | None:
+        if not chunks:
+            return None
+        audio = np.concatenate(chunks, axis=0)
+        if audio.size == 0:
+            return None
+        buf = io.BytesIO()
+        sf.write(buf, audio.reshape(-1, 1), self._sample_rate, format="WAV", subtype="PCM_16")
+        wav_bytes = buf.getvalue()
+        if save_debug:
+            _save_last_capture(wav_bytes, peak=peak, rms=max_rms)
+        return wav_bytes
+
+    def commit_capture(self) -> bytes | None:
+        """Immediately stop waiting and return captured audio up to this exact millisecond."""
+        self._force_commit.set()
+        with self._lock:
+            capturing = self._mode == AudioMode.CAPTURING
+            active_wait = self._cap_active_wait
+            speech_started = self._cap_speech_started
+            frames = self._cap_frame_count
+            peak = self._cap_peak
+            max_rms = self._cap_max_rms
+            max_vad = self._cap_max_vad_prob
+            dev_idx = self._device_index
+            if self._cap_chunks and (not active_wait or speech_started):
+                chunks = list(self._cap_chunks)
+            else:
+                chunks = list(self._cap_raw_chunks)
+            self._cap_chunks = []
+            self._cap_raw_chunks = []
+            self._cap_raw_samples = 0
+            self._cap_buffered_samples = 0
+            self._cap_non_silent_samples = 0
+            self._cap_active_wait = False
+            self._cap_speech_started = False
+            self._cap_last_voice = 0.0
+            if capturing:
+                self._mode = AudioMode.PAUSED
+            self._level = 0.0
+        wav = self._encode_wav_chunks(chunks, save_debug=True, peak=peak, max_rms=max_rms)
+        if wav is not None:
+            secs = sum(c.size for c in chunks) / float(self._sample_rate)
+            log.info(
+                "[AUDIO] Capture committed early (%.2fs) | dev=%s frames=%d peak=%.4f max_rms=%.4f max_vad=%s speech=%s",
+                secs,
+                dev_idx,
+                frames,
+                peak,
+                max_rms,
+                f"{max_vad:.3f}" if max_vad is not None else "none",
+                speech_started,
+            )
+        else:
+            log.info(
+                "[AUDIO] Capture commit empty | dev=%s frames=%d peak=%.4f max_rms=%.4f max_vad=%s",
+                dev_idx,
+                frames,
+                peak,
+                max_rms,
+                f"{max_vad:.3f}" if max_vad is not None else "none",
+            )
+        return wav
+
+    def abort_capture(self) -> None:
+        """Immediately abort capture and discard buffered audio without sending to Whisper."""
+        self._force_abort.set()
+        with self._lock:
+            frames = self._cap_frame_count
+            peak = self._cap_peak
+            max_rms = self._cap_max_rms
+            max_vad = self._cap_max_vad_prob
+            dev_idx = self._device_index
+            self._cap_chunks = []
+            self._cap_raw_chunks = []
+            self._cap_raw_samples = 0
+            self._cap_buffered_samples = 0
+            self._cap_non_silent_samples = 0
+            self._cap_active_wait = False
+            self._cap_speech_started = False
+            self._cap_last_voice = 0.0
+            if self._mode == AudioMode.CAPTURING:
+                self._mode = AudioMode.PAUSED
+            self._level = 0.0
+        log.info(
+            "[AUDIO] Capture aborted; audio discarded | dev=%s frames=%d peak=%.4f max_rms=%.4f max_vad=%s",
+            dev_idx,
+            frames,
+            peak,
+            max_rms,
+            f"{max_vad:.3f}" if max_vad is not None else "none",
+        )
+        return None
 
     def wait_for_silence(
         self, cancel_event: threading.Event, start_timeout: float | None = None
     ) -> bool:
-        """Wait for VAD-gated speech followed by 1.1s non-speech or the 12s hard cap."""
+        """Wait for VAD-gated speech followed by 1.1s non-speech, F8 commit, abort, or 12s cap."""
         from config import WAKEWORD_START_TIMEOUT
 
         wait_limit = (
@@ -898,7 +1171,11 @@ class AudioManager:
             if start_timeout is None
             else max(0.2, float(start_timeout))
         )
-        while not cancel_event.wait(0.032):
+        while not cancel_event.wait(0.025):
+            if self._force_abort.is_set():
+                return False
+            if self._force_commit.is_set():
+                return True
             with self._lock:
                 if self._mode != AudioMode.CAPTURING:
                     return False
@@ -915,32 +1192,42 @@ class AudioManager:
         return False
 
     def stop_capture(self) -> bytes | None:
-        """Finish CAPTURING with a 0.2s tail (when speech occurred) and return WAV bytes."""
+        """Finish CAPTURING with a 0.2s tail (unless force-committed/aborted) and return WAV bytes."""
+        if self._force_abort.is_set():
+            self.abort_capture()
+            return None
+        committed = self._force_commit.is_set()
         with self._lock:
             capturing = self._mode == AudioMode.CAPTURING
             active_wait = self._cap_active_wait
             speech_started = self._cap_speech_started
             base_start = self._cap_speech_start if (active_wait and speech_started) else self._cap_start_time
             duration = time.monotonic() - base_start if capturing else 0.0
-        if capturing and (not active_wait or speech_started):
+        if capturing and not committed and (not active_wait or speech_started):
             time.sleep(RECORDING_TAIL_SECONDS)
         with self._lock:
-            chunks = self._cap_chunks
+            if self._cap_chunks and (not active_wait or speech_started):
+                chunks = list(self._cap_chunks)
+            elif committed:
+                chunks = list(self._cap_raw_chunks)
+            else:
+                chunks = []
+            peak = self._cap_peak
+            max_rms = self._cap_max_rms
             self._cap_chunks = []
+            self._cap_raw_chunks = []
+            self._cap_raw_samples = 0
+            self._cap_buffered_samples = 0
+            self._cap_non_silent_samples = 0
             self._cap_active_wait = False
             self._cap_speech_started = False
             self._cap_last_voice = 0.0
             if self._mode == AudioMode.CAPTURING:
                 self._mode = AudioMode.PAUSED
             self._level = 0.0
-        if not capturing or (active_wait and not speech_started) or not chunks or duration < MIN_RECORD_SECONDS:
+        if not capturing or (not committed and ((active_wait and not speech_started) or duration < MIN_RECORD_SECONDS)):
             return None
-        audio = np.concatenate(chunks, axis=0)
-        if audio.size == 0:
-            return None
-        buf = io.BytesIO()
-        sf.write(buf, audio.reshape(-1, 1), self._sample_rate, format="WAV", subtype="PCM_16")
-        return buf.getvalue()
+        return self._encode_wav_chunks(chunks, save_debug=True, peak=peak, max_rms=max_rms)
 
     def _wake_worker(self) -> None:
         try:
@@ -1545,3 +1832,45 @@ class TTSPlayer:
 
             if mp3_bytes:
                 self._play_mp3(mp3_bytes, cancel_event)
+
+
+def test_mic(seconds: float = 3.0, transcribe: bool = True) -> dict[str, object]:
+    """Temporary diagnostic: record ``seconds`` from default mic, save logs/last_capture.wav, and test STT."""
+    duration = max(0.5, min(12.0, float(seconds)))
+    mgr = AudioManager()
+    if not mgr._open_stream():
+        raise RuntimeError("Failed to open default microphone stream.")
+    try:
+        mgr.set_mode(AudioMode.CAPTURING, active_wait=True)
+        time.sleep(duration)
+        diag = mgr.capture_diagnostics()
+        wav = mgr.commit_capture()
+    finally:
+        mgr.stop()
+    result: dict[str, object] = {
+        **diag,
+        "wav_path": str(LAST_CAPTURE_WAV),
+        "wav_bytes": len(wav or b""),
+        "transcript": "",
+    }
+    print(f"Mic test diagnostics: {result}")
+    if transcribe and wav:
+        try:
+            text = transcribe_audio(wav)
+            result["transcript"] = text
+            print(f"Groq Whisper transcript: {text!r}")
+        except Exception as exc:
+            result["stt_error"] = str(exc)
+            print(f"STT error: {exc}")
+    return result
+
+
+if __name__ == "__main__":
+    import sys
+
+    if "--test-mic" in sys.argv:
+        idx = sys.argv.index("--test-mic")
+        secs = float(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) and not sys.argv[idx + 1].startswith("-") else 3.0
+        test_mic(seconds=secs, transcribe="--no-stt" not in sys.argv)
+    else:
+        print("Usage: python audio_io.py --test-mic [seconds] [--no-stt]")

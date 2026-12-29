@@ -33,6 +33,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "hotkeys": {
         "ptt_toggle": "f8",
         "kill": "ctrl+shift+m",
+        "cancel_sleep_hotkey": "shift+f8",
+        "second_press_behavior": "submit_and_sleep",
+        "f8_debounce_ms": 250,
         "active_session_seconds": 60,
     },
     "audio": {
@@ -235,6 +238,9 @@ RAW_CONFIG: dict[str, Any] = {}
 # Scalar defaults populated by reload_config()
 PTT_HOTKEY = "f8"
 KILL_HOTKEY = "ctrl+shift+m"
+CANCEL_SLEEP_HOTKEY = "shift+f8"
+SECOND_PRESS_BEHAVIOR = "submit_and_sleep"
+F8_DEBOUNCE_MS = 250
 ACTIVE_SESSION_SECONDS = 60
 NOTES_DIR = BASE_DIR / "notes"
 JOURNAL_DIR = NOTES_DIR / "journal"
@@ -362,7 +368,7 @@ def load_yaml_config(config_path: Path | None = None, template_path: Path | None
 
 def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     """Reload config.yaml and update module-level constants/containers in place."""
-    global PTT_HOTKEY, KILL_HOTKEY, ACTIVE_SESSION_SECONDS
+    global PTT_HOTKEY, KILL_HOTKEY, CANCEL_SLEEP_HOTKEY, SECOND_PRESS_BEHAVIOR, F8_DEBOUNCE_MS, ACTIVE_SESSION_SECONDS
     global NOTES_DIR, JOURNAL_DIR, LISTS_DIR, WA_PROFILE_DIR
     global STT_LANGUAGE, RECORDING_TAIL_SECONDS, PRE_ROLL_SECONDS
     global WAKEWORD_ENABLED, WAKEWORD_MODEL, WAKEWORD_PHRASE
@@ -395,6 +401,17 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
 
     PTT_HOTKEY = str(hotkeys.get("ptt_toggle") or "f8").strip().lower()
     KILL_HOTKEY = str(hotkeys.get("kill") or "ctrl+shift+m").strip().lower()
+    CANCEL_SLEEP_HOTKEY = str(hotkeys.get("cancel_sleep_hotkey") or "shift+f8").strip().lower()
+    raw_behavior = str(hotkeys.get("second_press_behavior") or "submit_and_sleep").strip().lower()
+    SECOND_PRESS_BEHAVIOR = (
+        raw_behavior
+        if raw_behavior in {"submit_and_sleep", "submit_and_continue"}
+        else "submit_and_sleep"
+    )
+    try:
+        F8_DEBOUNCE_MS = max(0, int(hotkeys.get("f8_debounce_ms", 250)))
+    except (TypeError, ValueError):
+        F8_DEBOUNCE_MS = 250
     ACTIVE_SESSION_SECONDS = int(
         _env_override("ACTIVE_SESSION_SECONDS", str(hotkeys.get("active_session_seconds", 60)))
     )

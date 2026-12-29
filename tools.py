@@ -1248,10 +1248,103 @@ def chrome_tab_action(action: str, target: str | None = None,
     return False, f"Unknown Chrome tab action: {action}"
 
 
-def type_text(text: str, press_enter: bool = False) -> tuple[bool, str]:
+def _try_browser_prompt_input(
+    content: str,
+    press_enter: bool,
+    target_hint: str,
+    is_chrome: bool,
+) -> tuple[bool, str] | None:
+    """Try (a) Chrome extension type_in_page, (b) UIA fill, (c) Vision prompt click."""
+    from logger_setup import get_logger
+
+    log = get_logger("tools")
+    # (a) Chrome Extension Bridge direct DOM insertion (Angular/React/Quill safe).
+    try:
+        import chrome_bridge
+
+        if chrome_bridge.is_connected():
+            ok, res = chrome_bridge.type_in_page(
+                content,
+                press_enter=press_enter,
+                target=target_hint or None,
+            )
+            if ok:
+                preview = content if len(content) <= 28 else content[:25] + "..."
+                log.info("[TOOL] type_text handled via (a) chrome_bridge.type_in_page (target=%r)", target_hint)
+                return True, f"Typed: {preview}"
+            log.info("[TOOL] (a) chrome_bridge.type_in_page missed (%s); trying UIA.", res)
+    except Exception as exc:
+        log.debug("[TOOL] chrome_bridge.type_in_page error: %s", exc)
+
+    # (b) Local Windows UI Automation EditControl fill.
+    try:
+        import uia_tools
+
+        candidates = []
+        if target_hint:
+            candidates.append(f"{target_hint} prompt")
+            candidates.append(f"Ask {target_hint.title()}")
+        candidates.extend(("prompt", "message", "Ask Gemini", "Ask anything"))
+        for field_name in candidates:
+            ok, msg = uia_tools.uia_fill_field(field_name, content)
+            if ok:
+                if press_enter:
+                    time.sleep(0.08)
+                    pyautogui.press("enter")
+                preview = content if len(content) <= 28 else content[:25] + "..."
+                log.info("[UIA] type_text handled via (b) uia_fill_field (%r)", field_name)
+                return True, f"Typed: {preview}"
+            if msg.startswith("Paused:"):
+                return False, msg
+    except Exception as exc:
+        log.debug("[UIA] type_text uia_fill_field error: %s", exc)
+
+    # (c) On-demand Vision click to focus the prompt box before raw Ctrl+V fallback.
+    if is_chrome or target_hint:
+        try:
+            import vision_tools
+
+            click_target = f"the {target_hint} prompt input box" if target_hint else "the main prompt input box"
+            ok, msg = vision_tools.look_and_click(click_target, confirmed=False)
+            if ok:
+                log.info("[VISION] type_text focused composer via (c) look_and_click (%r)", click_target)
+                time.sleep(0.15)
+                return None
+            log.info("[VISION] (c) look_and_click missed (%s); falling back to Ctrl+V.", msg)
+        except Exception as exc:
+            log.debug("[VISION] type_text look_and_click error: %s", exc)
+    return None
+
+
+def type_text(
+    text: str,
+    press_enter: bool = False,
+    target: str | None = None,
+) -> tuple[bool, str]:
+    from logger_setup import get_logger
+
+    log = get_logger("tools")
     content = str(text or "")
     if not content:
         return False, "Nothing to type"
+
+    target_hint = re.sub(r"\s+", " ", str(target or "").strip()).lower()
+    active_win = get_active_window_context()
+    proc = str(active_win.get("process") or "").lower()
+    title = str(active_win.get("title") or "")
+    title_l = title.lower()
+    is_chrome = proc == "chrome.exe"
+    if not target_hint:
+        for site in ("gemini", "chatgpt", "codex"):
+            if site in title_l:
+                target_hint = site
+                break
+
+    # When targeting Chrome or a chat site (Gemini/ChatGPT/Codex), prefer DOM/UIA/Vision focus first.
+    if is_chrome or target_hint in {"gemini", "chatgpt", "codex", "chrome"}:
+        handled = _try_browser_prompt_input(content, press_enter, target_hint, is_chrome)
+        if handled is not None:
+            return handled
 
     try:
         prev_clip = pyperclip.paste()
@@ -1259,8 +1352,27 @@ def type_text(text: str, press_enter: bool = False) -> tuple[bool, str]:
         prev_clip = None
 
     try:
+        if is_chrome or target_hint:
+            # Ensure Chrome/target window accepts keyboard input before Ctrl+V.
+            time.sleep(0.15)
         pyperclip.copy(content)
         time.sleep(0.05)
+        try:
+            clip_len = len(pyperclip.paste() or "")
+            clip_ok = clip_len >= len(content)
+        except Exception:
+            clip_len = -1
+            clip_ok = False
+        fg_now = get_active_window_context()
+        log.info(
+            "[TOOL] type_text Ctrl+V | target=%r fg_proc=%r fg_title=%r clip_len=%d clip_ok=%s press_enter=%s",
+            target_hint,
+            fg_now.get("process", ""),
+            str(fg_now.get("title", ""))[:60],
+            clip_len,
+            clip_ok,
+            bool(press_enter),
+        )
         pyautogui.hotkey("ctrl", "v")
         time.sleep(0.12)
         if press_enter:
@@ -3089,9 +3201,11 @@ def _dispatch_action(
                 cancel_event=cancel_event,
             )
         if tool == "type_text":
+            target = safe_args.get("target")
             return type_text(
                 str(safe_args.get("text", "")),
                 bool(safe_args.get("press_enter", False)),
+                str(target) if target is not None else None,
             )
         if tool == "press_key":
             return press_key(str(safe_args.get("key", "")))

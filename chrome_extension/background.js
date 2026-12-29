@@ -208,6 +208,39 @@ async function handleRpc(method, params) {
     }
     return res;
   }
+  if (method === "focus_input" || method === "type_in_page") {
+    let tab;
+    if (params.id) {
+      tab = { id: params.id };
+    } else if (params.target) {
+      try {
+        tab = await resolveTab({ target: params.target });
+        await chrome.tabs.update(tab.id, { active: true });
+        if (typeof tab.windowId === "number") {
+          await chrome.windows.update(tab.windowId, { focused: true });
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      } catch {
+        tab = await getActiveTab();
+      }
+    } else {
+      tab = await getActiveTab();
+    }
+    const payload =
+      method === "focus_input"
+        ? { action: "focus_input", target: params.target || "" }
+        : {
+            action: "type_in_page",
+            text: String(params.text || ""),
+            pressEnter: Boolean(params.press_enter),
+            target: params.target || "",
+          };
+    const res = await sendToTab(tab.id, payload);
+    if (!res || !res.ok) {
+      throw new Error((res && res.error) || "Could not interact with page input box.");
+    }
+    return res;
+  }
   if (method === "get_page_summary_text") {
     const tab = params.id ? { id: params.id } : await getActiveTab();
     const res = await sendToTab(tab.id, {

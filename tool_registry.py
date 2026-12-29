@@ -57,7 +57,7 @@ def _build_domain_schemas() -> dict[str, dict[str, str]]:
             "open_via_start_search": '{"app_name": string}',
             "force_kill_app": '{"name": string}  (ALWAYS requires confirmation)',
             "windows_setting": '{"action": "wifi_on"|"wifi_off"|"bluetooth_on"|"bluetooth_off"|"lock_screen"|"sleep"|"restart"|"shutdown"}  (sleep/restart/shutdown require explicit PC mention + confirmation)',
-            "type_text": '{"text": string, "press_enter": optional bool}',
+            "type_text": '{"text": string, "press_enter": optional bool, "target": optional string}',
             "press_key": '{"key": string}',
             "scroll": '{"direction": "up"|"down"}',
             "paste_from_history": '{"index": integer}  (1 is most recent)',

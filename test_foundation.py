@@ -45,16 +45,16 @@ class LoggingAndMutexTests(unittest.TestCase):
 
     def test_view_logs_button_in_drawer(self):
         app = QApplication.instance() or QApplication([])
-        del app
         pill = MiviPill(settings=Mock())
         try:
-            btn = next(b for b in pill._drawer.findChildren(QPushButton) if b.text() == "View Logs")
+            btn = next(b for b in pill._drawer.findChildren(QPushButton) if b.text() == "Logs")
             with patch("ui_pill.os.startfile") as start:
                 btn.click()
             start.assert_called_once_with(str(logger_setup.LOG_FILE))
         finally:
             pill.hide_tray()
             pill.close()
+        self.assertIsNotNone(app)
 
     def test_single_instance_mutex_blocks_duplicate(self):
         fake_event = types.SimpleNamespace(CreateMutex=Mock(return_value=123))

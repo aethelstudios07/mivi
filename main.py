@@ -147,6 +147,10 @@ class MiviController:
         self._session_id = 0
         self._active_cancel = threading.Event()
         self._f8_held = False
+        self._f8_lock = threading.Lock()
+        self._last_f8_press_at = 0.0
+        self._sleep_after_this_turn = False
+        self._committed_session_id: int | None = None
         self._active_mode = False
         self._active_deadline = 0.0
         self._is_speaking = False
@@ -244,8 +248,9 @@ class MiviController:
 
         log.info("=" * 48)
         log.info("[AUDIO] Mivi is running (low-RAM Windows 11 assistant)")
-        log.info("[FAST] Tap %s -> Toggle %ss Active Mode / barge-in", PTT_HOTKEY.upper(), ACTIVE_SESSION_SECONDS)
+        log.info("[FAST] Tap %s -> Start listening / commit captured command", PTT_HOTKEY.upper())
         log.info("[AUDIO] Wake word -> %s", "Enabled" if self._wake_enabled else "Disabled")
+        log.info("[FAST] Press %s -> Cancel capture & sleep", _cfg.CANCEL_SLEEP_HOTKEY.upper())
         log.info("[FAST] Press %s -> Stop / cancel immediately", KILL_HOTKEY.upper())
         log.info("[TOOL] Notes folder -> %s", NOTES_DIR)
         log.info("Right-click pill or tray icon to Quit.")
@@ -255,6 +260,8 @@ class MiviController:
         try:
             keyboard.on_press_key(PTT_HOTKEY, self._on_ptt_down, suppress=False)
             keyboard.on_release_key(PTT_HOTKEY, self._on_ptt_up, suppress=False)
+            if _cfg.CANCEL_SLEEP_HOTKEY:
+                keyboard.add_hotkey(_cfg.CANCEL_SLEEP_HOTKEY, self._on_cancel_sleep_hotkey, suppress=False)
             keyboard.add_hotkey(KILL_HOTKEY, self._on_kill_hotkey, suppress=False)
         except Exception as exc:
             log.error("[ERROR] Failed to register global hotkeys: %s", exc)
@@ -616,27 +623,166 @@ class MiviController:
                          args=(session_id, cancel_event, ready, preroll, True, False), daemon=True).start()
 
     def toggle_active_mode(self) -> None:
-        """One-tap F8: barge-in if speaking, submit if recording speech, or toggle 60s Active Mode."""
-        with self._lock:
-            if self._shutting_down or self._live_active:
+        """Route F8 strictly on key-down with lock + debounce and full state logging."""
+        with self._f8_lock:
+            now = time.monotonic()
+            debounce_s = max(0.0, float(_cfg.F8_DEBOUNCE_MS) / 1000.0)
+            with self._lock:
+                if self._shutting_down or self._live_active:
+                    log.info(
+                        "[HOTKEY] F8 ignored (shutting_down=%s, live_active=%s).",
+                        self._shutting_down,
+                        self._live_active,
+                    )
+                    return
+                elapsed_ms = (now - self._last_f8_press_at) * 1000.0 if self._last_f8_press_at > 0.0 else -1.0
+                if debounce_s > 0.0 and self._last_f8_press_at > 0.0 and (now - self._last_f8_press_at) < debounce_s:
+                    log.info(
+                        "[HOTKEY] F8 ignored (debounce %.0fms < %dms).",
+                        elapsed_ms,
+                        _cfg.F8_DEBOUNCE_MS,
+                    )
+                    return
+                self._last_f8_press_at = now
+                speaking = self._is_speaking
+                active = self._active_mode
+                busy = self._busy
+                session_id = self._session_id
+                cancel_event = self._active_cancel
+                ready = self._recording_ready
+
+            am = self._audio_manager
+            am_capturing = bool(am is not None and am.is_capturing)
+            am_has_audio = bool(am.has_captured_audio()) if am_capturing else False
+            rec_recording = bool(self._recorder.is_recording is True)
+            rec_has_speech = bool(self._recorder.has_speech is True) if rec_recording else False
+            has_audio = am_has_audio or rec_has_speech
+
+            if speaking:
+                state_name = "SPEAKING"
+            elif am_capturing or rec_recording:
+                state_name = "CAPTURING"
+            elif active:
+                state_name = "ACTIVE_WAIT"
+            else:
+                state_name = "IDLE"
+
+            diag_str = ""
+            if am is not None and hasattr(am, "capture_diagnostics"):
+                try:
+                    diag = am.capture_diagnostics()
+                    if isinstance(diag, dict):
+                        diag_str = f" diag={diag}"
+                except Exception:
+                    diag_str = ""
+
+            # 1. Speaking -> interrupt TTS immediately (barge-in) and start capturing.
+            if speaking:
+                branch = "barge_in"
+                log.info(
+                    "[HOTKEY] F8 press | state=%s active=%s busy=%s has_captured_audio=%s -> branch=%s%s",
+                    state_name, active, busy, has_audio, branch, diag_str,
+                )
+                with self._lock:
+                    self._sleep_after_this_turn = False
+                self._trigger_barge_in(session_id, cancel_event)
                 return
-            speaking = self._is_speaking
-            active = self._active_mode
-            session_id = self._session_id
-            cancel_event = self._active_cancel
-            ready = self._recording_ready
-        if speaking:
-            self._trigger_barge_in(session_id, cancel_event)
-            return
-        if (self._audio_manager is not None and self._audio_manager.is_capturing and self._audio_manager.has_speech) or (
-            self._recorder.is_recording is True and self._recorder.has_speech is True
-        ):
-            self._finish_listening_and_process(session_id, cancel_event, ready)
-            return
-        if active:
-            self._exit_active_mode("Active mode off")
-            return
-        self._start_active_listen(reset_timer=True)
+
+            # 2. Capturing -> commit if audio captured; otherwise abort & sleep.
+            if am_capturing:
+                if am_has_audio:
+                    sleep_after = _cfg.SECOND_PRESS_BEHAVIOR == "submit_and_sleep"
+                    branch = "commit_and_sleep" if sleep_after else "commit_and_continue"
+                    log.info(
+                        "[HOTKEY] F8 press | state=%s active=%s busy=%s has_captured_audio=%s -> branch=%s%s",
+                        state_name, active, busy, has_audio, branch, diag_str,
+                    )
+                    with self._lock:
+                        self._committed_session_id = session_id
+                        self._sleep_after_this_turn = sleep_after
+                    self._commit_active_capture(session_id, cancel_event, ready, use_audio_manager=True)
+                    return
+                branch = "abort_and_sleep_no_audio"
+                log.info(
+                    "[HOTKEY] F8 press | state=%s active=%s busy=%s has_captured_audio=%s -> branch=%s%s",
+                    state_name, active, busy, has_audio, branch, diag_str,
+                )
+                am.abort_capture()
+                with self._lock:
+                    self._sleep_after_this_turn = False
+                self.end_active_session("sleepy", 2400)
+                self._exit_active_mode("Going to sleep")
+                return
+
+            if rec_recording:
+                if rec_has_speech:
+                    sleep_after = _cfg.SECOND_PRESS_BEHAVIOR == "submit_and_sleep"
+                    branch = "commit_and_sleep" if sleep_after else "commit_and_continue"
+                    log.info(
+                        "[HOTKEY] F8 press | state=%s active=%s busy=%s has_captured_audio=%s -> branch=%s",
+                        state_name, active, busy, has_audio, branch,
+                    )
+                    with self._lock:
+                        self._committed_session_id = session_id
+                        self._sleep_after_this_turn = sleep_after
+                    self._commit_active_capture(session_id, cancel_event, ready, use_audio_manager=False)
+                    return
+                branch = "abort_and_sleep_no_audio"
+                log.info(
+                    "[HOTKEY] F8 press | state=%s active=%s busy=%s has_captured_audio=%s -> branch=%s",
+                    state_name, active, busy, has_audio, branch,
+                )
+                self._recorder.cancel()
+                with self._lock:
+                    self._sleep_after_this_turn = False
+                self.end_active_session("sleepy", 2400)
+                self._exit_active_mode("Going to sleep")
+                return
+
+            # 3. Active session waiting with no captured audio -> exit cleanly to sleep.
+            if active:
+                branch = "sleep_from_active_wait"
+                log.info(
+                    "[HOTKEY] F8 press | state=%s active=%s busy=%s has_captured_audio=%s -> branch=%s%s",
+                    state_name, active, busy, has_audio, branch, diag_str,
+                )
+                with self._lock:
+                    self._sleep_after_this_turn = False
+                self.end_active_session("sleepy", 2400)
+                self._exit_active_mode("Active mode off")
+                return
+
+            # 4. Idle -> start 60s active session and listen.
+            branch = "start_active_listen"
+            log.info(
+                "[HOTKEY] F8 press | state=%s active=%s busy=%s has_captured_audio=%s -> branch=%s%s",
+                state_name, active, busy, has_audio, branch, diag_str,
+            )
+            with self._lock:
+                self._sleep_after_this_turn = False
+            self._start_active_listen(reset_timer=True)
+
+    def _commit_active_capture(
+        self,
+        session_id: int,
+        cancel_event: threading.Event,
+        ready: threading.Event,
+        use_audio_manager: bool,
+    ) -> None:
+        log.info("[HOTKEY] F8 second press -> committing captured command.")
+        self._pill.state_changed.emit("thinking", "", "Thinking...")
+        try:
+            ready.wait(timeout=1.0)
+            with self._audio_lock:
+                if self._is_stale(session_id, cancel_event):
+                    return
+                if use_audio_manager and self._audio_manager is not None:
+                    wav_bytes = self._audio_manager.commit_capture()
+                else:
+                    wav_bytes = self._recorder.stop()
+            self._process_audio(wav_bytes, session_id, cancel_event)
+        finally:
+            self._finish_session(session_id)
 
     def _requires_pending_confirmation(
         self, tool_name: str, tool_args: dict, turn_saw_untrusted: bool
@@ -691,37 +837,54 @@ class MiviController:
         self._speak_with_barge_in(prompt, session_id, cancel_event, allow_barge_in=True)
         self._memory.add_turn(transcript, prompt, tool_summary=f"Pending confirmation: {summary}", domain=TOOL_TO_DOMAIN.get(tool_name, ""))
 
-    def _execute_pending_action(self, pending) -> None:
+    def _execute_pending_action(self, pending, resume_wake_after: bool = False) -> None:
         self._pill.pending_confirm_cleared.emit()
         with self._lock:
             self._session_id += 1
             session_id = self._session_id
             cancel_event = self._active_cancel = threading.Event()
-        args = dict(pending.args)
-        args["confirmed"] = True
-        ok, status = execute_action(
-            pending.tool,
-            args,
-            cancel_event=cancel_event,
-            request_quit=self._pill.quit_requested.emit,
-            confirm_action=lambda *_: True,
-            request_timer=self._timer_fired,
-            transform_text=self._rewrite_text,
-            assist_text=self._assist_text,
-        )
-        log.info("[TOOL] Confirmed pending '%s' -> %s", pending.tool, "OK" if ok else "FAIL")
-        self._pill.emotion_requested.emit("rewarding" if ok else "confused", 1800)
-        self._pill.state_changed.emit("speaking" if ok else "error", "", status)
-        self._memory.add_turn("yes", status, tool_summary=status, domain=TOOL_TO_DOMAIN.get(pending.tool, ""))
-        self._speak_with_barge_in(status[:220], session_id, cancel_event, allow_barge_in=True)
-        if not self._is_stale(session_id, cancel_event):
-            self._pill.collapse_requested.emit(3000)
+        try:
+            args = dict(pending.args)
+            args["confirmed"] = True
+            ok, status = execute_action(
+                pending.tool,
+                args,
+                cancel_event=cancel_event,
+                request_quit=self._pill.quit_requested.emit,
+                confirm_action=lambda *_: True,
+                request_timer=self._timer_fired,
+                transform_text=self._rewrite_text,
+                assist_text=self._assist_text,
+            )
+            log.info("[TOOL] Confirmed pending '%s' -> %s", pending.tool, "OK" if ok else "FAIL")
+            self._pill.emotion_requested.emit("rewarding" if ok else "confused", 1800)
+            self._pill.state_changed.emit("speaking" if ok else "error", "", status)
+            self._memory.add_turn("yes", status, tool_summary=status, domain=TOOL_TO_DOMAIN.get(pending.tool, ""))
+            self._speak_with_barge_in(status[:220], session_id, cancel_event, allow_barge_in=True)
+            if not self._is_stale(session_id, cancel_event):
+                self._pill.collapse_requested.emit(3000)
+        finally:
+            if resume_wake_after:
+                with self._lock:
+                    should_wake = (
+                        self._wake_enabled
+                        and not self._active_mode
+                        and not self._live_active
+                        and not self._shutting_down
+                    )
+                if should_wake and self._audio_manager is not None:
+                    self._audio_manager.set_mode(AudioMode.IDLE_WAKE)
 
     def _handle_confirm_button(self) -> None:
         pending = self._pending.pop_if_valid()
         if pending is None:
             return
-        threading.Thread(target=self._execute_pending_action, args=(pending,), daemon=True).start()
+        threading.Thread(
+            target=self._execute_pending_action,
+            args=(pending,),
+            kwargs={"resume_wake_after": True},
+            daemon=True,
+        ).start()
 
     def _handle_cancel_button(self) -> None:
         pending = self._pending.clear("user clicked cancel")
@@ -797,16 +960,24 @@ class MiviController:
         listen_journal = False
         continue_active = False
         timed_out_active = False
+        sleep_after_turn = False
         with self._lock:
             if session_id != self._session_id or self._shutting_down:
                 return
             self._busy = False
+            if self._committed_session_id == session_id:
+                pass
             if self._journal_pending == "armed":
                 self._journal_pending = "queued"
                 listen_journal = True
             elif self._journal_pending == "recording":
                 self._journal_pending = None
-            if not listen_journal and self._active_mode:
+            if self._sleep_after_this_turn:
+                self._sleep_after_this_turn = False
+                self._active_mode = False
+                self._active_deadline = 0.0
+                sleep_after_turn = True
+            elif not listen_journal and self._active_mode:
                 if time.monotonic() < self._active_deadline:
                     continue_active = True
                 else:
@@ -818,7 +989,12 @@ class MiviController:
                     self._audio_manager.set_mode(AudioMode.IDLE_WAKE)
                 else:
                     self._wake.resume()
-        if timed_out_active:
+        if sleep_after_turn:
+            if self._pending.get() is None:
+                self.end_active_session("sleepy", 2400)
+            else:
+                self._pill.emotion_requested.emit("sleepy", 2400)
+        elif timed_out_active:
             self._pill.emotion_requested.emit("sleepy", 2400)
         if listen_journal:
             self._pill.journal_listen_requested.emit()
@@ -834,6 +1010,11 @@ class MiviController:
 
     def _on_ptt_down(self, event) -> None:
         del event
+        try:
+            if keyboard.is_pressed("shift"):
+                return
+        except Exception:
+            pass
         with self._lock:
             if self._f8_held or self._shutting_down:
                 return
@@ -846,13 +1027,44 @@ class MiviController:
         with self._lock:
             self._f8_held = False
 
+    def _on_cancel_sleep_hotkey(self) -> None:
+        threading.Thread(target=self.cancel_and_sleep, daemon=True).start()
+
+    def cancel_and_sleep(self) -> None:
+        """Explicitly abort capture/speech without executing and return to sleep."""
+        log.info("[HOTKEY] Cancel/sleep triggered -> aborting capture and sleeping.")
+        if self._audio_manager is not None:
+            self._audio_manager.abort_capture()
+        with self._lock:
+            self._sleep_after_this_turn = False
+            self._committed_session_id = None
+            self._journal_pending = None
+            self._active_mode = False
+            self._active_deadline = 0.0
+            self._is_speaking = False
+            self._active_cancel.set()
+            self._session_id += 1
+            session_id = self._session_id
+            self._active_cancel = threading.Event()
+            self._recorder.cancel()
+        self._barge_in.stop()
+        self._tts.stop()
+        self.end_active_session("sleepy", 2400)
+        self._pill.state_changed.emit("action", "", "Cancelled")
+        self._pill.collapse_requested.emit(1200)
+        self._finish_session(session_id)
+
     def _on_kill_hotkey(self) -> None:
         threading.Thread(target=self.stop_all, daemon=True).start()
 
     def stop_all(self) -> None:
         """Immediately halt recording, Live Mode, active mode, LLM failover, actions, and speech."""
         live_session = None
+        if self._audio_manager is not None:
+            self._audio_manager.abort_capture()
         with self._lock:
+            self._sleep_after_this_turn = False
+            self._committed_session_id = None
             self._journal_pending = None
             self._active_mode = False
             self._active_deadline = 0.0
@@ -910,7 +1122,7 @@ class MiviController:
                     else:
                         self._recorder.cancel()
                     return
-                self._pill.state_changed.emit("listening", "", "Listening...")
+                self._pill.state_changed.emit("listening", "", "Listening... (F8 to send)")
                 if tap:
                     threading.Thread(
                         target=self._finish_tap_listen,
@@ -962,8 +1174,15 @@ class MiviController:
         if waiter.wait_for_silence(cancel_event, start_timeout=start_timeout) and not self._is_stale(
             session_id, cancel_event
         ):
-            self._finish_listening_and_process(session_id, cancel_event, ready)
+            with self._lock:
+                already_committed = self._committed_session_id == session_id
+            if not already_committed:
+                self._finish_listening_and_process(session_id, cancel_event, ready)
         elif not self._is_stale(session_id, cancel_event):
+            with self._lock:
+                already_committed = self._committed_session_id == session_id
+            if already_committed:
+                return
             if self._audio_manager is not None:
                 self._audio_manager.set_mode(AudioMode.PAUSED)
             else:
@@ -1340,11 +1559,11 @@ class MiviController:
         if self._is_stale(session_id, cancel_event):
             return
 
-        # Reset the 60-second Active Mode timer after every completed reply.
+        # Reset the 60-second Active Mode timer after every completed reply (unless sleeping).
         with self._lock:
-            keep_active = self._active_mode
+            keep_active = self._active_mode and not self._sleep_after_this_turn
             if keep_active:
-                self._active_deadline = time.monotonic() + ACTIVE_SESSION_SECONDS
+                self._active_deadline = time.monotonic() + _cfg.ACTIVE_SESSION_SECONDS
 
         # Keep the subtitle visible briefly after playback (or transition to next listen).
         collapse_ms = 8000 if displayed else 3000

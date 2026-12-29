@@ -276,3 +276,31 @@ def get_page_summary_text(max_chars: int = 4000) -> tuple[bool, str]:
     text = str(res.get("text") or "").strip()[:max_chars]
     header = f"Page: {title} ({url})" if (title or url) else "Active page:"
     return True, f"{header}\n{text}" if text else f"{header}\n(No visible text)"
+
+
+def focus_input(target: str | None = None) -> tuple[bool, str]:
+    """Focus the visible prompt/input box in the active (or matching) Chrome tab."""
+    bridge = _bridge()
+    if not bridge.is_connected():
+        return False, "Chrome extension bridge is not connected."
+    ok, res = bridge.focus_input(target=target)
+    if not ok:
+        return False, str(res)
+    label = res.get("label") or res.get("tag") or "input" if isinstance(res, dict) else "input"
+    return True, f"Focused '{label}' in Chrome."
+
+
+def type_in_page(
+    text: str,
+    press_enter: bool = False,
+    target: str | None = None,
+) -> tuple[bool, str]:
+    """Focus the main prompt/input box and insert text directly via the Chrome Extension Bridge."""
+    bridge = _bridge()
+    if not bridge.is_connected():
+        return False, "Chrome extension bridge is not connected."
+    ok, res = bridge.type_in_page(text, press_enter=press_enter, target=target)
+    if not ok:
+        return False, str(res)
+    preview = text if len(text) <= 28 else text[:25] + "..."
+    return True, f"Typed: {preview}"

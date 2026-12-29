@@ -35,7 +35,8 @@ class ActiveModeAndBargeInTests(unittest.TestCase):
             ctrl.toggle_active_mode()
             self.assertTrue(ctrl._active_mode)
             self.assertGreater(ctrl._active_deadline, time.monotonic() + 55)
-            # Second tap while active exits back to idle.
+            # Simulate second tap after the F8 debounce window.
+            ctrl._last_f8_press_at = time.monotonic() - 1.0
             ctrl.toggle_active_mode()
             self.assertFalse(ctrl._active_mode)
             self.assertEqual(ctrl._active_deadline, 0.0)

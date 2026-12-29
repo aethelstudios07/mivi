@@ -51,6 +51,13 @@ def route_fast(text: str):
             return plan("list_macros")
 
     if enabled("core_os"):
+        type_in = re.fullmatch(
+            r"type (?:in|into) (gemini|chatgpt|codex|chrome)\s*[:,]\s*(.+)",
+            raw,
+            re.IGNORECASE,
+        )
+        if type_in:
+            return plan("type_text", text=type_in[2].strip(), target=type_in[1].lower())
         if re.fullmatch(r"(?:(?:turn on|enable) wi-?fi|wi-?fi on)", text):
             return plan("windows_setting", action="wifi_on")
         if re.fullmatch(r"(?:(?:turn off|disable) wi-?fi|wi-?fi off)", text):

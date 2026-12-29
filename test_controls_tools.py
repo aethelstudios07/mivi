@@ -105,6 +105,8 @@ class DrawerTests(unittest.TestCase):
             point = pill.pos() + QPoint(pill.width() // 2, 20)
             pill._pointer_press(point)
             pill._pointer_release(point)
+            pill._single_click_timer.stop()
+            pill._on_single_click_timeout()
             pill._anim.setCurrentTime(pill._anim.duration())
             self.assertTrue(pill._drawer_open)
             pill._drawer_voice.setCurrentIndex(1)

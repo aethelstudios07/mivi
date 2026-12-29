@@ -104,7 +104,7 @@ class SileroVadAndProximityTests(unittest.TestCase):
             rec_cls.return_value.is_recording = True
             rec_cls.return_value.has_speech = True
             ctrl = main.MiviController(Mock())
-        with patch.object(ctrl, "_finish_listening_and_process") as submit:
+        with patch.object(ctrl, "_commit_active_capture") as submit:
             ctrl.toggle_active_mode()
         submit.assert_called_once()
 
@@ -124,10 +124,10 @@ class LiveModeAndDrawerTests(unittest.TestCase):
             self.assertFalse(pill._drawer_live.isChecked())
             pill._drawer_live.click()
             self.assertEqual(live_events, [True])
-            self.assertEqual(pill._drawer_live.text(), "Live Mode: ON")
+            self.assertTrue(pill._drawer_live.isChecked())
             pill.set_live_mode_enabled(False)
-            self.assertEqual(pill._drawer_live.text(), "Live Mode: OFF")
-            cal_btn = next(b for b in pill._drawer.findChildren(QPushButton) if b.text() == "Calibrate Mic")
+            self.assertFalse(pill._drawer_live.isChecked())
+            cal_btn = next(b for b in pill._drawer.findChildren(QPushButton) if b.text() == "Calibrate")
             cal_btn.click()
             self.assertEqual(calibrated, [True])
         finally:

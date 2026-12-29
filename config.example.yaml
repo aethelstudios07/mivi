@@ -5,6 +5,10 @@
 hotkeys:
   ptt_toggle: "f8"
   kill: "ctrl+shift+m"
+  cancel_sleep_hotkey: "shift+f8"
+  # Options: "submit_and_sleep" or "submit_and_continue"
+  second_press_behavior: "submit_and_sleep"
+  f8_debounce_ms: 250
   active_session_seconds: 60
 
 audio:

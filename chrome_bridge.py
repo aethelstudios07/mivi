@@ -244,3 +244,25 @@ def get_page_summary_text(max_chars: int = 4000, timeout: float = 3.5) -> tuple[
         {"max_chars": int(max_chars)},
         timeout=timeout,
     )
+
+
+def focus_input(target: str | None = None, timeout: float = 3.0) -> tuple[bool, Any]:
+    params: dict[str, Any] = {}
+    if target:
+        params["target"] = str(target)
+    return _bridge_instance.call("focus_input", params, timeout=timeout)
+
+
+def type_in_page(
+    text: str,
+    press_enter: bool = False,
+    target: str | None = None,
+    timeout: float = 4.0,
+) -> tuple[bool, Any]:
+    params: dict[str, Any] = {
+        "text": str(text or ""),
+        "press_enter": bool(press_enter),
+    }
+    if target:
+        params["target"] = str(target)
+    return _bridge_instance.call("type_in_page", params, timeout=timeout)
