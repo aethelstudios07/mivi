@@ -106,6 +106,48 @@ _ACTIVE_WINDOW_TOOLS: frozenset[str] = frozenset({
 _MUTEX_NAME = r"Local\MiviAssistantSingleInstanceMutex"
 
 
+_IMPERATIVE_ACTION_RE = re.compile(
+    r"^(?:please\s+|can you\s+|could you\s+|go ahead and\s+|look at (?:my |the )?screen and\s+)?"
+    r"(?:open|close|play|click|switch|type|focus|move|delete|minimize|maximize|snap|scroll|"
+    r"fill|send|draft|run|arrange|zoom|find|undo)\b",
+    re.IGNORECASE,
+)
+
+
+def is_imperative_command(text: str) -> bool:
+    """Return True if the utterance clearly requests a concrete desktop/browser/UI action."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    return bool(cleaned and _IMPERATIVE_ACTION_RE.search(cleaned))
+
+
+def _expand_domains_for_retry(transcript: str) -> list[str]:
+    low = (transcript or "").lower()
+    extras: list[str] = []
+    if any(w in low for w in ("screen", "look", "click", "button", "icon", "form", "video")):
+        extras.append("vision")
+    if any(w in low for w in ("video", "youtube", "tab", "chrome", "profile", "play", "browser", "website")):
+        extras.append("browser")
+    if not extras:
+        extras.append("apps_windows")
+    return extras
+
+
+def should_speak_reply(
+    *,
+    from_text: bool,
+    untrusted: bool,
+    has_failure: bool = False,
+    is_confirmation: bool = False,
+) -> bool:
+    """Gate TTS playback so silent-text and untrusted turns do not leak unwanted audio."""
+    if from_text and bool(_cfg.SILENT_TEXT_REPLIES):
+        return False
+    if untrusted and not is_confirmation:
+        return False
+    del has_failure
+    return True
+
+
 def acquire_single_instance_mutex(name: str = _MUTEX_NAME):
     """Acquire a Windows named mutex; return handle or None if another instance is running."""
     if os.name != "nt":
@@ -540,6 +582,8 @@ class MiviController:
                 return
             self._is_speaking = True
         barge_started = False
+        if self._audio_manager is not None and hasattr(self._audio_manager, "set_tts_active"):
+            self._audio_manager.set_tts_active(True)
         try:
             if allow_barge_in and BARGE_IN_ENABLED and not getattr(self._tts, "muted", False):
                 if self._audio_manager is not None:
@@ -554,13 +598,23 @@ class MiviController:
                         lambda: self._trigger_barge_in(session_id, cancel_event),
                     )
                 barge_started = True
-            self._tts.speak(text, cancel_event=cancel_event)
+            on_start = (
+                self._audio_manager.notify_tts_started
+                if (barge_started and self._audio_manager is not None and hasattr(self._audio_manager, "notify_tts_started"))
+                else None
+            )
+            if on_start is not None:
+                self._tts.speak(text, cancel_event=cancel_event, on_playback_start=on_start)
+            else:
+                self._tts.speak(text, cancel_event=cancel_event)
         finally:
             if barge_started:
                 if self._audio_manager is not None and self._audio_manager.mode == AudioMode.BARGE_IN:
                     self._audio_manager.set_mode(AudioMode.PAUSED)
                 else:
                     self._barge_in.stop()
+            if self._audio_manager is not None and hasattr(self._audio_manager, "set_tts_active"):
+                self._audio_manager.set_tts_active(False)
             with self._lock:
                 if session_id == self._session_id:
                     self._is_speaking = False
@@ -752,7 +806,14 @@ class MiviController:
                 self._exit_active_mode("Active mode off")
                 return
 
-            # 4. Idle -> start 60s active session and listen.
+            # 4. Idle -> reset stale capture diagnostics BEFORE logging start_active_listen.
+            if am is not None and hasattr(am, "reset_capture_diagnostics"):
+                am.reset_capture_diagnostics()
+                try:
+                    diag = am.capture_diagnostics()
+                    diag_str = f" diag={diag}" if isinstance(diag, dict) else ""
+                except Exception:
+                    diag_str = ""
             branch = "start_active_listen"
             log.info(
                 "[HOTKEY] F8 press | state=%s active=%s busy=%s has_captured_audio=%s -> branch=%s%s",
@@ -814,6 +875,7 @@ class MiviController:
         transcript: str,
         session_id: int,
         cancel_event: threading.Event,
+        from_text: bool = False,
     ) -> None:
         resolved = dict(tool_args or {})
         if tool_name == "wa_send_confirmed_message":
@@ -834,7 +896,8 @@ class MiviController:
         prompt = f"Confirm: {summary}? Say yes or click confirm."
         self._pill.emotion_requested.emit("scared", 2000)
         self._pill.pending_confirm_requested.emit(f"Confirm: {summary}?", 15000)
-        self._speak_with_barge_in(prompt, session_id, cancel_event, allow_barge_in=True)
+        if should_speak_reply(from_text=from_text, untrusted=False, is_confirmation=True):
+            self._speak_with_barge_in(prompt, session_id, cancel_event, allow_barge_in=True)
         self._memory.add_turn(transcript, prompt, tool_summary=f"Pending confirmation: {summary}", domain=TOOL_TO_DOMAIN.get(tool_name, ""))
 
     def _execute_pending_action(self, pending, resume_wake_after: bool = False) -> None:
@@ -846,7 +909,7 @@ class MiviController:
         try:
             args = dict(pending.args)
             args["confirmed"] = True
-            ok, status = execute_action(
+            action_result = execute_action(
                 pending.tool,
                 args,
                 cancel_event=cancel_event,
@@ -856,11 +919,17 @@ class MiviController:
                 transform_text=self._rewrite_text,
                 assist_text=self._assist_text,
             )
-            log.info("[TOOL] Confirmed pending '%s' -> %s", pending.tool, "OK" if ok else "FAIL")
-            self._pill.emotion_requested.emit("rewarding" if ok else "confused", 1800)
-            self._pill.state_changed.emit("speaking" if ok else "error", "", status)
+            ok, status = action_result
+            verified = bool(getattr(action_result, "verified", ok))
+            effective_ok = bool(ok and verified)
+            reason = str(getattr(action_result, "reason", "") or status)
+            tag = "OK" if effective_ok else ("UNVERIFIED" if ok and not verified else "FAIL")
+            log.info("[TOOL] Confirmed pending '%s' -> %s%s", pending.tool, tag, "" if effective_ok else f" ({reason})")
+            self._pill.emotion_requested.emit("rewarding" if effective_ok else "confused", 1800)
+            self._pill.state_changed.emit("speaking" if effective_ok else "error", "", status if effective_ok else reason)
             self._memory.add_turn("yes", status, tool_summary=status, domain=TOOL_TO_DOMAIN.get(pending.tool, ""))
-            self._speak_with_barge_in(status[:220], session_id, cancel_event, allow_barge_in=True)
+            speak_text = status if effective_ok else reason
+            self._speak_with_barge_in(speak_text[:220], session_id, cancel_event, allow_barge_in=True)
             if not self._is_stale(session_id, cancel_event):
                 self._pill.collapse_requested.emit(3000)
         finally:
@@ -940,7 +1009,7 @@ class MiviController:
             self._session_id += 1
             token = (self._session_id, threading.Event())
             self._active_cancel = token[1]
-        self._pill.state_changed.emit("listening", "", "Listening...")
+        self._pill.state_changed.emit("listening", "", "")
         return token
 
     def _on_wake_complete(self, token, wav_bytes, phrase: str) -> None:
@@ -1122,7 +1191,7 @@ class MiviController:
                     else:
                         self._recorder.cancel()
                     return
-                self._pill.state_changed.emit("listening", "", "Listening... (F8 to send)")
+                self._pill.state_changed.emit("listening", "", "")
                 if tap:
                     threading.Thread(
                         target=self._finish_tap_listen,
@@ -1229,10 +1298,22 @@ class MiviController:
             self._pill.state_changed.emit("idle", "", "")
             return
 
-        # 1. Transcribe via Groq Whisper
+        # 1. Transcribe via Groq Whisper (passing capture RMS/speech meta for silence & hallucination gates)
         self._pill.state_changed.emit("thinking", "", "Transcribing...")
         try:
-            transcript = transcribe_audio(wav_bytes)
+            meta = (
+                self._audio_manager.last_capture_meta()
+                if (self._audio_manager is not None and hasattr(self._audio_manager, "last_capture_meta"))
+                else {}
+            )
+            if isinstance(meta, dict) and "max_rms" in meta:
+                transcript = transcribe_audio(
+                    wav_bytes,
+                    max_rms=meta.get("max_rms"),
+                    speech_started=meta.get("speech_started"),
+                )
+            else:
+                transcript = transcribe_audio(wav_bytes)
             if wake_phrase:
                 prefix = r"^\s*" + r"[\s,.-]+".join(re.escape(word) for word in wake_phrase.split())
                 transcript = re.sub(prefix + r"\b[\s,.:;!?-]*", "", transcript, count=1, flags=re.IGNORECASE)
@@ -1240,7 +1321,14 @@ class MiviController:
             if self._is_stale(session_id, cancel_event):
                 return
             log.error("[ERROR] STT error: %s", exc)
-            self._pill.state_changed.emit("error", "", str(exc))
+            # Stop active-mode recapture loops immediately and return cleanly to IDLE_WAKE.
+            with self._lock:
+                self._active_mode = False
+                self._active_deadline = 0.0
+                self._sleep_after_this_turn = False
+            msg = "STT limit reached" if ("429" in str(exc) or "limit" in str(exc).lower()) else "STT unavailable"
+            self._pill.emotion_requested.emit("flicker", 900)
+            self._pill.state_changed.emit("error", "", msg)
             self._pill.collapse_requested.emit(3200)
             return
 
@@ -1412,6 +1500,35 @@ class MiviController:
         if mood and mood != "neutral":
             self._pill.emotion_requested.emit(mood, 1800)
 
+        # Anti-Hallucination Action Guard: never speak confirmation when an imperative command returned 0 actions.
+        imperative_failed = False
+        if fast_plan is None and not actions and is_imperative_command(transcript):
+            log.error("[ERROR] LLM returned zero actions for imperative command")
+            extra_domains = _expand_domains_for_retry(transcript)
+            retry_plan = route_command(
+                transcript,
+                cancel_event=cancel_event,
+                provider=provider,
+                active_window=active_window,
+                history=self._memory.format_for_llm(),
+                last_domain=self._memory.last_domain,
+                extra_domains=extra_domains,
+                retry_hint=(
+                    "The user requested a concrete OS, browser, or UI action. "
+                    "Return a valid tool call in 'actions'; do NOT return an empty actions list."
+                ),
+            )
+            if self._is_stale(session_id, cancel_event):
+                return
+            retry_actions = retry_plan.get("actions") or []
+            if retry_actions:
+                actions = retry_actions
+                reply = (retry_plan.get("reply") or "").strip() or "Done."
+            else:
+                imperative_failed = True
+                reply = "I couldn't execute that action."
+                self._pill.emotion_requested.emit("confused", 1800)
+
         # 3. Execute requested actions sequentially with untrusted-content & PendingAction tracking
         last_status = ""
         last_domain = ""
@@ -1430,7 +1547,7 @@ class MiviController:
             )
             if needs_confirm:
                 self._arm_pending_action(
-                    tool_name, tool_args, confirm_reason, transcript, session_id, cancel_event
+                    tool_name, tool_args, confirm_reason, transcript, session_id, cancel_event, from_text=from_text
                 )
                 return
 
@@ -1456,37 +1573,41 @@ class MiviController:
                 **extra_kw,
             )
             ok, status = action_result
+            verified = bool(getattr(action_result, "verified", ok))
+            effective_ok = bool(ok and verified)
+            reason = str(getattr(action_result, "reason", "") or status)
             if tool_name in UNTRUSTED_TOOLS or getattr(action_result, "untrusted", False):
                 turn_saw_untrusted = True
                 log.info("[TOOL] Marked turn untrusted after '%s'", tool_name)
-            if tool_name == "quit_assistant" and ok:
+            if tool_name == "quit_assistant" and effective_ok:
                 return
             if tool_name in {
                 "read_list", "wa_read_messages", "wa_draft_message",
                 "describe_screen", "read_and_summarize_file",
                 "gmail_list_unread", "gmail_read", "cal_list_events",
                 "listen_system_audio", "list_macros",
-                "get_page_summary_text", "uia_list_elements",
-            } and ok:
+                "get_page_summary_text", "uia_list_elements", "list_chrome_profiles",
+            } and effective_ok:
                 displayed.append(status)
-            last_status = status
-            log.info("[TOOL] %s -> %s", tool_name, "OK" if ok else "FAIL")
+            last_status = status if effective_ok else reason
+            tag = "OK" if effective_ok else ("UNVERIFIED" if ok and not verified else "FAIL")
+            log.info("[TOOL] %s -> %s%s", tool_name, tag, "" if effective_ok else f" ({reason})")
 
             if self._is_stale(session_id, cancel_event):
                 return
 
             self._pill.state_changed.emit(
-                "action" if ok else "error",
+                "action" if effective_ok else "error",
                 transcript,
-                status,
+                last_status,
             )
-            if ok and tool_name in {"log_workout", "start_bansuri_practice", "git_quick_commit"}:
+            if effective_ok and tool_name in {"log_workout", "start_bansuri_practice", "git_quick_commit"}:
                 self._pill.emotion_requested.emit("rewarding", 2200)
-            elif ok and tool_name == "night_mode":
+            elif effective_ok and tool_name == "night_mode":
                 self._pill.emotion_requested.emit("sleepy", 2600)
-            elif not ok:
-                failures.append(status)
-                low_status = status.lower()
+            elif not effective_ok:
+                failures.append(reason)
+                low_status = reason.lower()
                 if any(token in low_status for token in (
                     "not found", "no files matching", "no matching files",
                     "doesn't exist", "does not exist",
@@ -1494,7 +1615,7 @@ class MiviController:
                     self._pill.emotion_requested.emit("confused", 1800)
 
             # Give newly launched apps a brief moment before subsequent typing/keys
-            if ok and idx + 1 < len(actions):
+            if effective_ok and idx + 1 < len(actions):
                 next_tool = str(actions[idx + 1].get("tool") or "")
                 if tool_name in {"open_app", "switch_app"} and next_tool in {
                     "type_text",
@@ -1531,6 +1652,8 @@ class MiviController:
                                               "fill_form_visually", "switch_app_chat",
                                               "uia_list_elements", "uia_find_element", "uia_click", "uia_fill_field",
                                               "click_dom_target", "get_page_summary_text",
+                                              "list_chrome_profiles", "switch_chrome_profile",
+                                              "open_youtube_item", "play_youtube_index",
                                               "read_and_summarize_file", "trash_file", "empty_recycle_bin",
                                               "gmail_list_unread", "gmail_read", "gmail_draft", "gmail_send",
                                               "cal_list_events", "cal_add_event", "telegram_send", "slack_send",
@@ -1539,7 +1662,7 @@ class MiviController:
                                               "wa_send_confirmed_message", "wa_start_call"} for a in actions) and last_status:
             spoken_reply = last_status[:220]
 
-        pill_state = "error" if failures else "speaking"
+        pill_state = "error" if (failures or imperative_failed) else "speaking"
         if displayed and not failures:
             self._pill.state_changed.emit("result", "", displayed[-1])
         else:
@@ -1553,8 +1676,14 @@ class MiviController:
             untrusted=turn_saw_untrusted,
             domain=last_domain,
         )
-        if not skip_tts:
+        if not skip_tts and should_speak_reply(
+            from_text=from_text,
+            untrusted=turn_saw_untrusted,
+            has_failure=bool(failures),
+        ):
             self._speak_with_barge_in(spoken_reply, session_id, cancel_event, allow_barge_in=True)
+        elif turn_saw_untrusted and not skip_tts:
+            log.info("[AUDIO] TTS suppressed for untrusted-content turn (displayed visually).")
 
         if self._is_stale(session_id, cancel_event):
             return

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import io
 import os
 import queue
+import re
 import tempfile
 import threading
 import time
@@ -23,7 +25,7 @@ import requests
 import sounddevice as sd
 import soundfile as sf
 
-from logger_setup import LOGS_DIR, get_logger
+from logger_setup import LOGS_DIR, get_logger, is_test_run
 
 log = get_logger("audio")
 LAST_CAPTURE_WAV = LOGS_DIR / "last_capture.wav"
@@ -51,6 +53,7 @@ from config import (
     PROXIMITY_MULTIPLIER,
     RECORDING_TAIL_SECONDS,
     SAMPLE_RATE,
+    STREAM_RECOVERY_COOLDOWN_SECONDS,
     USE_ELEVENLABS,
     VAD_CHUNK_SAMPLES,
     VAD_MODEL_PATH,
@@ -64,7 +67,8 @@ _SILERO_VAD_URL = (
     "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
 )
 _ambient_lock = threading.Lock()
-_ambient_rms = 0.004
+_ambient_rms = 0.0012
+_speech_rms_ema = 0.0
 
 
 def get_ambient_rms() -> float:
@@ -74,16 +78,41 @@ def get_ambient_rms() -> float:
 
 def set_ambient_rms(value: float) -> float:
     """Update the ambient RMS floor within safe bounds and return the new speech threshold."""
-    clamped = max(0.001, min(0.08, float(value)))
+    clamped = max(0.0005, min(0.08, float(value)))
     with _ambient_lock:
         global _ambient_rms
         _ambient_rms = clamped
     return get_proximity_floor()
 
 
+def update_ambient_from_speech(rms: float, is_speech: bool, vad_prob: float | None = None) -> float:
+    """Adapt ambient RMS slowly from clear non-speech frames and cap against quiet speech."""
+    val = max(0.0005, min(0.15, float(rms)))
+    with _ambient_lock:
+        global _ambient_rms, _speech_rms_ema
+        if is_speech:
+            if _speech_rms_ema <= 0.0:
+                _speech_rms_ema = val
+            else:
+                _speech_rms_ema = _speech_rms_ema * 0.85 + val * 0.15
+            # Never allow ambient-derived floor to exceed half of observed speech RMS.
+            cap = max(0.0005, _speech_rms_ema * 0.45)
+            if _ambient_rms > cap:
+                _ambient_rms = cap
+        elif vad_prob is not None and vad_prob < 0.2:
+            # Gentle EMA on verified background noise without jumping upward on spikes.
+            if val <= _ambient_rms * 2.0:
+                _ambient_rms = max(0.0005, min(0.08, _ambient_rms * 0.96 + val * 0.04))
+    return get_proximity_floor()
+
+
 def get_proximity_floor() -> float:
-    """Return max(MIN_VOICE_RMS, ambient_rms * PROXIMITY_MULTIPLIER)."""
-    return max(MIN_VOICE_RMS, get_ambient_rms() * PROXIMITY_MULTIPLIER)
+    """Return min(max_auto_floor, max(min_voice_rms, ambient_rms * ambient_multiplier))."""
+    raw_floor = max(
+        float(_cfg.MIN_VOICE_RMS),
+        get_ambient_rms() * float(_cfg.AMBIENT_MULTIPLIER),
+    )
+    return min(float(_cfg.MAX_AUTO_FLOOR), raw_floor)
 
 
 def calibrate_ambient_noise(duration: float = AMBIENT_CALIBRATE_STARTUP_SECONDS) -> float:
@@ -266,9 +295,9 @@ class SpeechGate:
             self.last_skipped_below_floor = False
             prob = self._vad.probability(frame)
             self.last_vad_prob = prob
-            if prob is None:
-                detected = True
-            elif prob >= self._threshold:
+            frame_is_speech = True if prob is None else (prob >= self._threshold)
+            update_ambient_from_speech(frame_rms, frame_is_speech, prob)
+            if frame_is_speech:
                 detected = True
         self._pending = buf[offset:].copy()
         return detected, level
@@ -480,13 +509,71 @@ class AudioRecorder:
                 pass
 
 
-_offline_whisper_model = None
+_offline_whisper_models: dict[str, object] = {}
 _offline_whisper_lock = threading.Lock()
+_stt_cooldowns: dict[str, float] = {}
+_stt_cooldown_lock = threading.Lock()
+
+
+def reset_stt_cooldowns() -> None:
+    """Clear in-memory STT provider 429 cooldowns (useful for tests or manual retry)."""
+    with _stt_cooldown_lock:
+        _stt_cooldowns.clear()
+
+
+def _stt_cooldown_remaining(provider: str) -> float:
+    with _stt_cooldown_lock:
+        until = _stt_cooldowns.get(provider, 0.0)
+        remaining = until - time.monotonic()
+        if remaining <= 0.0:
+            _stt_cooldowns.pop(provider, None)
+            return 0.0
+        return remaining
+
+
+def _set_stt_cooldown(provider: str, seconds: float) -> None:
+    dur = max(1.0, float(seconds))
+    with _stt_cooldown_lock:
+        _stt_cooldowns[provider] = time.monotonic() + dur
+    log.warning("[AUDIO] STT provider %s placed on 429 cooldown for %.0fs.", provider, dur)
+
+
+def _parse_retry_after_seconds(headers: object, body_text: str, default_seconds: float) -> float:
+    """Parse Retry-After header or Groq 'try again in 14m24s' durations."""
+    if headers is not None and hasattr(headers, "get"):
+        raw_hdr = headers.get("Retry-After") or headers.get("retry-after")
+        if raw_hdr is not None:
+            try:
+                val = float(str(raw_hdr).strip())
+                if math.isfinite(val) and val > 0:
+                    return val
+            except ValueError:
+                pass
+    match = re.search(
+        r"try again in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+(?:\.\d+)?)\s*s)?",
+        body_text or "",
+        flags=re.IGNORECASE,
+    )
+    if match and any(match.groups()):
+        hours = float(match.group(1) or 0)
+        mins = float(match.group(2) or 0)
+        secs = float(match.group(3) or 0)
+        total = hours * 3600.0 + mins * 60.0 + secs
+        if total > 0:
+            return total
+    return float(default_seconds)
+
+
+class _SttProviderError(RuntimeError):
+    def __init__(self, label: str, *, status_code: int | None = None, network_error: bool = False) -> None:
+        super().__init__(label)
+        self.status_code = status_code
+        self.network_error = network_error
 
 
 def _save_last_capture(wav_bytes: bytes, peak: float = 0.0, rms: float = 0.0) -> Path | None:
-    """Persist the most recent captured clip to logs/last_capture.wav (gitignored)."""
-    if not wav_bytes:
+    """Persist the most recent captured clip to logs/last_capture.wav (skipped during tests)."""
+    if not wav_bytes or is_test_run():
         return None
     try:
         LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -504,24 +591,26 @@ def _save_last_capture(wav_bytes: bytes, peak: float = 0.0, rms: float = 0.0) ->
         return None
 
 
-def _transcribe_offline_faster_whisper(wav_bytes: bytes) -> str:
-    """Lazy optional offline STT via faster-whisper (tiny.en, int8, CPU)."""
-    global _offline_whisper_model
+def _transcribe_offline_faster_whisper(wav_bytes: bytes, model_name: str | None = None) -> str:
+    """Lazy optional offline STT via faster-whisper (int8, CPU) using importlib."""
+    chosen_model = str(model_name or getattr(_cfg, "STT_LOCAL_MODEL", "tiny.en") or "tiny.en").strip()
     try:
-        from faster_whisper import WhisperModel
-    except ImportError as exc:
+        fw = importlib.import_module("faster_whisper")
+        whisper_cls = fw.WhisperModel
+    except Exception as exc:
         log.warning("[AUDIO] Offline faster-whisper fallback unavailable (not installed): %s", exc)
-        raise RuntimeError("Offline: check internet connection") from exc
+        raise _SttProviderError("local_whisper not installed") from exc
 
     with _offline_whisper_lock:
-        if _offline_whisper_model is None:
-            log.info("[AUDIO] Loading optional faster-whisper tiny.en (int8, CPU)...")
+        model = _offline_whisper_models.get(chosen_model)
+        if model is None:
+            log.info("[AUDIO] Loading optional faster-whisper %s (int8, CPU)...", chosen_model)
             try:
-                _offline_whisper_model = WhisperModel("tiny.en", device="cpu", compute_type="int8")
+                model = whisper_cls(chosen_model, device="cpu", compute_type="int8")
+                _offline_whisper_models[chosen_model] = model
             except Exception as exc:
                 log.warning("[ERROR] faster-whisper model load failed (%s): %s", type(exc).__name__, exc)
-                raise RuntimeError("Offline: check internet connection") from exc
-        model = _offline_whisper_model
+                raise _SttProviderError(f"faster-whisper load failed ({type(exc).__name__})") from exc
 
     temp_path: Path | None = None
     try:
@@ -531,11 +620,11 @@ def _transcribe_offline_faster_whisper(wav_bytes: bytes) -> str:
         temp_path.write_bytes(wav_bytes)
         segments, _info = model.transcribe(str(temp_path), language=_cfg.STT_LANGUAGE, beam_size=1)
         text = " ".join((seg.text or "").strip() for seg in segments).strip()
-        log.info("[AUDIO] Transcribed via offline faster-whisper (tiny.en): %r", text[:200])
+        log.info("[AUDIO] Transcribed via offline faster-whisper (%s): %r", chosen_model, text[:200])
         return text
     except Exception as exc:
         log.warning("[ERROR] Offline faster-whisper failed (%s): %s", type(exc).__name__, exc)
-        raise RuntimeError("Offline: check internet connection") from exc
+        raise _SttProviderError(f"faster-whisper failed ({type(exc).__name__})") from exc
     finally:
         if temp_path is not None:
             try:
@@ -544,15 +633,14 @@ def _transcribe_offline_faster_whisper(wav_bytes: bytes) -> str:
                 pass
 
 
-def transcribe_audio(wav_bytes: bytes) -> str:
-    """Transcribe WAV audio bytes via Groq Whisper, falling back to optional faster-whisper offline."""
+def _transcribe_groq_provider(wav_bytes: bytes, provider_key: str, model_name: str) -> str:
+    """Call Groq /audio/transcriptions with language and whisper_prompt."""
     if not is_configured_key(GROQ_API_KEY):
-        log.warning("[AUDIO] STT aborted: GROQ_API_KEY is missing or placeholder.")
-        raise RuntimeError("GROQ_API_KEY is missing in .env")
+        raise _SttProviderError("missing GROQ_API_KEY")
 
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
     data = {
-        "model": _cfg.GROQ_STT_MODEL,
+        "model": model_name,
         "response_format": "json",
         "language": _cfg.STT_LANGUAGE,
         "prompt": _cfg.GROQ_STT_PROMPT,
@@ -561,7 +649,7 @@ def transcribe_audio(wav_bytes: bytes) -> str:
     log.info(
         "[AUDIO] STT request -> url=%s model=%s lang=%s wav_bytes=%d",
         _cfg.GROQ_STT_URL,
-        _cfg.GROQ_STT_MODEL,
+        model_name,
         _cfg.STT_LANGUAGE,
         len(wav_bytes or b""),
     )
@@ -575,21 +663,216 @@ def transcribe_audio(wav_bytes: bytes) -> str:
             timeout=20,
         )
     except (requests.ConnectionError, requests.Timeout) as exc:
-        log.warning(
-            "[AUDIO] Groq STT unreachable (%s: %s); trying offline faster-whisper fallback.",
-            type(exc).__name__,
-            exc,
-        )
-        return _transcribe_offline_faster_whisper(wav_bytes)
+        raise _SttProviderError(type(exc).__name__, network_error=True) from exc
 
-    body_preview = (resp.text or "").strip().replace("\r", " ").replace("\n", " ")[:500]
+    raw_text = resp.text if isinstance(resp.text, str) else ""
+    body_preview = raw_text.strip().replace("\r", " ").replace("\n", " ")[:500]
     log.info("[AUDIO] Groq STT response -> HTTP %d body=%r", resp.status_code, body_preview)
     if resp.status_code != 200:
-        detail = body_preview[:160]
-        raise RuntimeError(f"Groq STT HTTP {resp.status_code}: {detail}")
+        if resp.status_code == 429:
+            wait_s = _parse_retry_after_seconds(
+                getattr(resp, "headers", None),
+                raw_text,
+                float(_cfg.STT_COOLDOWN_SECONDS_ON_429),
+            )
+            _set_stt_cooldown(provider_key, wait_s)
+        raise _SttProviderError(
+            f"HTTP {resp.status_code}: {body_preview[:160]}" if body_preview else f"HTTP {resp.status_code}",
+            status_code=int(resp.status_code),
+        )
 
     payload = resp.json()
     return (payload.get("text") or "").strip()
+
+
+def _transcribe_gemini_provider(wav_bytes: bytes) -> str:
+    """Send inline WAV bytes to Google Gemini for exact verbatim transcription."""
+    api_key = _cfg.GEMINI_API_KEY
+    if not is_configured_key(api_key):
+        raise _SttProviderError("missing GEMINI_API_KEY")
+
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=20_000),
+    )
+    models = tuple(
+        m for m in dict.fromkeys((
+            str(_cfg.STT_GEMINI_MODEL or "").strip(),
+            str(_cfg.STT_GEMINI_BACKUP_MODEL or "").strip(),
+        )) if m
+    )
+    if not models:
+        raise _SttProviderError("no Gemini STT models configured")
+
+    audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
+    prompt = "Return the exact verbatim transcription of this audio only. No commentary, quotes, or extra text."
+    last_exc: Exception | None = None
+    for idx, model_name in enumerate(models):
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=[prompt, audio_part],
+                config=types.GenerateContentConfig(temperature=0.0),
+            )
+            text = (response.text or "").strip()
+            if idx:
+                log.info("[AUDIO] Gemini STT succeeded with backup %s", model_name)
+            return text
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc)
+            if "429" in msg or "RESOURCE_EXHAUSTED" in msg.upper():
+                wait_s = _parse_retry_after_seconds(
+                    None, msg, float(_cfg.STT_COOLDOWN_SECONDS_ON_429)
+                )
+                _set_stt_cooldown("gemini_transcribe", wait_s)
+                raise _SttProviderError("HTTP 429", status_code=429) from exc
+            if idx + 1 < len(models):
+                log.warning(
+                    "[AUDIO] Gemini STT model %s failed (%s); trying backup %s",
+                    model_name,
+                    type(exc).__name__,
+                    models[idx + 1],
+                )
+    detail = str(last_exc).strip().splitlines()[0][:140] if last_exc else "Gemini STT failed"
+    raise _SttProviderError(detail)
+
+
+_WHISPER_HALLUCINATIONS: frozenset[str] = frozenset({
+    "thank you",
+    "thank you.",
+    "thanks for watching",
+    "thanks for watching.",
+    "you",
+    "you.",
+    ".",
+})
+
+
+def _wav_max_rms(wav_bytes: bytes) -> float | None:
+    """Compute peak frame RMS from a real WAV buffer, or None if not parseable."""
+    if not wav_bytes:
+        return 0.0
+    try:
+        data, _sr = sf.read(io.BytesIO(wav_bytes), dtype="float32")
+        flat = np.asarray(data, dtype=np.float32).reshape(-1)
+        if flat.size == 0:
+            return 0.0
+        step = VAD_CHUNK_SAMPLES
+        best = 0.0
+        for offset in range(0, flat.size, step):
+            seg = flat[offset : offset + step]
+            rms = float(np.sqrt(np.mean(np.square(seg))))
+            if rms > best:
+                best = rms
+        return best
+    except Exception:
+        return None
+
+
+def _apply_hallucination_filter(
+    transcript: str,
+    effective_rms: float | None,
+    speech_flag: bool,
+) -> str:
+    if (
+        effective_rms is not None
+        and effective_rms < 0.0025
+        and not speech_flag
+        and transcript.strip().lower() in _WHISPER_HALLUCINATIONS
+    ):
+        log.info(
+            "[AUDIO] Discarded Whisper silence hallucination %r (max_rms=%.4f).",
+            transcript,
+            effective_rms,
+        )
+        return ""
+    return transcript
+
+
+def transcribe_audio(
+    wav_bytes: bytes,
+    *,
+    max_rms: float | None = None,
+    speech_started: bool | None = None,
+) -> str:
+    """Transcribe WAV bytes via configurable failover chain with 429 cooldowns & silence gates."""
+    if not isinstance(wav_bytes, (bytes, bytearray, memoryview)):
+        raise TypeError("Audio data must be bytes.")
+    wav_bytes = bytes(wav_bytes)
+    effective_rms = max_rms if max_rms is not None else _wav_max_rms(wav_bytes)
+    speech_flag = bool(speech_started) if speech_started is not None else False
+    if effective_rms is not None and effective_rms <= float(_cfg.STT_MIN_RMS) and not speech_flag:
+        log.info(
+            "[AUDIO] Skipped STT (silent clip) | max_rms=%.4f stt_min_rms=%.4f speech_started=%s",
+            effective_rms,
+            float(_cfg.STT_MIN_RMS),
+            speech_flag,
+        )
+        return ""
+
+    chain = list(_cfg.STT_ORDER) or ["groq_turbo", "groq_large", "gemini_transcribe", "local_whisper"]
+    errors: list[str] = []
+    saw_network_error = False
+    saw_rate_limit = False
+
+    for idx, provider in enumerate(chain):
+        remaining = _stt_cooldown_remaining(provider)
+        if remaining > 0.0:
+            next_name = chain[idx + 1] if idx + 1 < len(chain) else "none"
+            log.info(
+                "[AUDIO] STT provider %s skipped (429 cooldown %.0fs remaining) -> failing over to %s",
+                provider,
+                remaining,
+                next_name,
+            )
+            errors.append(f"{provider}: HTTP 429 cooldown ({remaining:.0f}s)")
+            saw_rate_limit = True
+            continue
+
+        try:
+            if provider == "groq_turbo":
+                text = _transcribe_groq_provider(wav_bytes, provider, _cfg.STT_GROQ_TURBO_MODEL)
+            elif provider == "groq_large":
+                text = _transcribe_groq_provider(wav_bytes, provider, _cfg.STT_GROQ_LARGE_MODEL)
+            elif provider == "gemini_transcribe":
+                text = _transcribe_gemini_provider(wav_bytes)
+            elif provider == "local_whisper":
+                text = _transcribe_offline_faster_whisper(wav_bytes, _cfg.STT_LOCAL_MODEL)
+            else:
+                log.warning("[AUDIO] Unknown STT provider '%s' in models.stt.order; skipping.", provider)
+                continue
+            log.info("[AUDIO] STT succeeded via %s", provider)
+            return _apply_hallucination_filter(text, effective_rms, speech_flag)
+        except Exception as exc:
+            if getattr(exc, "network_error", False) or isinstance(
+                exc, (requests.ConnectionError, requests.Timeout)
+            ):
+                saw_network_error = True
+            if getattr(exc, "status_code", None) == 429 or "429" in str(exc):
+                saw_rate_limit = True
+            detail = str(exc).strip().splitlines()[0][:140] if str(exc).strip() else type(exc).__name__
+            next_name = chain[idx + 1] if idx + 1 < len(chain) else "none"
+            log.warning(
+                "[AUDIO] STT provider %s failed (%s) -> failing over to %s",
+                provider,
+                detail,
+                next_name,
+            )
+            errors.append(f"{provider}: {detail}")
+
+    summary = " | ".join(errors) if errors else "No STT providers configured"
+    if saw_network_error:
+        raise RuntimeError(f"Offline: check internet connection ({summary})")
+    if saw_rate_limit:
+        raise RuntimeError(f"STT limit reached ({summary})")
+    raise RuntimeError(f"All STT providers failed ({summary})")
+
+
+transcribe = transcribe_audio
 
 
 class AudioMode:
@@ -620,10 +903,14 @@ class AudioManager:
         self._channels = int(channels)
         self._speech_gate = speech_gate
         self._lock = threading.Lock()
+        self._stream_lock = threading.RLock()
         self._stop = threading.Event()
         self._mode = AudioMode.PAUSED
         self._stream: sd.InputStream | None = None
         self._stream_error = threading.Event()
+        self._status_error_streak = 0
+        self._last_recovery_at = 0.0
+        self._recovery_cooldown_s = float(STREAM_RECOVERY_COOLDOWN_SECONDS)
         self._last_frame_at = 0.0
         self._monitor_thread: threading.Thread | None = None
 
@@ -653,6 +940,7 @@ class AudioManager:
         self._cap_buffered_samples = 0
         self._cap_non_silent_samples = 0
         self._cap_frame_count = 0
+        self._cap_vad_chunks = 0
         self._cap_peak = 0.0
         self._cap_max_rms = 0.0
         self._cap_max_vad_prob: float | None = None
@@ -662,6 +950,8 @@ class AudioManager:
         self._cap_start_time = 0.0
         self._cap_speech_start = 0.0
         self._cap_last_voice = 0.0
+        self._last_capture_meta: dict[str, object] = {}
+        self._tts_active = False
         self._force_commit = threading.Event()
         self._force_abort = threading.Event()
 
@@ -723,8 +1013,36 @@ class AudioManager:
                     round(self._cap_max_vad_prob, 3) if self._cap_max_vad_prob is not None else None
                 ),
                 "raw_chunks": len(self._cap_raw_chunks),
-                "vad_chunks": len(self._cap_chunks),
+                "vad_chunks": self._cap_vad_chunks,
             }
+
+    def reset_capture_diagnostics(self) -> None:
+        """Zero capture diagnostic counters immediately before starting a fresh listen turn."""
+        with self._lock:
+            self._cap_chunks = []
+            self._cap_raw_chunks = []
+            self._cap_raw_samples = 0
+            self._cap_buffered_samples = 0
+            self._cap_non_silent_samples = 0
+            self._cap_frame_count = 0
+            self._cap_vad_chunks = 0
+            self._cap_peak = 0.0
+            self._cap_max_rms = 0.0
+            self._cap_max_vad_prob = None
+            self._cap_speech_started = False
+            self._cap_speech_start = 0.0
+            self._cap_last_voice = 0.0
+
+    def last_capture_meta(self) -> dict[str, object]:
+        with self._lock:
+            return dict(self._last_capture_meta)
+
+    def set_tts_active(self, active: bool) -> None:
+        """Suspend/resume the mic stall watchdog around TTS playback init and playback."""
+        with self._lock:
+            self._tts_active = bool(active)
+            if not active:
+                self._last_frame_at = time.monotonic()
 
     def _get_gate(self) -> SpeechGate:
         if self._speech_gate is None:
@@ -770,59 +1088,73 @@ class AudioManager:
                 t.join(timeout=2.0)
 
     def _open_stream(self) -> bool:
-        self._close_stream()
-        dev_idx = None
-        dev_name = "default"
-        try:
-            default_pair = getattr(sd.default, "device", None)
-            if isinstance(default_pair, (list, tuple)) and default_pair:
-                dev_idx = int(default_pair[0]) if default_pair[0] is not None and default_pair[0] >= 0 else None
-            info = sd.query_devices(kind="input")
-            if isinstance(info, dict):
-                dev_name = str(info.get("name") or dev_name)
-                if dev_idx is None and info.get("index") is not None:
-                    dev_idx = int(info["index"])
-        except Exception as exc:
-            log.warning("[AUDIO] Could not query default input device: %s", exc)
-        try:
-            stream = sd.InputStream(
-                device=dev_idx,
-                samplerate=self._sample_rate,
-                channels=self._channels,
-                dtype="int16",
-                blocksize=VAD_CHUNK_SAMPLES,
-                callback=self._on_audio,
-            )
-            stream.start()
-            with self._lock:
-                self._stream = stream
-                self._device_index = dev_idx
-                self._device_name = dev_name
-                self._last_frame_at = time.monotonic()
-            self._stream_error.clear()
-            log.info(
-                "[AUDIO] Persistent mic stream opened (device_index=%s, name=%r, 16 kHz mono, 512-sample frames).",
-                dev_idx,
-                dev_name,
-            )
-            return True
-        except Exception as exc:
-            log.warning("[AUDIO] Failed to open mic stream (device_index=%s, name=%r): %s", dev_idx, dev_name, exc)
-            return False
+        with self._stream_lock:
+            self._close_stream()
+            dev_idx = None
+            dev_name = "default"
+            try:
+                default_pair = getattr(sd.default, "device", None)
+                if isinstance(default_pair, (list, tuple)) and default_pair:
+                    dev_idx = int(default_pair[0]) if default_pair[0] is not None and default_pair[0] >= 0 else None
+                info = sd.query_devices(kind="input")
+                if isinstance(info, dict):
+                    dev_name = str(info.get("name") or dev_name)
+                    if dev_idx is None and info.get("index") is not None:
+                        dev_idx = int(info["index"])
+            except Exception as exc:
+                log.warning("[AUDIO] Could not query default input device: %s", exc)
+            try:
+                stream = sd.InputStream(
+                    device=dev_idx,
+                    samplerate=self._sample_rate,
+                    channels=self._channels,
+                    dtype="int16",
+                    blocksize=VAD_CHUNK_SAMPLES,
+                    callback=self._on_audio,
+                )
+                stream.start()
+                with self._lock:
+                    self._stream = stream
+                    self._device_index = dev_idx
+                    self._device_name = dev_name
+                    self._last_frame_at = time.monotonic()
+                    self._status_error_streak = 0
+                self._stream_error.clear()
+                self._last_recovery_at = time.monotonic()
+                log.info(
+                    "[AUDIO] Persistent mic stream opened (device_index=%s, name=%r, 16 kHz mono, 512-sample frames).",
+                    dev_idx,
+                    dev_name,
+                )
+                return True
+            except Exception as exc:
+                self._last_recovery_at = time.monotonic()
+                log.warning("[AUDIO] Failed to open mic stream (device_index=%s, name=%r): %s", dev_idx, dev_name, exc)
+                return False
 
     def _close_stream(self) -> None:
-        with self._lock:
-            stream = self._stream
-            self._stream = None
-        if stream is not None:
-            try:
-                stream.stop()
-            except Exception:
-                pass
-            try:
-                stream.close()
-            except Exception:
-                pass
+        with self._stream_lock:
+            with self._lock:
+                stream = self._stream
+                self._stream = None
+            if stream is not None:
+                try:
+                    stream.stop()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+    def _recover_stream_if_needed(self, reason: str) -> bool:
+        """Serialize stream recovery with _stream_lock and enforce cooldown."""
+        with self._stream_lock:
+            now = time.monotonic()
+            if self._last_recovery_at > 0.0 and (now - self._last_recovery_at) < self._recovery_cooldown_s:
+                return False
+            log.warning("[AUDIO] Mic stream recovery triggered (%s).", reason)
+            return self._open_stream()
 
     def _monitor_loop(self) -> None:
         backoff = 1.0
@@ -831,21 +1163,35 @@ class AudioManager:
                 stream = self._stream
                 last_at = self._last_frame_at
                 mode = self._mode
-            broken = (
-                stream is None
-                or self._stream_error.is_set()
-                or (last_at > 0 and time.monotonic() - last_at > 3.5 and mode != AudioMode.PAUSED)
-            )
-            if not broken:
+                tts_active = self._tts_active
+            mixer_busy = False
+            try:
+                mixer_busy = bool(pygame.mixer.get_init() and pygame.mixer.music.get_busy())
+            except Exception:
+                mixer_busy = False
+            # Suspend stall watchdog when PAUSED or while TTS is initializing/playing.
+            if mode == AudioMode.PAUSED or tts_active or mixer_busy:
+                continue
+            reason = ""
+            if stream is None:
+                reason = "stream_none"
+            elif self._stream_error.is_set():
+                reason = "stream_error"
+            elif last_at > 0 and time.monotonic() - last_at > 5.0:
+                reason = "stream_stalled"
+            else:
                 try:
-                    broken = not bool(stream.active)
+                    if not bool(stream.active):
+                        reason = "stream_inactive"
                 except Exception:
-                    broken = True
-            if broken:
-                log.warning("[AUDIO] Mic stream disconnected or stalled; recovering in %.1fs.", backoff)
+                    reason = "stream_check_failed"
+            if reason:
+                if time.monotonic() - self._last_recovery_at < self._recovery_cooldown_s:
+                    continue
+                log.warning("[AUDIO] Mic stream issue (%s); recovering in %.1fs.", reason, backoff)
                 if self._stop.wait(backoff):
                     return
-                if self._open_stream():
+                if self._recover_stream_if_needed(reason):
                     backoff = 1.0
                 else:
                     backoff = min(5.0, backoff * 2.0)
@@ -866,6 +1212,8 @@ class AudioManager:
             self._mode = mode
             self._level = 0.0
             dev_idx = self._device_index
+            if prev_mode == AudioMode.PAUSED and mode != AudioMode.PAUSED:
+                self._last_frame_at = time.monotonic()
             if mode == AudioMode.IDLE_WAKE:
                 self._wake_buf = np.empty((0,), dtype=np.int16)
                 self._wake_active_token = None
@@ -881,6 +1229,7 @@ class AudioManager:
                 self._cap_buffered_samples = 0
                 self._cap_non_silent_samples = 0
                 self._cap_frame_count = 0
+                self._cap_vad_chunks = 0
                 self._cap_peak = 0.0
                 self._cap_max_rms = 0.0
                 self._cap_max_vad_prob = None
@@ -929,10 +1278,32 @@ class AudioManager:
         log.info("[AUDIO] Calibrated ambient=%.4f, proximity_floor=%.4f", ambient, floor)
         return floor
 
+    def notify_tts_started(self) -> None:
+        """Restart the 400ms BARGE_IN grace window right when TTS audio begins playing."""
+        with self._lock:
+            if self._mode == AudioMode.BARGE_IN:
+                self._barge_started_at = time.monotonic()
+                self._barge_loud_count = 0
+
     def _on_audio(self, indata: np.ndarray, frames: int, time_info, status) -> None:
         del frames, time_info
         if status:
-            self._stream_error.set()
+            # Ignore isolated transient input_overflow hiccups (e.g. during UI focus/type_text).
+            is_overflow_only = bool(getattr(status, "input_overflow", False)) and not bool(
+                getattr(status, "input_underflow", False)
+            )
+            with self._lock:
+                if is_overflow_only:
+                    self._status_error_streak += 1
+                    if self._status_error_streak >= 6:
+                        self._stream_error.set()
+                else:
+                    self._status_error_streak += 1
+                    if self._status_error_streak >= 3:
+                        self._stream_error.set()
+        else:
+            with self._lock:
+                self._status_error_streak = 0
         chunk = np.asarray(indata, dtype=np.int16).reshape(-1).copy()
         now = time.monotonic()
         rms = float(np.sqrt(np.mean(np.square(chunk.astype(np.float32) / 32768.0))))
@@ -974,6 +1345,8 @@ class AudioManager:
                             self._mode = AudioMode.PAUSED
                     else:
                         self._barge_loud_count = 0
+                else:
+                    self._barge_loud_count = 0
             elif mode == AudioMode.IDLE_WAKE:
                 from config import WAKEWORD_FRAME_SAMPLES
 
@@ -1003,7 +1376,7 @@ class AudioManager:
             peak = float(np.max(np.abs(chunk))) / 32768.0 if chunk.size else 0.0
             vad_prob = getattr(gate, "last_vad_prob", None)
             skipped_floor = bool(getattr(gate, "last_skipped_below_floor", False))
-            non_silent = is_speech or rms >= max(0.008, get_ambient_rms() * 1.6)
+            non_silent = is_speech or rms >= get_proximity_floor()
             max_raw_samples = int((MAX_LISTEN_SECONDS + 1.0) * self._sample_rate)
             log_snapshot = None
             with self._lock:
@@ -1015,6 +1388,8 @@ class AudioManager:
                     self._cap_peak = peak
                 if rms > self._cap_max_rms:
                     self._cap_max_rms = rms
+                if not skipped_floor:
+                    self._cap_vad_chunks += 1
                 if isinstance(vad_prob, (int, float)):
                     if self._cap_max_vad_prob is None or vad_prob > self._cap_max_vad_prob:
                         self._cap_max_vad_prob = float(vad_prob)
@@ -1090,11 +1465,19 @@ class AudioManager:
             peak = self._cap_peak
             max_rms = self._cap_max_rms
             max_vad = self._cap_max_vad_prob
+            vad_chunks = self._cap_vad_chunks
             dev_idx = self._device_index
             if self._cap_chunks and (not active_wait or speech_started):
                 chunks = list(self._cap_chunks)
             else:
                 chunks = list(self._cap_raw_chunks)
+            self._last_capture_meta = {
+                "max_rms": max_rms,
+                "speech_started": speech_started,
+                "peak": peak,
+                "vad_chunks": vad_chunks,
+                "max_vad_prob": max_vad,
+            }
             self._cap_chunks = []
             self._cap_raw_chunks = []
             self._cap_raw_samples = 0
@@ -1106,6 +1489,14 @@ class AudioManager:
             if capturing:
                 self._mode = AudioMode.PAUSED
             self._level = 0.0
+        if max_rms <= float(_cfg.STT_MIN_RMS) and not speech_started:
+            log.info(
+                "[AUDIO] Skipped STT (silent clip) | max_rms=%.4f stt_min_rms=%.4f speech_started=%s",
+                max_rms,
+                float(_cfg.STT_MIN_RMS),
+                speech_started,
+            )
+            return None
         wav = self._encode_wav_chunks(chunks, save_debug=True, peak=peak, max_rms=max_rms)
         if wav is not None:
             secs = sum(c.size for c in chunks) / float(self._sample_rate)
@@ -1163,14 +1554,11 @@ class AudioManager:
     def wait_for_silence(
         self, cancel_event: threading.Event, start_timeout: float | None = None
     ) -> bool:
-        """Wait for VAD-gated speech followed by 1.1s non-speech, F8 commit, abort, or 12s cap."""
-        from config import WAKEWORD_START_TIMEOUT
-
-        wait_limit = (
-            min(MAX_LISTEN_SECONDS, WAKEWORD_START_TIMEOUT)
-            if start_timeout is None
-            else max(0.2, float(start_timeout))
-        )
+        """Wait for VAD speech + silence_timeout, no_speech_timeout, F8 commit, or hard max_listen_seconds."""
+        no_speech_limit = float(_cfg.NO_SPEECH_TIMEOUT_SECONDS)
+        if start_timeout is not None:
+            no_speech_limit = max(0.2, min(no_speech_limit, float(start_timeout)))
+        max_listen = max(0.5, float(_cfg.MAX_LISTEN_SECONDS))
         while not cancel_event.wait(0.025):
             if self._force_abort.is_set():
                 return False
@@ -1181,13 +1569,38 @@ class AudioManager:
                     return False
                 started = self._cap_start_time
                 last_voice = self._cap_last_voice
-                speech_at = self._cap_speech_start if self._cap_active_wait else started
+                speech_started = self._cap_speech_started
+                max_vad = self._cap_max_vad_prob
             now = time.monotonic()
-            if last_voice and now - last_voice >= VAD_SILENCE_STOP_SECONDS:
+            elapsed = now - started
+            # Absolute wall-clock ceiling measured from capture start regardless of speech_started.
+            if elapsed >= max_listen:
+                if speech_started:
+                    log.info(
+                        "[AUDIO] Max listen cap reached (%.1fs) | max_vad_prob=%s",
+                        elapsed,
+                        f"{max_vad:.3f}" if max_vad is not None else "none",
+                    )
+                    return True
+                log.info(
+                    "[AUDIO] Max listen cap reached with no speech (%.1fs) | max_vad_prob=%s",
+                    elapsed,
+                    f"{max_vad:.3f}" if max_vad is not None else "none",
+                )
+                return False
+            if speech_started and last_voice and now - last_voice >= float(_cfg.VAD_SILENCE_STOP_SECONDS):
+                log.info(
+                    "[AUDIO] Silence auto-submit after %.2fs non-speech | max_vad_prob=%s",
+                    now - last_voice,
+                    f"{max_vad:.3f}" if max_vad is not None else "none",
+                )
                 return True
-            if last_voice and now - (speech_at or started) >= MAX_LISTEN_SECONDS:
-                return True
-            if not last_voice and now - started >= wait_limit:
+            if not speech_started and elapsed >= no_speech_limit:
+                log.info(
+                    "[AUDIO] No speech detected within %.1fs; aborting capture | max_vad_prob=%s",
+                    no_speech_limit,
+                    f"{max_vad:.3f}" if max_vad is not None else "none",
+                )
                 return False
         return False
 
@@ -1214,6 +1627,17 @@ class AudioManager:
                 chunks = []
             peak = self._cap_peak
             max_rms = self._cap_max_rms
+            max_vad = self._cap_max_vad_prob
+            vad_chunks = self._cap_vad_chunks
+            frames = self._cap_frame_count
+            dev_idx = self._device_index
+            self._last_capture_meta = {
+                "max_rms": max_rms,
+                "speech_started": speech_started,
+                "peak": peak,
+                "vad_chunks": vad_chunks,
+                "max_vad_prob": max_vad,
+            }
             self._cap_chunks = []
             self._cap_raw_chunks = []
             self._cap_raw_samples = 0
@@ -1227,6 +1651,24 @@ class AudioManager:
             self._level = 0.0
         if not capturing or (not committed and ((active_wait and not speech_started) or duration < MIN_RECORD_SECONDS)):
             return None
+        if max_rms <= float(_cfg.STT_MIN_RMS) and not speech_started:
+            log.info(
+                "[AUDIO] Skipped STT (silent clip) | max_rms=%.4f stt_min_rms=%.4f speech_started=%s",
+                max_rms,
+                float(_cfg.STT_MIN_RMS),
+                speech_started,
+            )
+            return None
+        log.info(
+            "[AUDIO] Capture stopped (%.2fs) | dev=%s frames=%d peak=%.4f max_rms=%.4f max_vad_prob=%s speech=%s",
+            duration,
+            dev_idx,
+            frames,
+            peak,
+            max_rms,
+            f"{max_vad:.3f}" if max_vad is not None else "none",
+            speech_started,
+        )
         return self._encode_wav_chunks(chunks, save_debug=True, peak=peak, max_rms=max_rms)
 
     def _wake_worker(self) -> None:
@@ -1754,7 +2196,12 @@ class TTSPlayer:
             log.error("[AUDIO] edge-tts error: %s", exc)
             return None
 
-    def _play_mp3(self, mp3_bytes: bytes, cancel_event: threading.Event | None) -> None:
+    def _play_mp3(
+        self,
+        mp3_bytes: bytes,
+        cancel_event: threading.Event | None,
+        on_start: Callable[[], None] | None = None,
+    ) -> None:
         if not mp3_bytes or self._is_aborted(cancel_event):
             return
         if not self._ensure_mixer():
@@ -1779,6 +2226,11 @@ class TTSPlayer:
                     pygame.mixer.music.load(str(temp_path))
 
                 pygame.mixer.music.play()
+            if on_start is not None:
+                try:
+                    on_start()
+                except Exception:
+                    pass
 
             while True:
                 if self._is_aborted(cancel_event):
@@ -1806,7 +2258,12 @@ class TTSPlayer:
                 except OSError:
                     pass
 
-    def speak(self, text: str, cancel_event: threading.Event | None = None) -> None:
+    def speak(
+        self,
+        text: str,
+        cancel_event: threading.Event | None = None,
+        on_playback_start: Callable[[], None] | None = None,
+    ) -> None:
         """Speak text aloud; blocks until finished or canceled."""
         spoken = (text or "").strip()
         if not spoken:
@@ -1831,7 +2288,10 @@ class TTSPlayer:
                 return
 
             if mp3_bytes:
-                self._play_mp3(mp3_bytes, cancel_event)
+                if on_playback_start is not None:
+                    self._play_mp3(mp3_bytes, cancel_event, on_start=on_playback_start)
+                else:
+                    self._play_mp3(mp3_bytes, cancel_event)
 
 
 def test_mic(seconds: float = 3.0, transcribe: bool = True) -> dict[str, object]:

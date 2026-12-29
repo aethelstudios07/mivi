@@ -77,6 +77,7 @@ class TypeInBrowserTests(unittest.TestCase):
     def test_type_text_vision_focus_delay_and_clipboard_log_before_ctrl_v(self):
         sleeps = []
         with patch.object(tools, "get_active_window_context", return_value={"process": "chrome.exe", "title": "Gemini", "hwnd": 1}), \
+             patch.object(tools, "_verify_foreground_for_input", return_value=(True, "", {"process": "chrome.exe", "title": "Gemini", "hwnd": 1})), \
              patch.object(chrome_bridge, "is_connected", return_value=False), \
              patch.object(uia_tools, "uia_fill_field", return_value=(False, "No match")), \
              patch.object(vision_tools, "look_and_click", return_value=(True, "Clicked")) as vis_fn, \

@@ -177,12 +177,20 @@ async function handleRpc(method, params) {
     if (typeof tab.windowId === "number") {
       await chrome.windows.update(tab.windowId, { focused: true });
     }
-    return { id: tab.id, title: tab.title, url: tab.url };
+    const after = await chrome.tabs.get(tab.id);
+    if (!after || !after.active) {
+      throw new Error(`Could not verify tab switch to '${tab.title}'.`);
+    }
+    return { id: after.id, title: after.title || tab.title, url: after.url || tab.url, verified: true };
   }
   if (method === "close_tab") {
     const tab = await resolveTab(params);
     await chrome.tabs.remove(tab.id);
-    return { id: tab.id, title: tab.title, url: tab.url };
+    const remaining = await chrome.tabs.query({});
+    if (remaining.some((t) => t.id === tab.id)) {
+      throw new Error(`Tab '${tab.title}' remained open after close request.`);
+    }
+    return { id: tab.id, title: tab.title, url: tab.url, verified: true };
   }
   if (method === "new_tab") {
     const rawUrl = String(params.url || "").trim();
@@ -194,7 +202,55 @@ async function handleRpc(method, params) {
       createProps.url = rawUrl;
     }
     const created = await chrome.tabs.create(createProps);
-    return { id: created.id, title: created.title || "", url: created.url || rawUrl };
+    const after = typeof created.id === "number" ? await chrome.tabs.get(created.id) : created;
+    const actualUrl = String((after && (after.url || after.pendingUrl)) || rawUrl);
+    if (!after || typeof after.id !== "number") {
+      throw new Error("Chrome did not confirm creation of the new tab.");
+    }
+    return { id: after.id, title: after.title || "", url: actualUrl, verified: true };
+  }
+  if (method === "list_profiles") {
+    const wins = await chrome.windows.getAll({ populate: false });
+    return {
+      ok: true,
+      verified: true,
+      profiles: [],
+      windowCount: wins.length,
+      note: "Chrome MV3 cannot enumerate OS profile directories; Python reads Local State for full profile list.",
+    };
+  }
+  if (method === "switch_chrome_profile") {
+    const profile = String(params.profile || "").trim();
+    if (!profile) {
+      throw new Error("Missing profile name.");
+    }
+    throw new Error(
+      `Direct OS profile switching to '${profile}' must be launched via Chrome --profile-directory on the host.`
+    );
+  }
+  if (method === "play_youtube_index") {
+    let tab;
+    if (params.id) {
+      tab = { id: params.id };
+    } else {
+      try {
+        tab = await resolveTab({ target: "youtube.com" });
+        await chrome.tabs.update(tab.id, { active: true });
+        if (typeof tab.windowId === "number") {
+          await chrome.windows.update(tab.windowId, { focused: true });
+        }
+      } catch {
+        tab = await getActiveTab();
+      }
+    }
+    const res = await sendToTab(tab.id, {
+      action: "play_youtube_index",
+      index: Number(params.index),
+    });
+    if (!res || !res.ok || !res.verified) {
+      throw new Error((res && (res.reason || res.error)) || "YouTube playback could not be verified.");
+    }
+    return res;
   }
   if (method === "click_dom_target") {
     const tab = params.id ? { id: params.id } : await getActiveTab();

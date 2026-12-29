@@ -11,6 +11,7 @@ from logger_setup import get_logger
 log = get_logger("router")
 
 CORE_FALLBACK_TOOLS: tuple[str, ...] = ("open_app", "switch_app", "type_text", "describe_screen")
+MAX_TOOLS_PER_TURN = 16
 
 _COMMS_TOOL_PLUGINS: dict[str, str] = {
     "wa_open_chat": "whatsapp_experimental",
@@ -35,7 +36,7 @@ def _build_domain_schemas() -> dict[str, dict[str, str]]:
     dirs = ", ".join(str(p) for p in _cfg.ALLOWED_DIRS)
     projects = ", ".join(_cfg.PROJECTS_MAP) or "(none configured in config.yaml)"
     return {
-        "core_os": {
+        "apps_windows": {
             "open_app": f'{{"name": string}}  (opens ANY installed Windows 11/Store app, Settings page, system tool, or shortcut: {apps})',
             "close_app": '{"name": string}  (closes ANY matching desktop, UWP/Store, or system app)',
             "switch_app": '{"name": string}',
@@ -43,34 +44,43 @@ def _build_domain_schemas() -> dict[str, dict[str, str]]:
             "window_action": '{"name": string, "action": "minimize"|"maximize"|"restore"}',
             "snap_window": '{"name": string, "side": "left"|"right"}',
             "arrange_windows": '{"mode": "auto"|"split"|"grid"}',
-            "launch_workspace": '{"name": string}  (runs a matching workspace macro)',
-            "run_macro": '{"name": string}  (runs a custom macro from macros.yaml)',
-            "list_macros": '{}  (lists custom macros from macros.yaml)',
-            "task_view": '{}  (Win+Tab)',
-            "snap_layout": '{}  (Win+Z)',
+            "pin_window": '{"name": optional string, "pin": optional bool}',
             "virtual_desktop": '{"action": "new"|"next"|"prev"|"close"}',
             "show_desktop": '{}  (Win+D)',
-            "minimize_all": '{}  (Win+M)',
-            "pin_window": '{"name": optional string, "pin": optional bool}',
             "previous_window": '{}  (Alt+Tab)',
-            "open_windows_panel": '{"panel": "quick_settings"|"notifications"|"sound_output"|"clipboard"}',
+            "run_macro": '{"name": string}  (runs a custom macro from macros.yaml)',
+            "minimize_all": '{}  (Win+M)',
+            "task_view": '{}  (Win+Tab)',
+            "snap_layout": '{}  (Win+Z)',
             "open_via_start_search": '{"app_name": string}',
-            "force_kill_app": '{"name": string}  (ALWAYS requires confirmation)',
-            "windows_setting": '{"action": "wifi_on"|"wifi_off"|"bluetooth_on"|"bluetooth_off"|"lock_screen"|"sleep"|"restart"|"shutdown"}  (sleep/restart/shutdown require explicit PC mention + confirmation)',
+            "launch_workspace": '{"name": string}  (runs a matching workspace macro)',
+            "list_macros": '{}  (lists custom macros from macros.yaml)',
+        },
+        "input_clipboard": {
             "type_text": '{"text": string, "press_enter": optional bool, "target": optional string}',
             "press_key": '{"key": string}',
             "scroll": '{"direction": "up"|"down"}',
             "paste_from_history": '{"index": integer}  (1 is most recent)',
+            "insert_snippet": '{"name": string}',
+            "transform_selected_text": '{"instruction": string}',
             "take_screenshot": '{"mode": "full"|"active", "save": optional bool}',
             "paste_screenshot": '{"app": optional string, "mode": "full"|"active", "press_enter": optional bool}',
             "paste_last_screenshot": '{"app": optional string, "press_enter": optional bool}',
-            "system_status": '{}',
+            "find_on_page": '{"query": string}',
+            "zoom": '{"action": "in"|"out"|"reset"}',
+        },
+        "system_media": {
             "set_volume": '{"level": number}  (0-100)',
             "toggle_mute": '{}',
             "media_key": '{"action": "play_pause"|"next"|"prev"}',
             "media_control": '{"action": "play"|"pause"|"next"|"prev"}',
             "set_brightness": '{"level": number}  (0-100)',
+            "windows_setting": '{"action": "wifi_on"|"wifi_off"|"bluetooth_on"|"bluetooth_off"|"lock_screen"|"sleep"|"restart"|"shutdown"}  (sleep/restart/shutdown require explicit PC mention + confirmation)',
+            "system_status": '{}',
             "set_timer": '{"minutes": number, "label": optional string}',
+            "open_windows_panel": '{"panel": "quick_settings"|"notifications"|"sound_output"|"clipboard"}',
+            "force_kill_app": '{"name": string}  (ALWAYS requires confirmation)',
+            "listen_system_audio": '{"seconds": optional number, "summarize": optional bool}',
             "standby": '{}  (puts MIVI to sleep/standby; NEVER puts the PC to sleep)',
             "quit_assistant": '{}',
         },
@@ -78,8 +88,11 @@ def _build_domain_schemas() -> dict[str, dict[str, str]]:
             "chrome_tab_action": '{"action": "new"|"close"|"next"|"prev"|"reopen"|"switch"|"url", "target": optional string}',
             "open_url": '{"url": string}  (full https:// URL)',
             "list_chrome_tabs": '{}',
+            "list_chrome_profiles": '{}  (lists local Chrome profiles)',
+            "switch_chrome_profile": '{"profile": string}  (opens/switches to a named Chrome profile and verifies focus)',
             "play_youtube": '{"query": string}',
-            "open_youtube_item": '{"index": integer}',
+            "open_youtube_item": '{"index": integer}  (plays non-ad, non-Short YouTube card #index with playback verification)',
+            "play_youtube_index": '{"index": integer}  (alias for open_youtube_item)',
             "click_dom_target": '{"target": optional string, "index": optional integer}',
             "get_page_summary_text": '{"max_chars": optional integer}',
             "play_spotify": '{"query": string}',
@@ -161,7 +174,11 @@ TOOL_TO_DOMAIN: dict[str, str] = {
     for tool in tools_map
 }
 TOOL_TO_PLUGIN: dict[str, str] = {
-    tool: (_COMMS_TOOL_PLUGINS[tool] if domain == "comms" else domain)
+    tool: (
+        _COMMS_TOOL_PLUGINS[tool]
+        if domain == "comms"
+        else ("core_os" if domain in {"apps_windows", "input_clipboard", "system_media"} else domain)
+    )
     for domain, tools_map in DOMAIN_SCHEMAS.items()
     for tool in tools_map
 }
@@ -194,7 +211,7 @@ def get_enabled_domain_schemas() -> dict[str, dict[str, str]]:
 
 _DOMAIN_KEYWORDS: dict[str, re.Pattern[str]] = {
     "browser": re.compile(
-        r"\b(?:tab|tabs|chrome|browser|url|website|youtube|video|spotify|song|music|zoom|find on page|google\.com|http)\b",
+        r"\b(?:tab|tabs|chrome|profile|profiles|browser|url|website|youtube|video|spotify|song|music|zoom|find on page|google\.com|http)\b",
         re.IGNORECASE,
     ),
     "files": re.compile(
@@ -217,12 +234,19 @@ _DOMAIN_KEYWORDS: dict[str, re.Pattern[str]] = {
         r"previous chat|gemini chat|chatgpt chat|codex chat)\b",
         re.IGNORECASE,
     ),
-    "core_os": re.compile(
+    "apps_windows": re.compile(
         r"\b(?:open|close|switch|focus|minimize|maximize|restore|snap|arrange|tile|split|grid|task view|"
-        r"virtual desktop|pin|unpin|volume|mute|brightness|timer|screenshot|paste|clipboard|copy|type|press|"
-        r"scroll|wifi|wi-fi|bluetooth|lock|restart|shutdown|shut down|sleep|standby|rest|cpu|ram|battery|"
-        r"force kill|quick settings|notifications|sound output|alt tab|settings|workspace|macro|macros|"
-        r"what did they|system audio|meeting audio)\b",
+        r"virtual desktop|pin|unpin|alt tab|settings|workspace|macro|macros|show desktop|window|app)\b",
+        re.IGNORECASE,
+    ),
+    "input_clipboard": re.compile(
+        r"\b(?:type|press|scroll|paste|clipboard|copy|screenshot|snippet|rewrite|grammar|find on page|zoom)\b",
+        re.IGNORECASE,
+    ),
+    "system_media": re.compile(
+        r"\b(?:volume|mute|brightness|timer|wifi|wi-fi|bluetooth|lock|restart|shutdown|shut down|"
+        r"sleep|standby|rest|cpu|ram|battery|system|force kill|quick settings|notifications|sound output|"
+        r"what did they|system audio|meeting audio|play|pause|next song|previous song|quit|exit)\b",
         re.IGNORECASE,
     ),
 }
@@ -264,6 +288,7 @@ def select_tool_domains(
     transcript: str,
     active_window: dict[str, Any] | None = None,
     last_domain: str | None = None,
+    extra_domains: list[str] | None = None,
 ) -> list[str]:
     """Select 1–2 relevant enabled tool domains using keywords, active window, and continuity."""
     enabled_domains = get_enabled_domain_schemas()
@@ -295,7 +320,7 @@ def select_tool_domains(
         scores[last_domain] = scores.get(last_domain, 0) + 2
 
     if not scores:
-        selected = ["core_os"] if "core_os" in enabled_domains else [sorted(enabled_domains)[0]]
+        selected = ["apps_windows"] if "apps_windows" in enabled_domains else [sorted(enabled_domains)[0]]
     else:
         ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
         top_score = ranked[0][1]
@@ -303,27 +328,71 @@ def select_tool_domains(
         if len(ranked) > 1 and ranked[1][1] >= max(2, top_score - 2):
             selected.append(ranked[1][0])
 
-    return selected[:2]
+    if extra_domains:
+        for dom in extra_domains:
+            if dom in enabled_domains and dom not in selected:
+                selected.append(dom)
+        # Keep the list compact while honoring explicit expansion hints.
+        selected = selected[:3]
+    else:
+        selected = selected[:2]
+    return selected
 
 
-def get_tool_map_for_domains(domains: list[str]) -> dict[str, str]:
-    """Return enabled tool schemas for selected domains plus the enabled core fallback."""
+def _score_tool_for_query(name: str, schema: str, query_tokens: set[str]) -> tuple[int, str]:
+    if not query_tokens:
+        return (0, name)
+    hay = f"{name.replace('_', ' ')} {schema}".lower()
+    score = 0
+    for tok in query_tokens:
+        if len(tok) < 2:
+            continue
+        if tok in name.lower():
+            score += 4
+        elif tok in hay:
+            score += 2
+    return (-score, name)
+
+
+def get_tool_map_for_domains(
+    domains: list[str],
+    transcript: str = "",
+    max_tools: int = MAX_TOOLS_PER_TURN,
+) -> dict[str, str]:
+    """Return enabled tool schemas capped strictly to <= max_tools (default 16) per turn."""
+    cap = max(1, min(MAX_TOOLS_PER_TURN, int(max_tools)))
     enabled_domains = get_enabled_domain_schemas()
-    selected: dict[str, str] = {}
+    core: dict[str, str] = {}
+    candidates: dict[str, str] = {}
     for core_tool in CORE_FALLBACK_TOOLS:
         if not is_tool_enabled(core_tool):
             continue
         dom = TOOL_TO_DOMAIN.get(core_tool)
         if dom and dom in enabled_domains and core_tool in enabled_domains[dom]:
-            selected[core_tool] = enabled_domains[dom][core_tool]
+            core[core_tool] = enabled_domains[dom][core_tool]
     for domain in domains:
         if domain in enabled_domains:
-            selected.update(enabled_domains[domain])
+            for name, schema in enabled_domains[domain].items():
+                if name not in core:
+                    candidates[name] = schema
+
+    selected = dict(core)
+    remaining = max(0, cap - len(selected))
+    if remaining and candidates:
+        tokens = set(re.findall(r"[a-z0-9]+", (transcript or "").lower()))
+        # Prioritize relevant tools matching query keywords, keeping deterministic tie-breaks.
+        ranked = sorted(
+            candidates.items(),
+            key=lambda kv: _score_tool_for_query(kv[0], kv[1], tokens),
+        )
+        for name, schema in ranked[:remaining]:
+            selected[name] = schema
+
     log.info("[ROUTER] Domains: %s (%d tools)", domains, len(selected))
     return selected
 
 
-def build_tool_prompt(domains: list[str]) -> str:
-    """Format only the selected domains' enabled schemas for the LLM system prompt."""
-    tool_map = get_tool_map_for_domains(domains)
+def build_tool_prompt(domains: list[str], transcript: str = "") -> str:
+    """Format only the selected domains' enabled schemas (capped <= 16) for the LLM prompt."""
+    tool_map = get_tool_map_for_domains(domains, transcript=transcript)
     return "\n".join(f"- {name}: {schema}" for name, schema in tool_map.items())

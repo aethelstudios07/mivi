@@ -38,6 +38,11 @@ _apps_index: dict[str, str] = {}
 _apps_loaded = False
 
 
+def normalize_app_key(name: str) -> str:
+    """Normalize app names by lowercasing and stripping hyphens, underscores, punctuation, and spaces."""
+    return re.sub(r"[^a-z0-9]+", "", (name or "").strip().lower())
+
+
 def _normalize(name: str) -> str:
     return re.sub(r"\s+", " ", (name or "").strip().lower())
 
@@ -104,20 +109,25 @@ def get_apps_index(lazy_load: bool = True) -> dict[str, str]:
 def find_start_app(name: str, lazy_load: bool = True) -> tuple[str, str] | None:
     """Resolve ``name`` against the cached Get-StartApps index (exact -> substring -> fuzzy)."""
     key = _normalize(name)
-    if not key:
+    norm_key = normalize_app_key(name)
+    if not norm_key:
         return None
     index = get_apps_index(lazy_load=lazy_load)
     if not index:
         return None
     if key in index:
         return key, index[key]
-    substrings = sorted((k for k in index if key in k), key=len)
+    norm_map = {normalize_app_key(k): k for k in index}
+    if norm_key in norm_map:
+        matched = norm_map[norm_key]
+        return matched, index[matched]
+    substrings = sorted((k for k in index if norm_key in normalize_app_key(k)), key=len)
     if substrings:
         matched = substrings[0]
         return matched, index[matched]
-    fuzzy = difflib.get_close_matches(key, list(index.keys()), n=1, cutoff=0.68)
+    fuzzy = difflib.get_close_matches(norm_key, list(norm_map.keys()), n=1, cutoff=0.68)
     if fuzzy:
-        matched = fuzzy[0]
+        matched = norm_map[fuzzy[0]]
         return matched, index[matched]
     return None
 
@@ -125,7 +135,8 @@ def find_start_app(name: str, lazy_load: bool = True) -> tuple[str, str] | None:
 def find_shortcut(name: str) -> str | None:
     """Scan Start Menu .lnk shortcuts for an exact, substring, or fuzzy match."""
     key = _normalize(name)
-    if not key:
+    norm_key = normalize_app_key(name)
+    if not norm_key:
         return None
     roots = [
         Path(os.environ[k]) / "Microsoft/Windows/Start Menu/Programs"
@@ -138,14 +149,15 @@ def find_shortcut(name: str) -> str | None:
             continue
         for shortcut in root.rglob("*.lnk"):
             stem = _normalize(shortcut.stem)
-            if stem == key:
+            if stem == key or normalize_app_key(stem) == norm_key:
                 return str(shortcut)
             shortcuts.setdefault(stem, str(shortcut))
-    substrings = sorted((s for s in shortcuts if key in s), key=len)
+    substrings = sorted((s for s in shortcuts if norm_key in normalize_app_key(s)), key=len)
     if substrings:
         return shortcuts[substrings[0]]
-    fuzzy = difflib.get_close_matches(key, list(shortcuts.keys()), n=1, cutoff=0.72)
-    return shortcuts[fuzzy[0]] if fuzzy else None
+    norm_map = {normalize_app_key(s): s for s in shortcuts}
+    fuzzy = difflib.get_close_matches(norm_key, list(norm_map.keys()), n=1, cutoff=0.72)
+    return shortcuts[norm_map[fuzzy[0]]] if fuzzy else None
 
 
 def _shortcut(name: str) -> str | None:

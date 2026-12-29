@@ -16,7 +16,7 @@ from ui_pill import IDLE_HEIGHT, IDLE_WIDTH, MiviPill, SHADOW_MARGIN
 
 class AudioTests(unittest.TestCase):
     def test_transcription_uses_english(self):
-        response = Mock(status_code=200)
+        response = Mock(status_code=200, text='{"text":" open Chrome "}')
         response.json.return_value = {"text": " open Chrome "}
         with patch.object(audio_io, "GROQ_API_KEY", "test-key"), patch.object(
             audio_io.requests, "post", return_value=response

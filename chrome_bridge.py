@@ -266,3 +266,26 @@ def type_in_page(
     if target:
         params["target"] = str(target)
     return _bridge_instance.call("type_in_page", params, timeout=timeout)
+
+
+def list_profiles(timeout: float = 2.5) -> tuple[bool, Any]:
+    return _bridge_instance.call("list_profiles", {}, timeout=timeout)
+
+
+def switch_chrome_profile(profile: str, timeout: float = 3.0) -> tuple[bool, Any]:
+    return _bridge_instance.call(
+        "switch_chrome_profile",
+        {"profile": str(profile or "").strip()},
+        timeout=timeout,
+    )
+
+
+def play_youtube_index(
+    index: int,
+    tab_id: int | None = None,
+    timeout: float = 6.0,
+) -> tuple[bool, Any]:
+    params: dict[str, Any] = {"index": int(index)}
+    if tab_id is not None:
+        params["id"] = int(tab_id)
+    return _bridge_instance.call("play_youtube_index", params, timeout=timeout)

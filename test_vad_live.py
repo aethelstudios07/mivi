@@ -52,31 +52,37 @@ class SileroVadAndProximityTests(unittest.TestCase):
     def test_two_stage_gate_blocks_distant_voice_and_low_prob_noise(self):
         old_ambient = audio_io.get_ambient_rms()
         try:
-            floor = audio_io.set_ambient_rms(0.02)  # floor = 0.044
-            self.assertAlmostEqual(floor, 0.044, places=3)
+            # Verify max_auto_floor caps high ambient noise at 0.0060 by default.
+            audio_io.set_ambient_rms(0.02)
+            self.assertAlmostEqual(audio_io.get_proximity_floor(), config.MAX_AUTO_FLOOR, places=4)
 
-            # High VAD prob (0.9) but below proximity floor -> rejected!
-            high_vad = Mock()
-            high_vad.probability.return_value = 0.9
-            gate = audio_io.SpeechGate(vad=high_vad, threshold=0.55)
-            quiet_chunk = np.full(512, 500, dtype=np.int16)  # RMS ~0.015 < 0.044
-            is_speech, _ = gate.is_speech(quiet_chunk)
-            self.assertFalse(is_speech)
-            high_vad.probability.assert_not_called()
+            with patch.object(config, "MAX_AUTO_FLOOR", 0.08), \
+                 patch.object(config, "AMBIENT_MULTIPLIER", 2.5):
+                floor = audio_io.set_ambient_rms(0.02)  # 0.02 * 2.5 = 0.050
+                self.assertAlmostEqual(floor, 0.050, places=3)
 
-            # Loud noise above proximity floor but low VAD prob (0.2) -> rejected!
-            low_vad = Mock()
-            low_vad.probability.return_value = 0.2
-            gate2 = audio_io.SpeechGate(vad=low_vad, threshold=0.55)
-            loud_chunk = np.full(512, 4000, dtype=np.int16)  # RMS ~0.122 >= 0.044
-            is_speech, _ = gate2.is_speech(loud_chunk)
-            self.assertFalse(is_speech)
-            low_vad.probability.assert_called_once()
+                # High VAD prob (0.9) but below proximity floor -> rejected!
+                high_vad = Mock()
+                high_vad.probability.return_value = 0.9
+                gate = audio_io.SpeechGate(vad=high_vad, threshold=0.55)
+                quiet_chunk = np.full(512, 500, dtype=np.int16)  # RMS ~0.015 < 0.050
+                is_speech, _ = gate.is_speech(quiet_chunk)
+                self.assertFalse(is_speech)
+                high_vad.probability.assert_not_called()
 
-            # Loud AND VAD prob >= 0.55 -> accepted!
-            gate3 = audio_io.SpeechGate(vad=high_vad, threshold=0.55)
-            is_speech, _ = gate3.is_speech(loud_chunk)
-            self.assertTrue(is_speech)
+                # Loud noise above proximity floor but low VAD prob (0.2) -> rejected!
+                low_vad = Mock()
+                low_vad.probability.return_value = 0.2
+                gate2 = audio_io.SpeechGate(vad=low_vad, threshold=0.55)
+                loud_chunk = np.full(512, 4000, dtype=np.int16)  # RMS ~0.122 >= 0.050
+                is_speech, _ = gate2.is_speech(loud_chunk)
+                self.assertFalse(is_speech)
+                low_vad.probability.assert_called_once()
+
+                # Loud AND VAD prob >= 0.55 -> accepted!
+                gate3 = audio_io.SpeechGate(vad=high_vad, threshold=0.55)
+                is_speech, _ = gate3.is_speech(loud_chunk)
+                self.assertTrue(is_speech)
         finally:
             audio_io.set_ambient_rms(old_ambient)
 

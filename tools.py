@@ -136,8 +136,18 @@ KEY_ALIASES: dict[str, str] = {
 
 
 def _canonical_app_name(name: str) -> str:
-    cleaned = (name or "").strip().lower()
-    return APP_ALIASES.get(cleaned, cleaned)
+    from native_apps import normalize_app_key
+
+    cleaned = re.sub(r"\s+", " ", (name or "").strip().lower())
+    if cleaned in APP_ALIASES:
+        return APP_ALIASES[cleaned]
+    norm = normalize_app_key(cleaned)
+    for alias, target in APP_ALIASES.items():
+        if normalize_app_key(alias) == norm:
+            return target
+    if norm in APP_MAP:
+        return norm
+    return cleaned
 
 
 def _candidate_exe_paths(app_key: str) -> list[Path]:
@@ -272,16 +282,28 @@ def _enum_visible_windows() -> list[tuple[int, str]]:
 
 
 def _find_best_hwnd(name: str) -> tuple[int, str] | None:
-    """Find best-matching visible window handle via substring then fuzzy title match."""
+    """Find best-matching visible window handle via normalized substring then fuzzy title match."""
+    from native_apps import normalize_app_key
+
     app_key = _canonical_app_name(name)
+    norm_key = normalize_app_key(app_key)
     hints = TITLE_HINTS.get(app_key, (app_key,))
+    norm_hints = tuple(normalize_app_key(h) for h in hints if h)
     windows = _enum_visible_windows()
     for hwnd, title in windows:
         tl = title.lower()
+        tnorm = normalize_app_key(title)
         if app_key != "chrome" and "google chrome" in tl:
             continue
-        if any(h and h in tl for h in hints):
+        if any(h and h in tl for h in hints) or any(nh and nh in tnorm for nh in norm_hints):
             return hwnd, title
+        if norm_key and hwnd:
+            try:
+                pid = _hwnd_to_pid(hwnd)
+                if pid and norm_key in normalize_app_key(psutil.Process(pid).name()):
+                    return hwnd, title
+            except (psutil.Error, OSError):
+                pass
     candidates = [
         (hwnd, title)
         for hwnd, title in windows
@@ -480,9 +502,14 @@ def _confirm_app_foreground(name: str, verb: str = "opened") -> tuple[bool, str]
 
 
 def _find_matching_windows(name: str) -> list[Any]:
+    from native_apps import normalize_app_key
+
     app_key = _canonical_app_name(name)
+    norm_key = normalize_app_key(app_key)
     proc_hints = PROCESS_HINTS.get(app_key, (f"{app_key}.exe", app_key))
+    norm_proc_hints = tuple(normalize_app_key(h) for h in proc_hints if h)
     title_hints = TITLE_HINTS.get(app_key, (app_key,))
+    norm_title_hints = tuple(normalize_app_key(h) for h in title_hints if h)
 
     matches: list[Any] = []
     for win in gw.getAllWindows():
@@ -490,19 +517,29 @@ def _find_matching_windows(name: str) -> list[Any]:
         if not title:
             continue
         title_l = title.lower()
+        title_norm = normalize_app_key(title)
         hwnd = getattr(win, "_hWnd", None)
 
         # Skip Mivi's own notch pill
         if title_l == "mivi":
             continue
 
-        matched = any(hint in title_l for hint in title_hints)
+        matched = (
+            any(hint in title_l for hint in title_hints)
+            or any(nh and nh in title_norm for nh in norm_title_hints)
+            or (len(norm_key) >= 4 and norm_key in title_norm)
+        )
         if not matched and hwnd:
             try:
                 pid = _hwnd_to_pid(hwnd)
                 if pid:
                     pname = psutil.Process(pid).name().lower()
-                    matched = any(h in pname for h in proc_hints)
+                    pnorm = normalize_app_key(pname)
+                    matched = (
+                        any(h in pname for h in proc_hints)
+                        or any(nh and nh in pnorm for nh in norm_proc_hints)
+                        or (len(norm_key) >= 4 and norm_key in pnorm)
+                    )
                     # Avoid matching desktop shell window for explorer
                     if app_key == "explorer" and title_l in {"program manager", ""}:
                         matched = False
@@ -855,6 +892,68 @@ def paste_last_screenshot(app: str | None = None, press_enter: bool = False,
     return _paste_clipboard_image(app, press_enter, cancel_event)
 
 
+def _verify_foreground_for_input(
+    expected_hwnd: int = 0,
+    expected_proc: str = "",
+    target_hint: str = "",
+) -> tuple[bool, str, dict[str, Any]]:
+    """Verify foreground hwnd/process is valid and never Mivi before sending Ctrl+V or Enter."""
+    fg = get_active_window_context()
+    fg_hwnd = int(fg.get("hwnd") or 0)
+    fg_proc = str(fg.get("process") or "").strip().lower()
+    fg_title = str(fg.get("title") or "").strip()
+    fg_title_l = fg_title.lower()
+
+    if os.name == "nt":
+        try:
+            import win32gui
+            import win32process
+
+            raw_hwnd = int(win32gui.GetForegroundWindow() or 0)
+            if raw_hwnd:
+                _tid, pid = win32process.GetWindowThreadProcessId(raw_hwnd)
+                raw_title = (win32gui.GetWindowText(raw_hwnd) or "").strip()
+                if pid == os.getpid() or raw_title.lower() == "mivi":
+                    return False, "Refused to send input: Mivi's own window is focused.", fg
+                fg_hwnd = raw_hwnd
+                fg_title = raw_title
+                fg_title_l = raw_title.lower()
+                if pid:
+                    try:
+                        fg_proc = psutil.Process(int(pid)).name().lower()
+                    except (psutil.Error, OSError):
+                        pass
+                fg = {"title": fg_title, "process": fg_proc, "hwnd": fg_hwnd}
+            else:
+                return False, "Refused to send input: no foreground window is active.", fg
+        except ImportError:
+            pass
+        except Exception as exc:
+            return False, f"Refused to send input: foreground check failed ({exc}).", fg
+
+    if expected_hwnd and fg_hwnd and fg_hwnd != int(expected_hwnd):
+        return (
+            False,
+            f"Refused to send input: expected target window, but '{fg_title or fg_proc or 'another window'}' is focused.",
+            fg,
+        )
+    if expected_proc and fg_proc and expected_proc.lower() not in fg_proc:
+        return (
+            False,
+            f"Refused to send input: expected process '{expected_proc}', but '{fg_proc}' is focused.",
+            fg,
+        )
+    hint = str(target_hint or "").strip().lower()
+    if hint in {"gemini", "chatgpt", "codex", "chrome"}:
+        if fg_proc and fg_proc not in {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"} and hint not in fg_proc:
+            return (
+                False,
+                f"Refused to send input to '{hint}': '{fg_proc}' ({fg_title or 'untitled'}) is focused instead.",
+                fg,
+            )
+    return True, "", fg
+
+
 def _paste_clipboard_image(app: str | None, press_enter: bool,
                            cancel_event: threading.Event | None) -> tuple[bool, str]:
     if app:
@@ -868,6 +967,9 @@ def _paste_clipboard_image(app: str | None, press_enter: bool,
             time.sleep(0.3)
     if cancel_event is not None and cancel_event.is_set():
         return False, "Canceled"
+    fg_ok, fg_reason, _fg = _verify_foreground_for_input(target_hint=app or "")
+    if not fg_ok:
+        return False, fg_reason
     try:
         pyautogui.hotkey("ctrl", "v")
         if press_enter:
@@ -1034,12 +1136,15 @@ def _match_windows_fuzzy(name: str) -> list[Any]:
 
 
 def close_app(name: str) -> tuple[bool, str]:
+    from native_apps import normalize_app_key
+
     raw = re.sub(r"\s+", " ", (name or "").strip())
     if not raw:
         return False, "Please specify an app to close."
     app_key = _canonical_app_name(raw)
+    norm_key = normalize_app_key(app_key)
 
-    # 1. Close matching visible windows cleanly via WM_CLOSE
+    # 1. Close matching visible windows cleanly via WM_CLOSE and verify closure.
     windows = _match_windows_fuzzy(app_key)
     if app_key != "chrome":
         windows = [w for w in windows if "google chrome" not in (w.title or "").lower()]
@@ -1048,28 +1153,35 @@ def close_app(name: str) -> tuple[bool, str]:
         if _close_hwnd(win):
             closed += 1
     if closed:
-        return True, f"Requested close for {closed} {app_key} window(s)."
+        time.sleep(0.35)
+        remaining = _match_windows_fuzzy(app_key)
+        if app_key != "chrome":
+            remaining = [w for w in remaining if "google chrome" not in (w.title or "").lower()]
+        if not remaining:
+            return True, f"Closed {closed} {app_key} window(s)."
+        return False, f"Sent close to {app_key}, but {len(remaining)} window(s) remained open."
 
-    # 2. Fall back to terminating matching psutil processes cleanly
+    # 2. Fall back to terminating matching psutil processes cleanly using normalized names.
     alias_proc = PROCESS_ALIASES.get(app_key)
-    hint_names = set(h.lower() for h in PROCESS_HINTS.get(app_key, ()))
+    hint_names = {normalize_app_key(h) for h in PROCESS_HINTS.get(app_key, ()) if h}
     if alias_proc:
-        hint_names.add(alias_proc.lower())
-    compact = re.sub(r"\s+", "", app_key.lower())
-    hint_names.add(f"{compact}.exe")
+        hint_names.add(normalize_app_key(alias_proc))
+    if norm_key:
+        hint_names.add(normalize_app_key(f"{norm_key}.exe"))
 
-    terminated = 0
+    terminated_pids: list[int] = []
     access_denied = False
     for proc in psutil.process_iter(["pid", "name"]):
         try:
             pname = (proc.info.get("name") or "").lower()
-            if not pname or proc.pid == os.getpid():
+            pnorm = normalize_app_key(pname)
+            if not pnorm or proc.pid == os.getpid():
                 continue
-            matched = pname in hint_names or (len(compact) >= 4 and compact in pname)
+            matched = pnorm in hint_names or (len(norm_key) >= 4 and norm_key in pnorm)
             if not matched:
                 continue
             proc.terminate()
-            terminated += 1
+            terminated_pids.append(int(proc.pid))
         except psutil.AccessDenied:
             access_denied = True
         except (psutil.NoSuchProcess, psutil.ZombieProcess):
@@ -1077,8 +1189,12 @@ def close_app(name: str) -> tuple[bool, str]:
         except psutil.Error:
             continue
 
-    if terminated:
-        return True, f"Closed {raw}."
+    if terminated_pids:
+        time.sleep(0.3)
+        still_alive = [pid for pid in terminated_pids if psutil.pid_exists(pid)]
+        if not still_alive:
+            return True, f"Closed {raw}."
+        return False, f"Sent terminate to {raw}, but {len(still_alive)} process(es) are still running."
     if access_denied:
         return False, f"Windows requires admin privileges to close {raw}."
     return False, f"No {raw} window or running process found."
@@ -1363,10 +1479,20 @@ def type_text(
         except Exception:
             clip_len = -1
             clip_ok = False
-        fg_now = get_active_window_context()
+        fg_ok, fg_reason, fg_now = _verify_foreground_for_input(target_hint=target_hint)
+        if not fg_ok and target_hint:
+            # Retry focusing the intended target window once briefly before giving up.
+            focus_ok, _focus_msg = focus_window("chrome" if target_hint in {"gemini", "chatgpt", "codex"} else target_hint)
+            if focus_ok:
+                time.sleep(0.15)
+                fg_ok, fg_reason, fg_now = _verify_foreground_for_input(target_hint=target_hint)
+        if not fg_ok:
+            log.warning("[TOOL] type_text blocked before Ctrl+V: %s", fg_reason)
+            return False, fg_reason
         log.info(
-            "[TOOL] type_text Ctrl+V | target=%r fg_proc=%r fg_title=%r clip_len=%d clip_ok=%s press_enter=%s",
+            "[TOOL] type_text Ctrl+V | target=%r fg_hwnd=%s fg_proc=%r fg_title=%r clip_len=%d clip_ok=%s press_enter=%s",
             target_hint,
+            fg_now.get("hwnd", 0),
             fg_now.get("process", ""),
             str(fg_now.get("title", ""))[:60],
             clip_len,
@@ -1377,17 +1503,18 @@ def type_text(
         time.sleep(0.12)
         if press_enter:
             pyautogui.press("enter")
-        # Give target app time to finish reading clipboard before restoring
+        preview = content if len(content) <= 28 else content[:25] + "..."
+        return True, f"Typed: {preview}"
+    except Exception as exc:
+        return False, f"Typing failed: {exc}"
+    finally:
+        # Always restore the user's previous clipboard text around synthetic pastes.
         if prev_clip is not None:
             time.sleep(0.15)
             try:
                 pyperclip.copy(prev_clip)
             except Exception:
                 pass
-        preview = content if len(content) <= 28 else content[:25] + "..."
-        return True, f"Typed: {preview}"
-    except Exception as exc:
-        return False, f"Typing failed: {exc}"
 
 
 def press_key(key: str) -> tuple[bool, str]:
@@ -1753,6 +1880,9 @@ def git_quick_commit(project: str, message: str, confirm=None, cancel_event=None
 def _paste_text(value: str, cancel_event=None) -> tuple[bool, str]:
     if cancel_event and cancel_event.is_set():
         return False, "Canceled."
+    fg_ok, fg_reason, _fg = _verify_foreground_for_input()
+    if not fg_ok:
+        return False, fg_reason
     pyperclip.copy(value)
     pyautogui.hotkey("ctrl", "v")
     return True, "Pasted text."
@@ -2009,8 +2139,26 @@ def play_youtube(query):
 
 def open_youtube_item(index):
     import chrome_control
-    return (True, f"Opened YouTube item {index}.") if chrome_control.open_youtube_card(index) else (
+    res = chrome_control.play_youtube_index(index)
+    if isinstance(res, dict):
+        return res
+    return (True, f"Opened YouTube item {index}.") if res else (
         False, "That YouTube card was not found.")
+
+
+def play_youtube_index(index):
+    import chrome_control
+    return chrome_control.play_youtube_index(index)
+
+
+def list_chrome_profiles():
+    import chrome_control
+    return chrome_control.list_profiles()
+
+
+def switch_chrome_profile(profile: str | None = None):
+    import chrome_control
+    return chrome_control.switch_chrome_profile(profile)
 
 
 def list_chrome_tabs():
@@ -2691,15 +2839,118 @@ SENSITIVE_WRITE_TOOLS: frozenset[str] = frozenset({
 })
 
 
-class ToolResult(tuple):
-    """2-tuple (ok, status) that also carries an ``untrusted`` provenance flag."""
+_UNVERIFIED_MARKERS: tuple[str, ...] = (
+    "isn't focused yet",
+    "still appears focused",
+    "still starting",
+    "could not be verified",
+    "couldn't verify",
+    "unverified",
+)
 
+
+class ToolResult(tuple):
+    """Strict {ok, verified, reason, data} contract, also unpackable as (ok, status)."""
+
+    ok: bool
+    verified: bool
+    reason: str
+    data: dict[str, Any]
     untrusted: bool
 
-    def __new__(cls, ok: bool, status: str, untrusted: bool = False):
-        obj = super().__new__(cls, (bool(ok), str(status)))
+    def __new__(
+        cls,
+        ok: bool,
+        status: str,
+        untrusted: bool = False,
+        *,
+        verified: bool | None = None,
+        reason: str | None = None,
+        data: dict[str, Any] | None = None,
+    ):
+        ok_b = bool(ok)
+        status_s = str(status)
+        if verified is None:
+            low = status_s.lower()
+            ver_b = ok_b and not any(m in low for m in _UNVERIFIED_MARKERS)
+        else:
+            ver_b = bool(verified)
+        if reason is None:
+            reason_s = "" if (ok_b and ver_b) else status_s
+        else:
+            reason_s = str(reason)
+        data_d = dict(data) if isinstance(data, dict) else {}
+        obj = super().__new__(cls, (ok_b, status_s))
+        obj.ok = ok_b
+        obj.verified = ver_b
+        obj.reason = reason_s
+        obj.data = data_d
         obj.untrusted = bool(untrusted)
         return obj
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "verified": self.verified,
+            "reason": self.reason,
+            "data": self.data,
+            "untrusted": self.untrusted,
+        }
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.to_dict().get(key, default)
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            mapping = self.to_dict()
+            if key in mapping:
+                return mapping[key]
+            raise KeyError(key)
+        return super().__getitem__(key)
+
+
+def normalize_tool_result(tool: str, raw: Any, untrusted: bool = False) -> ToolResult:
+    """Coerce any tool return value into a strict {ok, verified, reason, data} ToolResult."""
+    if isinstance(raw, ToolResult):
+        return ToolResult(
+            raw.ok,
+            raw[1],
+            untrusted=untrusted or raw.untrusted,
+            verified=raw.verified,
+            reason=raw.reason,
+            data=raw.data,
+        )
+    if isinstance(raw, dict):
+        verified = bool(raw.get("verified", raw.get("ok", False)))
+        ok = bool(raw.get("ok", False)) and verified
+        reason = str(raw.get("reason") or raw.get("error") or "")
+        data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+        if ok:
+            if tool == "list_chrome_profiles":
+                profiles = data.get("profiles") or []
+                status = "\n".join(f"{p.get('name')} ({p.get('id')})" for p in profiles) or "No Chrome profiles found."
+            elif tool == "switch_chrome_profile":
+                prof = data.get("profile") or {}
+                status = f"Switched to Chrome profile '{prof.get('name') or prof.get('id') or 'requested'}'."
+            elif tool in {"open_youtube_item", "play_youtube_index"}:
+                label = data.get("label") or data.get("title") or "YouTube video"
+                status = f"Playing {label}."
+            else:
+                status = str(raw.get("status") or raw.get("message") or reason or "Done.")
+        else:
+            status = reason or f"{tool} failed verification."
+        return ToolResult(
+            ok,
+            status,
+            untrusted=untrusted,
+            verified=verified,
+            reason="" if ok else (reason or status),
+            data=data,
+        )
+    if isinstance(raw, tuple) and len(raw) == 2:
+        ok_b, status_s = bool(raw[0]), str(raw[1])
+        return ToolResult(ok_b, status_s, untrusted=untrusted)
+    return ToolResult(False, f"Invalid tool response from '{tool}': {type(raw).__name__}", untrusted=untrusted, verified=False)
 
 
 def _requires_untrusted_confirmation(tool: str, args: dict[str, Any]) -> bool:
@@ -2723,7 +2974,7 @@ def execute_action(
     display_text=None,
     untrusted_context: bool = False,
 ) -> ToolResult:
-    """Dispatch a validated tool call with untrusted-content tagging and guardrails."""
+    """Dispatch a validated tool call with untrusted-content tagging and strict contract."""
     safe_args = args if isinstance(args, dict) else {}
     if untrusted_context and _requires_untrusted_confirmation(tool, safe_args):
         approved = bool(
@@ -2735,14 +2986,15 @@ def execute_action(
             )
         )
         if cancel_event is not None and cancel_event.is_set():
-            return ToolResult(False, "Canceled.", untrusted=False)
+            return ToolResult(False, "Canceled.", untrusted=False, verified=False)
         if not approved:
             return ToolResult(
                 False,
                 f"Blocked '{tool}': explicit confirmation required after reading external content.",
                 untrusted=False,
+                verified=False,
             )
-    ok, status = _dispatch_action(
+    raw = _dispatch_action(
         tool,
         safe_args,
         cancel_event=cancel_event,
@@ -2753,7 +3005,7 @@ def execute_action(
         assist_text=assist_text,
         display_text=display_text,
     )
-    return ToolResult(ok, status, untrusted=(tool in UNTRUSTED_TOOLS))
+    return normalize_tool_result(tool, raw, untrusted=(tool in UNTRUSTED_TOOLS))
 
 
 def _dispatch_action(
@@ -3111,6 +3363,13 @@ def _dispatch_action(
             return play_youtube(str(safe_args.get("query", "")))
         if tool == "open_youtube_item":
             return open_youtube_item(safe_args.get("index"))
+        if tool == "play_youtube_index":
+            return play_youtube_index(safe_args.get("index"))
+        if tool == "list_chrome_profiles":
+            return list_chrome_profiles()
+        if tool == "switch_chrome_profile":
+            raw_prof = safe_args.get("profile") or safe_args.get("profile_name")
+            return switch_chrome_profile(str(raw_prof).strip() if raw_prof is not None else None)
         if tool == "list_chrome_tabs":
             return list_chrome_tabs()
         if tool == "click_dom_target":

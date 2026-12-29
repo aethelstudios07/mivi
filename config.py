@@ -41,10 +41,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "audio": {
         "language": "en",
         "vad_speech_threshold": 0.55,
-        "min_voice_rms": 0.015,
-        "proximity_multiplier": 2.2,
+        "min_voice_rms": 0.0015,
+        "max_auto_floor": 0.0060,
+        "ambient_multiplier": 2.5,
         "silence_timeout": 1.1,
-        "max_listen_seconds": 12,
+        "no_speech_timeout_seconds": 6.0,
+        "max_listen_seconds": 12.0,
+        "stt_min_rms": 0.0012,
         "recording_tail_seconds": 0.2,
         "pre_roll_seconds": 0.3,
         "wakeword_enabled": True,
@@ -57,6 +60,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "barge_in_enabled": True,
         "barge_in_rms_threshold": 0.045,
         "silent_text_replies": True,
+        "show_rec_badge": False,
         "whisper_prompt": _DEFAULT_WHISPER_PROMPT,
     },
     "models": {
@@ -115,6 +119,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "stt": {
             "url": "https://api.groq.com/openai/v1/audio/transcriptions",
             "model": "whisper-large-v3-turbo",
+            "order": ["groq_turbo", "groq_large", "gemini_transcribe", "local_whisper"],
+            "groq_turbo": "whisper-large-v3-turbo",
+            "groq_large": "whisper-large-v3",
+            "gemini_model": "gemini-transcribe-1",
+            "gemini_backup_model": "gemini-3.8-flash",
+            "local_model": "tiny.en",
+            "cooldown_seconds_on_429": 900,
         },
         "gemini_live": {
             "model": "gemini-4-live",
@@ -186,7 +197,8 @@ VAD_CHUNK_SAMPLES = 512  # 32 ms at 16 kHz mono
 AMBIENT_CALIBRATE_STARTUP_SECONDS = 0.5
 AMBIENT_CALIBRATE_BUTTON_SECONDS = 1.0
 BARGE_IN_CONSECUTIVE_FRAMES = 3
-BARGE_IN_GRACE_SECONDS = 0.35
+BARGE_IN_GRACE_SECONDS = 0.40
+STREAM_RECOVERY_COOLDOWN_SECONDS = 4.0
 
 # Environment secrets (loaded once from .env)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
@@ -254,15 +266,27 @@ WAKEWORD_ENABLED = True
 WAKEWORD_MODEL = "models/hey_mivi.onnx"
 WAKEWORD_PHRASE = "hey mivi"
 VAD_SPEECH_THRESHOLD = 0.55
-MIN_VOICE_RMS = 0.015
-PROXIMITY_MULTIPLIER = 2.2
+MIN_VOICE_RMS = 0.0015
+MAX_AUTO_FLOOR = 0.0060
+AMBIENT_MULTIPLIER = 2.5
+PROXIMITY_MULTIPLIER = 2.5
 VAD_SILENCE_STOP_SECONDS = 1.1
-MAX_LISTEN_SECONDS = 12
+NO_SPEECH_TIMEOUT_SECONDS = 6.0
+MAX_LISTEN_SECONDS = 12.0
+STT_MIN_RMS = 0.0012
 BARGE_IN_ENABLED = True
 BARGE_IN_RMS_THRESHOLD = 0.045
 SILENT_TEXT_REPLIES = True
+SHOW_REC_BADGE = False
 GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_STT_MODEL = "whisper-large-v3-turbo"
+STT_ORDER: list[str] = ["groq_turbo", "groq_large", "gemini_transcribe", "local_whisper"]
+STT_GROQ_TURBO_MODEL = "whisper-large-v3-turbo"
+STT_GROQ_LARGE_MODEL = "whisper-large-v3"
+STT_GEMINI_MODEL = "gemini-transcribe-1"
+STT_GEMINI_BACKUP_MODEL = "gemini-3.8-flash"
+STT_LOCAL_MODEL = "tiny.en"
+STT_COOLDOWN_SECONDS_ON_429 = 900
 WHISPER_PROMPT = _DEFAULT_WHISPER_PROMPT
 GROQ_STT_PROMPT = WHISPER_PROMPT
 ELEVENLABS_MODEL_ID = "eleven_flash_v2_5"
@@ -372,10 +396,12 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     global NOTES_DIR, JOURNAL_DIR, LISTS_DIR, WA_PROFILE_DIR
     global STT_LANGUAGE, RECORDING_TAIL_SECONDS, PRE_ROLL_SECONDS
     global WAKEWORD_ENABLED, WAKEWORD_MODEL, WAKEWORD_PHRASE
-    global VAD_SPEECH_THRESHOLD, MIN_VOICE_RMS, PROXIMITY_MULTIPLIER
-    global VAD_SILENCE_STOP_SECONDS, MAX_LISTEN_SECONDS
-    global BARGE_IN_ENABLED, BARGE_IN_RMS_THRESHOLD, SILENT_TEXT_REPLIES
+    global VAD_SPEECH_THRESHOLD, MIN_VOICE_RMS, MAX_AUTO_FLOOR, AMBIENT_MULTIPLIER, PROXIMITY_MULTIPLIER
+    global VAD_SILENCE_STOP_SECONDS, NO_SPEECH_TIMEOUT_SECONDS, MAX_LISTEN_SECONDS, STT_MIN_RMS
+    global BARGE_IN_ENABLED, BARGE_IN_RMS_THRESHOLD, SILENT_TEXT_REPLIES, SHOW_REC_BADGE
     global GROQ_STT_URL, GROQ_STT_MODEL, WHISPER_PROMPT, GROQ_STT_PROMPT
+    global STT_ORDER, STT_GROQ_TURBO_MODEL, STT_GROQ_LARGE_MODEL
+    global STT_GEMINI_MODEL, STT_GEMINI_BACKUP_MODEL, STT_LOCAL_MODEL, STT_COOLDOWN_SECONDS_ON_429
     global ELEVENLABS_MODEL_ID, ELEVENLABS_DEFAULT_VOICE_ID, EDGE_TTS_VOICE, USE_ELEVENLABS
     global GEMINI_MODEL, GEMINI_BACKUP_MODEL, GEMINI_LIVE_MODEL
     global GROQ_BASE_URL, GROQ_LLM_MODEL, GROQ_BACKUP_MODEL
@@ -468,17 +494,22 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     VAD_SPEECH_THRESHOLD = float(
         _env_override("VAD_SPEECH_THRESHOLD", str(audio.get("vad_speech_threshold", 0.55)))
     )
-    MIN_VOICE_RMS = float(_env_override("MIN_VOICE_RMS", str(audio.get("min_voice_rms", 0.015))))
-    PROXIMITY_MULTIPLIER = float(
-        _env_override("PROXIMITY_MULTIPLIER", str(audio.get("proximity_multiplier", 2.2)))
+    MIN_VOICE_RMS = float(audio.get("min_voice_rms", 0.0015))
+    MAX_AUTO_FLOOR = float(audio.get("max_auto_floor", 0.0060))
+    AMBIENT_MULTIPLIER = float(
+        audio.get("ambient_multiplier", audio.get("proximity_multiplier", 2.5))
     )
+    PROXIMITY_MULTIPLIER = AMBIENT_MULTIPLIER
     VAD_SILENCE_STOP_SECONDS = float(audio.get("silence_timeout", 1.1))
-    MAX_LISTEN_SECONDS = int(audio.get("max_listen_seconds", 12))
+    NO_SPEECH_TIMEOUT_SECONDS = float(audio.get("no_speech_timeout_seconds", 6.0))
+    MAX_LISTEN_SECONDS = float(audio.get("max_listen_seconds", 12.0))
+    STT_MIN_RMS = float(audio.get("stt_min_rms", 0.0012))
     BARGE_IN_ENABLED = _env_bool("BARGE_IN_ENABLED", bool(audio.get("barge_in_enabled", True)))
     BARGE_IN_RMS_THRESHOLD = float(
         _env_override("BARGE_IN_RMS_THRESHOLD", str(audio.get("barge_in_rms_threshold", 0.045)))
     )
     SILENT_TEXT_REPLIES = bool(audio.get("silent_text_replies", True))
+    SHOW_REC_BADGE = bool(audio.get("show_rec_badge", False))
     WHISPER_PROMPT = str(audio.get("whisper_prompt") or _DEFAULT_WHISPER_PROMPT).strip()
     GROQ_STT_PROMPT = WHISPER_PROMPT
     ELEVENLABS_MODEL_ID = str(audio.get("elevenlabs_model_id") or "eleven_flash_v2_5").strip()
@@ -491,6 +522,20 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     stt = models.get("stt") or {}
     GROQ_STT_URL = str(stt.get("url") or "https://api.groq.com/openai/v1/audio/transcriptions").strip()
     GROQ_STT_MODEL = str(stt.get("model") or "whisper-large-v3-turbo").strip()
+    raw_order = stt.get("order")
+    if isinstance(raw_order, list) and raw_order:
+        STT_ORDER[:] = [str(p).strip().lower() for p in raw_order if str(p).strip()]
+    else:
+        STT_ORDER[:] = ["groq_turbo", "groq_large", "gemini_transcribe", "local_whisper"]
+    STT_GROQ_TURBO_MODEL = str(stt.get("groq_turbo") or GROQ_STT_MODEL or "whisper-large-v3-turbo").strip()
+    STT_GROQ_LARGE_MODEL = str(stt.get("groq_large") or "whisper-large-v3").strip()
+    STT_GEMINI_MODEL = str(stt.get("gemini_model") or "gemini-transcribe-1").strip()
+    STT_GEMINI_BACKUP_MODEL = str(stt.get("gemini_backup_model") or "gemini-3.8-flash").strip()
+    STT_LOCAL_MODEL = str(stt.get("local_model") or "tiny.en").strip()
+    try:
+        STT_COOLDOWN_SECONDS_ON_429 = max(1, int(stt.get("cooldown_seconds_on_429", 900)))
+    except (TypeError, ValueError):
+        STT_COOLDOWN_SECONDS_ON_429 = 900
 
     live = models.get("gemini_live") or {}
     GEMINI_LIVE_MODEL = _env_override(

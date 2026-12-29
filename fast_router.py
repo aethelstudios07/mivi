@@ -18,7 +18,18 @@ WEBSITES = {"youtube": "https://www.youtube.com/"}
 
 
 def _canonical(text):
-    return ALIASES.get(text, text)
+    from native_apps import normalize_app_key
+
+    cleaned = (text or "").strip().lower()
+    if cleaned in ALIASES:
+        return ALIASES[cleaned]
+    norm = normalize_app_key(cleaned)
+    for alias, target in ALIASES.items():
+        if normalize_app_key(alias) == norm:
+            return target
+    if norm in APPS:
+        return norm
+    return cleaned
 
 
 def route_fast(text: str):
@@ -121,6 +132,20 @@ def route_fast(text: str):
             return plan("listen_system_audio", seconds=int(sys_audio[2]), summarize=sys_audio[1] == "summarize")
 
     if enabled("browser"):
+        if re.fullmatch(r"(?:list|show) (?:my )?(?:chrome )?profiles", text):
+            return plan("list_chrome_profiles")
+        if re.fullmatch(r"(?:switch|change) (?:my |the )?(?:chrome )?profile", text):
+            return plan("switch_chrome_profile", profile=None)
+        prof_switch = re.fullmatch(
+            r"(?:switch|change) (?:to )?(?:my |the )?(?:chrome profile(?: to)? |profile(?: in chrome)?(?: to)? )(.+?)"
+            r"|(?:switch|change) to (?:my |the )?(.+?) (?:chrome )?profile",
+            raw,
+            re.IGNORECASE,
+        )
+        if prof_switch:
+            prof_name = (prof_switch[1] or prof_switch[2]).strip()
+            if prof_name and not re.search(r"\b(?:and|then)\b", prof_name, re.IGNORECASE):
+                return plan("switch_chrome_profile", profile=prof_name)
         if re.fullmatch(r"zoom in", text):
             return plan("zoom", action="in")
         if re.fullmatch(r"zoom out", text):
@@ -318,10 +343,12 @@ def route_fast(text: str):
         match = re.fullmatch(r"volume (\d{1,3})(?: percent|%)?", text)
         if match and 0 <= int(match[1]) <= 100:
             return plan("set_volume", level=int(match[1]))
-        match = re.fullmatch(r"(open|close|switch to|minimize|maximize|snap left|snap right) (.+)", text)
+        match = re.fullmatch(r"(open|close|switch to|focus|minimize|maximize|snap left|snap right) (.+)", text)
         if match:
             verb, target_raw = match[1], match[2].strip()
             name = _canonical(re.sub(r"^(?:the|my)\s+", "", target_raw))
+            if verb == "focus" and not re.search(r"\b(?:and|then)\b", name):
+                return plan("focus_window", name=name)
             if enabled("browser") and name in WEBSITES:
                 if verb == "open":
                     return plan("chrome_tab_action", action="new", target=WEBSITES[name])

@@ -14,10 +14,13 @@ hotkeys:
 audio:
   language: "en"
   vad_speech_threshold: 0.55
-  min_voice_rms: 0.015
-  proximity_multiplier: 2.2
+  min_voice_rms: 0.0015
+  max_auto_floor: 0.0060
+  ambient_multiplier: 2.5
   silence_timeout: 1.1
-  max_listen_seconds: 12
+  no_speech_timeout_seconds: 6.0
+  max_listen_seconds: 12.0
+  stt_min_rms: 0.0012
   recording_tail_seconds: 0.2
   pre_roll_seconds: 0.3
   wakeword_enabled: true
@@ -30,6 +33,7 @@ audio:
   barge_in_enabled: true
   barge_in_rms_threshold: 0.045
   silent_text_replies: true
+  show_rec_badge: false
   whisper_prompt: >-
     Open Chrome, close tab, switch tab, VS Code, YouTube, Spotify, Notepad,
     Explorer, Downloads, Desktop, minimize, maximize, snap left, snap right,
@@ -77,6 +81,13 @@ models:
   stt:
     url: "https://api.groq.com/openai/v1/audio/transcriptions"
     model: "whisper-large-v3-turbo"
+    order: ["groq_turbo", "groq_large", "gemini_transcribe", "local_whisper"]
+    groq_turbo: "whisper-large-v3-turbo"
+    groq_large: "whisper-large-v3"
+    gemini_model: "gemini-transcribe-1"
+    gemini_backup_model: "gemini-3.8-flash"
+    local_model: "tiny.en"
+    cooldown_seconds_on_429: 900
   gemini_live:
     model: "gemini-4-live"
 

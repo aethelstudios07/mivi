@@ -72,7 +72,7 @@ class ToolTests(unittest.TestCase):
                             [{"tool": "quit_assistant", "args": {}}])
 
     def test_whisper_hint_and_preroll(self):
-        response = Mock(status_code=200)
+        response = Mock(status_code=200, text='{"text":"Open Chrome"}')
         response.json.return_value = {"text": "Open Chrome"}
         with patch.object(audio_io, "GROQ_API_KEY", "test-key"), patch.object(audio_io.requests, "post", return_value=response) as post:
             audio_io.transcribe_audio(b"wav")

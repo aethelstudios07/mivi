@@ -65,6 +65,9 @@
         '[contenteditable="true"][data-placeholder*="message" i]'
       );
     }
+    if (host.includes("youtube.com") || hint.includes("youtube")) {
+      prioritySelectors.push('input#search', 'input[name="search_query"]');
+    }
 
     for (const sel of prioritySelectors) {
       const matches = Array.from(document.querySelectorAll(sel)).filter(
@@ -164,11 +167,13 @@
 
     const tag = String(el.tagName || "").toLowerCase();
     let inserted = false;
+    let prevValue = "";
 
     if (tag === "textarea" || tag === "input") {
+      prevValue = String(el.value || "");
       const proto = tag === "textarea" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
-      const nextVal = (el.value || "") + content;
+      const nextVal = prevValue + content;
       if (setter) {
         setter.call(el, nextVal);
       } else {
@@ -176,8 +181,9 @@
       }
       el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: content }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
-      inserted = (el.value || "").includes(content);
+      inserted = String(el.value || "").includes(content);
     } else if (el.isContentEditable) {
+      prevValue = String(el.innerText || el.textContent || "");
       placeCaretAtEnd(el);
       try {
         document.execCommand("insertText", false, content);
@@ -197,41 +203,199 @@
       }
     }
 
+    const activeEl = document.activeElement;
+    const activeTag = String((activeEl && activeEl.tagName) || "").toLowerCase();
+    const isInputActive = Boolean(activeEl === el || (el.contains && el.contains(activeEl)));
     if (!inserted) {
-      return { ok: false, error: "Focused input box, but inserting text failed." };
+      return {
+        ok: false,
+        verified: false,
+        activeTag,
+        reason: "Focused input box, but inserting text could not be verified.",
+        error: "Focused input box, but inserting text failed.",
+      };
+    }
+    if (!isInputActive) {
+      return {
+        ok: false,
+        verified: false,
+        activeTag,
+        reason: `Expected '${tag}' to stay focused, but active element is '${activeTag || "none"}'.`,
+        error: `Input focus verification failed (active element: '${activeTag || "none"}').`,
+      };
     }
     if (pressEnter) {
       dispatchEnter(el);
+      const host = String(location.hostname || "").toLowerCase();
+      if (host.includes("gemini.google") || host.includes("chatgpt.com") || host.includes("openai.com")) {
+        const sendBtn = Array.from(
+          document.querySelectorAll('button[data-testid="send-button"], button[aria-label*="send" i], button[aria-label*="submit" i]')
+        ).find((b) => isVisible(b) && !b.disabled);
+        if (sendBtn) {
+          sendBtn.click();
+        }
+      }
     }
     return {
       ok: true,
+      verified: true,
+      reason: "",
       tag,
+      activeTag,
       label: elementLabel(el).slice(0, 80),
       length: content.length,
       pressedEnter: Boolean(pressEnter),
+      previousLength: prevValue.length,
     };
+  }
+
+  function isYouTubeAdOrShort(el) {
+    if (!el) return true;
+    const href = String(el.href || el.getAttribute("href") || "").toLowerCase();
+    if (!href) return true;
+    if (href.includes("/shorts/") || href.includes("googleadservices") || href.includes("/pagead/")) {
+      return true;
+    }
+    if (
+      el.closest(
+        "ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer, ytd-promoted-sparkles-web-renderer, " +
+          "ytd-display-ad-renderer, ytd-reel-shelf-renderer, ytd-rich-shelf-renderer[is-shorts], " +
+          "ytd-shorts, ytd-reel-item-renderer, [aria-label*='Sponsored' i]"
+      )
+    ) {
+      return true;
+    }
+    const card = el.closest("ytd-rich-item-renderer, ytd-video-renderer, ytd-grid-video-renderer");
+    if (card) {
+      const badge = card.querySelector("ytd-badge-supported-renderer, .badge-style-type-ad");
+      const badgeText = badge ? String(badge.textContent || "").toLowerCase() : "";
+      if (/\b(?:ad|sponsored)\b/.test(badgeText)) return true;
+    }
+    return false;
+  }
+
+  function listYouTubeVideoLinks() {
+    const selectors = [
+      "ytd-rich-item-renderer a#video-title-link",
+      "ytd-rich-item-renderer a#video-title",
+      "ytd-rich-grid-media a#video-title-link",
+      "ytd-rich-grid-media a#video-title",
+      "ytd-video-renderer a#video-title",
+      "ytd-grid-video-renderer a#video-title",
+    ].join(", ");
+    const links = Array.from(document.querySelectorAll(selectors)).filter(
+      (a) => a.href && isVisible(a) && !isYouTubeAdOrShort(a)
+    );
+    return Array.from(new Map(links.map((a) => [a.href, a])).values());
+  }
+
+  function waitForYouTubePlayback(prevUrl, targetVideoId, timeoutMs) {
+    return new Promise((resolve) => {
+      const deadline = Date.now() + Math.max(800, Number(timeoutMs || 2500));
+      function check() {
+        const href = String(location.href || "");
+        const urlChanged = href !== prevUrl || (targetVideoId && href.includes(targetVideoId));
+        const watchPage = href.includes("/watch?v=") || (targetVideoId && href.includes(targetVideoId));
+        const video = document.querySelector("video");
+        const currentTime = video ? Number(video.currentTime || 0) : 0;
+        const paused = video ? Boolean(video.paused) : true;
+        const playing = Boolean(video && (currentTime > 0 || !paused));
+        if ((watchPage && urlChanged) || playing) {
+          resolve({
+            ok: true,
+            verified: true,
+            url: href,
+            title: String(document.title || ""),
+            currentTime,
+            paused,
+          });
+          return;
+        }
+        if (Date.now() >= deadline) {
+          resolve({
+            ok: false,
+            verified: false,
+            url: href,
+            title: String(document.title || ""),
+            currentTime,
+            paused,
+            reason: !urlChanged
+              ? "Clicked YouTube card, but URL did not change to the watch page."
+              : "YouTube watch page opened, but video playback could not be verified (paused or currentTime == 0).",
+          });
+          return;
+        }
+        setTimeout(check, 220);
+      }
+      setTimeout(check, 250);
+    });
+  }
+
+  function extractVideoId(url) {
+    try {
+      const parsed = new URL(url, location.href);
+      return parsed.searchParams.get("v") || "";
+    } catch {
+      return "";
+    }
   }
 
   function clickYouTubeCard(index) {
     const num = Number(index);
     if (!Number.isInteger(num) || num < 1 || num > 100) {
-      return { ok: false, error: "Video index must be between 1 and 100." };
+      return { ok: false, verified: false, error: "Video index must be between 1 and 100.", reason: "Video index must be between 1 and 100." };
     }
-    const selectors = [
-      "ytd-rich-grid-media a#video-title-link",
-      "ytd-rich-grid-media a#video-title",
-      "ytd-video-renderer a#video-title",
-    ].join(", ");
-    const links = Array.from(document.querySelectorAll(selectors)).filter(
-      (a) => a.href && isVisible(a)
-    );
-    const unique = Array.from(new Map(links.map((a) => [a.href, a])).values());
+    const unique = listYouTubeVideoLinks();
     const chosen = unique[num - 1];
     if (!chosen) {
-      return { ok: false, error: `Video card #${num} not found on this page.` };
+      const msg = `Non-ad, non-Short video card #${num} not found on this page (found ${unique.length}).`;
+      return { ok: false, verified: false, error: msg, reason: msg };
     }
+    const label = elementLabel(chosen);
+    const targetUrl = chosen.href;
+    const prevUrl = String(location.href || "");
+    chosen.scrollIntoView({ block: "center", inline: "center" });
     chosen.click();
-    return { ok: true, label: elementLabel(chosen), url: chosen.href };
+    return {
+      ok: true,
+      verified: false,
+      clicked: true,
+      label,
+      url: targetUrl,
+      prevUrl,
+      videoId: extractVideoId(targetUrl),
+    };
+  }
+
+  async function playYouTubeIndex(index) {
+    const clicked = clickYouTubeCard(index);
+    if (!clicked.ok) {
+      return clicked;
+    }
+    const check = await waitForYouTubePlayback(clicked.prevUrl, clicked.videoId, 2500);
+    if (!check.verified) {
+      return {
+        ok: false,
+        verified: false,
+        label: clicked.label,
+        url: check.url || clicked.url,
+        title: check.title || "",
+        currentTime: check.currentTime,
+        paused: check.paused,
+        reason: check.reason,
+        error: check.reason,
+      };
+    }
+    return {
+      ok: true,
+      verified: true,
+      reason: "",
+      label: clicked.label,
+      url: check.url,
+      title: check.title,
+      currentTime: check.currentTime,
+      paused: check.paused,
+    };
   }
 
   function clickByText(target) {
@@ -283,11 +447,34 @@
       sendResponse(typeInPage(message.text, Boolean(message.pressEnter), message.target || ""));
       return true;
     }
+    if (message.action === "play_youtube_index") {
+      playYouTubeIndex(message.index).then(sendResponse);
+      return true;
+    }
+    if (message.action === "verify_youtube_playback") {
+      waitForYouTubePlayback(message.prevUrl || "", message.videoId || "", message.timeoutMs || 2500).then(sendResponse);
+      return true;
+    }
     if (message.action === "click_dom_target") {
       if (message.index !== null && typeof message.index !== "undefined") {
-        sendResponse(clickYouTubeCard(message.index));
+        playYouTubeIndex(message.index).then(sendResponse);
       } else {
-        sendResponse(clickByText(message.target));
+        const beforeUrl = location.href;
+        const beforeTitle = document.title;
+        const res = clickByText(message.target);
+        if (!res.ok) {
+          sendResponse({ ...res, verified: false, reason: res.error });
+        } else {
+          setTimeout(() => {
+            sendResponse({
+              ...res,
+              verified: true,
+              url: location.href,
+              title: document.title,
+              changed: location.href !== beforeUrl || document.title !== beforeTitle,
+            });
+          }, 180);
+        }
       }
       return true;
     }

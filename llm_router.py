@@ -58,10 +58,10 @@ def refresh_valid_tools() -> set[str]:
     return VALID_TOOLS
 
 
-def _build_system_prompt(domains: list[str] | None = None) -> str:
+def _build_system_prompt(domains: list[str] | None = None, transcript: str = "") -> str:
     now = datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
-    selected_domains = domains if domains else ["core_os"]
-    tool_lines = build_tool_prompt(selected_domains)
+    selected_domains = domains if domains else ["apps_windows"]
+    tool_lines = build_tool_prompt(selected_domains, transcript=transcript)
     return f"""You are Mivi, a fast, concise Windows 11 desktop voice assistant.
 Current local time: {now}
 
@@ -426,10 +426,53 @@ def rewrite_text(text: str, instruction: str, cancel_event=None, provider="Auto 
 
 
 def _local_command(text: str):
-    """Recognize common unambiguous desktop commands without a network round trip."""
-    clean = text.lower().replace("’", "'").strip().rstrip(".!?").strip()
+    """Recognize unambiguous desktop/override commands deterministically with zero LLM call."""
+    raw = text.strip().rstrip(".!?").strip()
+    clean = raw.lower().replace("’", "'")
+    clean = re.sub(r"^please\s+", "", clean)
+    raw = re.sub(r"^please\s+", "", raw, flags=re.IGNORECASE)
+
     def action(tool, **args):
         return {"reply": "On it.", "actions": [{"tool": tool, "args": args}]}
+
+    # Deterministic standby vs PC sleep override.
+    if re.fullmatch(r"(?:sleep|go to sleep|standby|stand by|rest|stop listening)(?: mivi)?", clean):
+        return {"reply": "Going back to sleep.", "actions": [], "sleep": True}
+    if re.fullmatch(r"(?:put (?:the |my )?(?:computer|pc|laptop) to sleep|sleep (?:the |my )?(?:computer|pc|laptop))", clean):
+        return action("windows_setting", action="sleep")
+    if re.fullmatch(r"(?:restart|reboot) (?:the |my )?(?:computer|pc|laptop)", clean):
+        return action("windows_setting", action="restart")
+    if re.fullmatch(r"(?:shut ?down|power off) (?:the |my )?(?:computer|pc|laptop)", clean):
+        return action("windows_setting", action="shutdown")
+
+    # Deterministic Chrome profile switches.
+    if re.fullmatch(r"(?:list|show) (?:my )?(?:chrome )?profiles", clean):
+        return action("list_chrome_profiles")
+    if re.fullmatch(r"(?:switch|change) (?:my |the )?(?:chrome )?profile", clean):
+        return action("switch_chrome_profile", profile=None)
+    prof_switch = re.fullmatch(
+        r"(?:switch|change) (?:to )?(?:my |the )?(?:chrome profile(?: to)? |profile(?: in chrome)?(?: to)? )(.+?)"
+        r"|(?:switch|change) to (?:my |the )?(.+?) (?:chrome )?profile",
+        raw,
+        re.IGNORECASE,
+    )
+    if prof_switch:
+        prof_name = (prof_switch[1] or prof_switch[2]).strip()
+        if prof_name and not re.search(r"\b(?:and|then)\b", prof_name, re.IGNORECASE):
+            return action("switch_chrome_profile", profile=prof_name)
+    focus_match = re.fullmatch(r"focus (?:the |my )?(.+)", clean)
+    if focus_match and not re.search(r"\b(?:and|then)\b", focus_match[1]):
+        return action("focus_window", name=focus_match[1].strip())
+
+    # Deterministic Chrome tab closes.
+    if clean in {"close tab", "close this tab", "close current tab"}:
+        return action("chrome_tab_action", action="close")
+    tab_close = re.fullmatch(r"close (?:the |my )?(.+?)\s+tab", clean)
+    if tab_close:
+        return action("chrome_tab_action", action="close", target=tab_close[1].strip())
+    if clean == "close youtube":
+        return action("chrome_tab_action", action="close", target="youtube")
+
     if re.fullmatch(r"(?:how(?:'s| is) my (?:ram|memory|cpu|system)|(?:check|show) (?:my )?(?:ram|memory|cpu|system)(?: status)?)", clean):
         return action("system_status")
     if re.fullmatch(r"paste (?:the )?(?:second|2nd)(?:[ -]last| most recent) (?:thing i copied|clipboard item|copied item)", clean):
@@ -457,6 +500,8 @@ def route_command(
     active_window: dict[str, Any] | None = None,
     history: str = "",
     last_domain: str | None = None,
+    extra_domains: list[str] | None = None,
+    retry_hint: str = "",
 ) -> dict[str, Any]:
     """Route user command through domain-filtered LLM failover."""
     cleaned = (user_text or "").strip()
@@ -466,14 +511,20 @@ def route_command(
                     cleaned, flags=re.IGNORECASE):
         return {"reply": "Quitting Mivi.", "actions": [{"tool": "quit_assistant", "args": {}}]}
 
-    local = _local_command(cleaned)
-    if local:
-        tool_name = local["actions"][0]["tool"] if local.get("actions") else ""
-        if not tool_name or is_tool_enabled(tool_name):
-            return local
+    if not retry_hint:
+        local = _local_command(cleaned)
+        if local:
+            tool_name = local["actions"][0]["tool"] if local.get("actions") else ""
+            if not tool_name or is_tool_enabled(tool_name):
+                return local
 
-    domains = select_tool_domains(cleaned, active_window=active_window, last_domain=last_domain)
-    system_prompt = _build_system_prompt(domains)
+    domains = select_tool_domains(
+        cleaned,
+        active_window=active_window,
+        last_domain=last_domain,
+        extra_domains=extra_domains,
+    )
+    system_prompt = _build_system_prompt(domains, transcript=cleaned)
     context_parts: list[str] = []
     if isinstance(active_window, dict) and (active_window.get("process") or active_window.get("title")):
         proc = str(active_window.get("process") or "unknown").strip()
@@ -483,6 +534,8 @@ def route_command(
         context_parts.append(f"[RECENT_CONVERSATION]\n{history.strip()}")
     if untrusted_text:
         context_parts.append(wrap_untrusted_data(untrusted_text))
+    if retry_hint and retry_hint.strip():
+        context_parts.append(f"[RETRY_INSTRUCTION] {retry_hint.strip()}")
     context_parts.append(f"Command: {cleaned}")
     prompt_input = "\n\n".join(context_parts)
     errors: list[str] = []

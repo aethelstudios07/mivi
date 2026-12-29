@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -302,5 +303,281 @@ def type_in_page(
     ok, res = bridge.type_in_page(text, press_enter=press_enter, target=target)
     if not ok:
         return False, str(res)
+    if isinstance(res, dict) and res.get("verified") is False:
+        reason = str(res.get("reason") or res.get("error") or "Page input verification failed.")
+        return False, reason
     preview = text if len(text) <= 28 else text[:25] + "..."
     return True, f"Typed: {preview}"
+
+
+def _chrome_user_data_dir() -> Path:
+    local_app = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
+    return local_app / "Google" / "Chrome" / "User Data"
+
+
+def list_profiles() -> dict[str, Any]:
+    """List local Chrome profiles from User Data/Local State (and note bridge status)."""
+    local_state = _chrome_user_data_dir() / "Local State"
+    profiles: list[dict[str, Any]] = []
+    if local_state.is_file():
+        try:
+            payload = json.loads(local_state.read_text(encoding="utf-8"))
+            info_cache = (payload.get("profile") or {}).get("info_cache") or {}
+            last_used = str((payload.get("profile") or {}).get("last_used") or "")
+            for directory, meta in info_cache.items():
+                if not isinstance(meta, dict):
+                    continue
+                profiles.append({
+                    "id": str(directory),
+                    "name": str(meta.get("name") or directory),
+                    "gaia_name": str(meta.get("gaia_name") or ""),
+                    "user_name": str(meta.get("user_name") or ""),
+                    "active": str(directory) == last_used,
+                })
+        except Exception as exc:
+            return {
+                "ok": False,
+                "verified": False,
+                "reason": f"Couldn't read Chrome Local State: {exc}",
+                "data": {"profiles": []},
+            }
+    if not profiles:
+        return {
+            "ok": False,
+            "verified": False,
+            "reason": "No Chrome profiles found in Local State.",
+            "data": {"profiles": []},
+        }
+    return {
+        "ok": True,
+        "verified": True,
+        "reason": "",
+        "data": {"profiles": profiles},
+    }
+
+
+def list_chrome_profiles() -> dict[str, Any]:
+    """Alias for list_profiles() matching tool_registry naming."""
+    return list_profiles()
+
+
+def _match_chrome_profile(query: str, profiles: list[dict[str, Any]]) -> dict[str, Any] | None:
+    import difflib
+
+    needle = re.sub(r"\s+", " ", str(query or "").strip().lower())
+    if not needle:
+        return None
+    for item in profiles:
+        if needle in {
+            str(item.get("id") or "").lower(),
+            str(item.get("name") or "").lower(),
+            str(item.get("gaia_name") or "").lower(),
+            str(item.get("user_name") or "").lower(),
+        }:
+            return item
+    matches = [
+        item for item in profiles
+        if needle in str(item.get("name") or "").lower()
+        or needle in str(item.get("gaia_name") or "").lower()
+        or needle in str(item.get("id") or "").lower()
+        or needle in str(item.get("user_name") or "").lower()
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    names = {str(p.get("name") or "").lower(): p for p in profiles if p.get("name")}
+    hits = difflib.get_close_matches(needle, list(names.keys()), n=1, cutoff=0.72)
+    return names[hits[0]] if hits else None
+
+
+def switch_chrome_profile(profile_name: str | None = None) -> dict[str, Any]:
+    """Open/focus a specific real Chrome profile (--profile-directory) or open the profile picker."""
+    target_name = str(profile_name or "").strip()
+    listed = list_profiles()
+    profiles = (listed.get("data") or {}).get("profiles") or []
+    profile_names = [str(p.get("name") or p.get("id")) for p in profiles]
+
+    exe = find_chrome_exe()
+    if not exe or not Path(exe).is_file():
+        return {
+            "ok": False,
+            "verified": False,
+            "reason": "Chrome executable not found.",
+            "data": {"profiles": profiles},
+        }
+
+    # No profile name specified ("switch profile"): open Chrome's profile picker or cycle windows.
+    if not target_name:
+        try:
+            subprocess.Popen(
+                [exe, "--show-profile-picker"],
+                shell=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            return {
+                "ok": False,
+                "verified": False,
+                "reason": f"Couldn't open Chrome profile picker: {exc}",
+                "data": {"profiles": profiles},
+            }
+        names_text = ", ".join(profile_names[:6]) if profile_names else "none found"
+        return {
+            "ok": True,
+            "verified": True,
+            "reason": "",
+            "status": f"Opened Chrome profile picker. Available profiles: {names_text}.",
+            "data": {"profiles": profiles, "picker": True},
+        }
+
+    if not listed.get("ok"):
+        return {
+            "ok": False,
+            "verified": False,
+            "reason": str(listed.get("reason") or "Couldn't read Chrome profiles."),
+            "data": {},
+        }
+    chosen = _match_chrome_profile(target_name, profiles)
+    if chosen is None:
+        names = ", ".join(profile_names[:5])
+        return {
+            "ok": False,
+            "verified": False,
+            "reason": f"Chrome profile '{target_name}' not found or ambiguous. Available: {names}",
+            "data": {"profiles": profiles},
+        }
+    try:
+        subprocess.Popen(
+            [exe, f"--profile-directory={chosen['id']}"],
+            shell=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        return {
+            "ok": False,
+            "verified": False,
+            "reason": f"Couldn't launch Chrome profile '{chosen['name']}': {exc}",
+            "data": {"profile": chosen},
+        }
+
+    # Verify Chrome actually appeared / took foreground focus.
+    verified = False
+    fg_title = ""
+    if os.name == "nt":
+        try:
+            import win32gui
+
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                hwnd = win32gui.GetForegroundWindow()
+                fg_title = (win32gui.GetWindowText(hwnd) or "").strip() if hwnd else ""
+                if "chrome" in fg_title.lower():
+                    verified = True
+                    break
+                time.sleep(0.2)
+        except Exception:
+            verified = False
+    if not verified:
+        return {
+            "ok": False,
+            "verified": False,
+            "reason": f"Launched Chrome profile '{chosen['name']}', but couldn't verify it took focus ({fg_title or 'no Chrome foreground window'}).",
+            "data": {"profile": chosen, "foreground": fg_title},
+        }
+    return {
+        "ok": True,
+        "verified": True,
+        "reason": "",
+        "data": {"profile": chosen, "foreground": fg_title},
+    }
+
+
+def play_youtube_index(index: int) -> dict[str, Any]:
+    """Play YouTube video #index (skipping ads/Shorts), verifying playback via bridge or UIA/vision."""
+    try:
+        idx = int(index)
+    except (TypeError, ValueError):
+        return {
+            "ok": False,
+            "verified": False,
+            "reason": "Video index must be an integer between 1 and 100.",
+            "data": {},
+        }
+    if not 1 <= idx <= 100:
+        return {
+            "ok": False,
+            "verified": False,
+            "reason": "Video index must be between 1 and 100.",
+            "data": {},
+        }
+
+    bridge = _bridge()
+    bridge_reason = ""
+    if bridge.is_connected():
+        ok, res = bridge.play_youtube_index(idx)
+        if ok and isinstance(res, dict) and res.get("verified") is True:
+            return {
+                "ok": True,
+                "verified": True,
+                "reason": "",
+                "data": res,
+            }
+        bridge_reason = (
+            str(res.get("reason") or res.get("error"))
+            if isinstance(res, dict)
+            else str(res)
+        )
+        log.info("[TOOL] play_youtube_index bridge failed (%s); falling back to UIA/vision.", bridge_reason)
+
+    # Fallback: UIA/vision click, then verify URL/title change via bridge tabs if available.
+    before_tabs = None
+    if bridge.is_connected():
+        ok_t, tlist = bridge.list_tabs()
+        if ok_t and isinstance(tlist, list):
+            before_tabs = {(t.get("id"), t.get("url"), t.get("title")) for t in tlist}
+    try:
+        import uia_tools
+        ok_uia, msg_uia = uia_tools.uia_click(f"YouTube video {idx}", confirmed=False)
+        if ok_uia:
+            time.sleep(1.2)
+            if bridge.is_connected() and before_tabs is not None:
+                ok_t2, tlist2 = bridge.list_tabs()
+                if ok_t2 and isinstance(tlist2, list):
+                    after_tabs = {(t.get("id"), t.get("url"), t.get("title")) for t in tlist2}
+                    if after_tabs != before_tabs and any("/watch" in str(t.get("url") or "") for t in tlist2):
+                        return {"ok": True, "verified": True, "reason": "", "data": {"tier": "uia", "msg": msg_uia}}
+            return {
+                "ok": False,
+                "verified": False,
+                "reason": f"Clicked video {idx} via UIA, but YouTube playback could not be verified.",
+                "data": {"tier": "uia", "msg": msg_uia},
+            }
+    except Exception as exc:
+        log.debug("[UIA] play_youtube_index fallback error: %s", exc)
+
+    try:
+        import vision_tools
+        ok_vis, msg_vis = vision_tools.look_and_click(
+            f"the {idx} non-ad non-Short YouTube video title", confirmed=False
+        )
+        if ok_vis:
+            return {
+                "ok": False,
+                "verified": False,
+                "reason": f"Clicked video {idx} via vision, but playback could not be verified without extension video state.",
+                "data": {"tier": "vision", "msg": msg_vis},
+            }
+        return {
+            "ok": False,
+            "verified": False,
+            "reason": bridge_reason or msg_vis or "Couldn't play that YouTube video.",
+            "data": {},
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "verified": False,
+            "reason": bridge_reason or f"YouTube playback fallback failed: {exc}",
+            "data": {},
+        }

@@ -53,6 +53,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+import config as _cfg
 from config import KILL_HOTKEY, NOTES_DIR
 from logger_setup import LOG_FILE, LOGS_DIR
 
@@ -1125,8 +1126,6 @@ class MiviPill(QWidget):
         self._confirm_bar.setVisible(state == "confirm")
         if state == "result":
             self._result_view.setPlainText(self._status_text)
-        if state == "listening" and not self._status_text:
-            self._status_text = "Listening..."
         self._resize_for_state()
 
         self._blink_timer.stop()
@@ -1145,7 +1144,10 @@ class MiviPill(QWidget):
         elif self._state == "command_bar":
             header = (COMMAND_BAR_WIDTH, COMMAND_BAR_HEIGHT)
         elif self._state == "listening":
-            header = (224, 76)
+            if self._status_text:
+                header = (224, 76)
+            else:
+                header = (158 if _cfg.SHOW_REC_BADGE else IDLE_WIDTH, IDLE_HEIGHT)
         elif self._state == "result":
             header = (SUBTITLE_WIDTH, 220)
         elif self._state == "confirm":
@@ -1449,9 +1451,26 @@ class MiviPill(QWidget):
         cx, cy = self._eye_center_local(left, w, m)
         self._draw_eyes(painter, cx, cy)
 
+        # Minimal flat recording dot (and optional REC badge controlled by config.SHOW_REC_BADGE).
+        if self._state == "listening":
+            dot_x = left + w - (42.0 if _cfg.SHOW_REC_BADGE else 18.0)
+            dot_y = m + (13.0 if self._status_text else h / 2.0)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#e5484d"))
+            painter.drawEllipse(QPointF(dot_x, dot_y), 3.2, 3.2)
+            if _cfg.SHOW_REC_BADGE:
+                rec_font = QFont("Segoe UI", 6, QFont.Weight.Bold)
+                painter.setFont(rec_font)
+                painter.setPen(QColor("#e5484d"))
+                painter.drawText(
+                    QRectF(dot_x + 6.0, dot_y - 7.0, 28.0, 14.0),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    "REC",
+                )
+
         if self._state not in {"idle", "command_bar"} or h > COMMAND_BAR_HEIGHT:
             opacity = max(0.0, min(1.0, (h - IDLE_HEIGHT) / 24))
-            if opacity > 0.01 and self._state != "result":
+            if opacity > 0.01 and self._state != "result" and self._status_text:
                 painter.setOpacity(opacity)
                 if self._user_text:
                     self._draw_line(

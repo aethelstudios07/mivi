@@ -177,14 +177,13 @@ class F8ControllerHotkeyTests(unittest.TestCase):
             ctrl.toggle_active_mode()  # within 250ms -> ignored
         start_fn.assert_called_once()
 
-    def test_pill_preserves_f8_to_send_listening_subtitle(self):
+    def test_pill_shows_no_f8_subtitle_when_listening(self):
         app = QApplication.instance() or QApplication([])
         pill = MiviPill(settings=Mock())
         try:
-            pill._apply_state("listening", "", "Listening... (F8 to send)")
-            self.assertEqual(pill._status_text, "Listening... (F8 to send)")
             pill._apply_state("listening", "", "")
-            self.assertEqual(pill._status_text, "Listening...")
+            self.assertEqual(pill._status_text, "")
+            self.assertNotIn("F8 to send", pill._status_text)
         finally:
             pill.hide_tray()
             pill.close()
@@ -202,8 +201,9 @@ class F8ControllerHotkeyTests(unittest.TestCase):
         ctrl._audio_manager.set_mode.assert_called_with(audio_io.AudioMode.IDLE_WAKE)
 
     def test_transcribe_audio_logs_http_status_and_body(self):
-        resp = Mock(status_code=400, text='{"error":"invalid_audio"}')
-        with patch.object(audio_io, "GROQ_API_KEY", "test-key"), \
+        resp = Mock(status_code=400, headers={}, text='{"error":"invalid_audio"}')
+        with patch.object(config, "STT_ORDER", ["groq_turbo"]), \
+             patch.object(audio_io, "GROQ_API_KEY", "test-key"), \
              patch.object(audio_io.requests, "post", return_value=resp), \
              self.assertLogs("mivi.audio", level="INFO") as cm:
             with self.assertRaisesRegex(RuntimeError, "HTTP 400"):
