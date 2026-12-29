@@ -1,0 +1,34 @@
+PyQt6
+sounddevice
+soundfile
+numpy
+requests
+python-dotenv
+keyboard
+pyautogui
+pyperclip
+psutil
+pygetwindow
+edge-tts
+pygame
+google-genai
+openai
+openwakeword==0.6.0
+onnxruntime
+# models/silero_vad.onnx runs directly via onnxruntime (no PyTorch dependency)
+pillow>=11.2.1
+pyperclipimg
+pywin32; sys_platform == "win32"
+mss
+pycaw; sys_platform == "win32"
+screen-brightness-control; sys_platform == "win32"
+websocket-client
+winrt-Windows.Media.Control; sys_platform == "win32"
+pypdf
+python-docx
+openpyxl
+send2trash
+google-api-python-client
+google-auth-oauthlib
+google-auth-httplib2
+pyaudiowpatch; sys_platform == "win32"

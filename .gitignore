@@ -1,0 +1,16 @@
+﻿.env
+.env.*
+!.env.example
+credentials.json
+token.json
+*client_secret*.json
+notes/
+wa_profile/
+MiviChromeProfile/
+launch_mivi.vbs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log
