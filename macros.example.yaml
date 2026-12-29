@@ -1,0 +1,48 @@
+# Mivi custom voice/text macros template.
+# On first run, Mivi copies this file to macros.yaml (gitignored).
+# Edit triggers, replies, and steps freely, then click "Reload Config & Macros".
+#
+# Supported step actions:
+#   - open_app:       { action: open_app, name: "notepad" }
+#   - open_url:       { action: open_url, url: "https://example.com" }
+#   - snap_window:    { action: snap_window, name: "chrome", side: "right" }
+#   - minimize_app:   { action: minimize_app, name: "spotify" }
+#   - set_volume:     { action: set_volume, level: 30 }
+#   - set_brightness: { action: set_brightness, level: 60 }
+#   - wait:           { action: wait, seconds: 1.0 }
+#   - night_mode:     { action: night_mode, sleep: false }
+
+macros:
+  focus_mode:
+    triggers:
+      - "start focus mode"
+      - "focus mode"
+    reply: "Starting focus mode."
+    steps:
+      - action: set_brightness
+        level: 60
+      - action: set_volume
+        level: 20
+      - action: open_app
+        name: "notepad"
+
+  work_setup:
+    triggers:
+      - "start work setup"
+      - "set up my workspace"
+    reply: "Setting up your workspace."
+    steps:
+      - action: open_app
+        name: "chrome"
+      - action: wait
+        seconds: 1.0
+      - action: snap_window
+        name: "chrome"
+        side: "right"
+      - action: open_app
+        name: "vscode"
+      - action: wait
+        seconds: 1.0
+      - action: snap_window
+        name: "vscode"
+        side: "left"

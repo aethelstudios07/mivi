@@ -15,10 +15,13 @@ import sounddevice as sd
 from google import genai
 from google.genai import types
 
-from audio_io import SpeechGate, get_shared_vad
+from audio_io import AudioMode, SpeechGate, get_shared_vad
+from logger_setup import get_logger
+
+log = get_logger("live")
+import config as _cfg
 from config import (
     GEMINI_API_KEY,
-    GEMINI_LIVE_MODEL,
     PRE_ROLL_SECONDS,
     SAMPLE_RATE,
     VAD_CHUNK_SAMPLES,
@@ -45,7 +48,7 @@ def _friendly_live_error(exc: Exception) -> str:
     if "429" in low or "resource_exhausted" in low or "quota" in low or "rate limit" in low:
         return "Gemini Live free-tier limit reached. Switched to standard mode."
     if "404" in low or "not found" in low or "not supported" in low:
-        return f"Gemini Live model '{GEMINI_LIVE_MODEL}' unavailable. Switched to standard mode."
+        return f"Gemini Live model '{_cfg.GEMINI_LIVE_MODEL}' unavailable. Switched to standard mode."
     if "401" in low or "403" in low or "api key" in low or "permission" in low:
         return "Gemini API key rejected for Live Mode. Switched to standard mode."
     if "closed" in low or "disconnect" in low or "connection" in low:
@@ -167,11 +170,13 @@ class LiveModeSession:
         on_error: Callable[[str], None],
         on_level: Callable[[float], None] | None = None,
         speech_gate: SpeechGate | None = None,
+        audio_manager=None,
     ) -> None:
         self._on_state = on_state
         self._on_error = on_error
         self._on_level = on_level
         self._speech_gate = speech_gate
+        self._audio_manager = audio_manager
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._output = _AudioOutputQueue()
@@ -235,7 +240,7 @@ class LiveModeSession:
         self._on_state("thinking", "", "Connecting to Gemini Live...")
         self._output.start()
 
-        async with client.aio.live.connect(model=GEMINI_LIVE_MODEL, config=config) as session:
+        async with client.aio.live.connect(model=_cfg.GEMINI_LIVE_MODEL, config=config) as session:
             if self._stop.is_set():
                 return
             self._on_state("listening", "", "Live Mode — Listening...")
@@ -268,22 +273,26 @@ class LiveModeSession:
         speaking_turn = False
         last_speech_at = 0.0
 
-        def on_audio(indata: np.ndarray, frames: int, time_info, status) -> None:
+        def on_audio(indata: np.ndarray, frames=None, time_info=None, status=None) -> None:
             del frames, time_info, status
-            chunk = indata.copy()
+            chunk = np.asarray(indata, dtype=np.int16).reshape(-1, 1).copy()
             try:
                 loop.call_soon_threadsafe(mic_queue.put_nowait, chunk)
             except (asyncio.QueueFull, RuntimeError):
                 pass
 
-        stream = sd.InputStream(
-            samplerate=SAMPLE_RATE,
-            channels=1,
-            dtype="int16",
-            blocksize=VAD_CHUNK_SAMPLES,
-            callback=on_audio,
-        )
-        stream.start()
+        stream = None
+        if self._audio_manager is not None:
+            self._audio_manager.set_mode(AudioMode.LIVE_MODE, live_cb=on_audio)
+        else:
+            stream = sd.InputStream(
+                samplerate=SAMPLE_RATE,
+                channels=1,
+                dtype="int16",
+                blocksize=VAD_CHUNK_SAMPLES,
+                callback=on_audio,
+            )
+            stream.start()
         try:
             while not self._stop.is_set():
                 try:
@@ -331,14 +340,17 @@ class LiveModeSession:
                 else:
                     preroll.append(pcm_bytes)
         finally:
-            try:
-                stream.stop()
-            except Exception:
-                pass
-            try:
-                stream.close()
-            except Exception:
-                pass
+            if self._audio_manager is not None:
+                self._audio_manager.set_mode(AudioMode.PAUSED)
+            if stream is not None:
+                try:
+                    stream.stop()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
     async def _receive_loop(self, session) -> None:
         async for message in session.receive():

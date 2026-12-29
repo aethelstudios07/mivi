@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import config
 import llm_router
 import tools
 
@@ -23,10 +24,11 @@ class DailyDriverTests(unittest.TestCase):
             "Fix grammar on this": ("transform_selected_text", {"instruction": "fix grammar"}),
             "Open my latest download": ("open_latest_file", {"folder": "downloads", "ext": None}),
         }
-        for text, (tool, args) in cases.items():
-            with self.subTest(text=text):
-                result = llm_router.route_command(text)["actions"][0]
-                self.assertEqual(result, {"tool": tool, "args": args})
+        with patch.dict(config.PLUGINS, {"dev": True, "personal": True}, clear=False):
+            for text, (tool, args) in cases.items():
+                with self.subTest(text=text):
+                    result = llm_router.route_command(text)["actions"][0]
+                    self.assertEqual(result, {"tool": tool, "args": args})
 
     def test_history_is_bounded_and_one_based(self):
         with tools._clipboard_lock:

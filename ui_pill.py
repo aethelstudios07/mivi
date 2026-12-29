@@ -15,17 +15,22 @@ from PyQt6.QtCore import (QEasingCurve, QEvent, QPoint, QPointF, QRectF, QSettin
 from PyQt6.QtGui import (QAction, QColor, QCursor, QFont, QFontMetrics, QIcon, QPainter,
                          QPainterPath, QPen, QPixmap)
 from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel,
-                             QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSystemTrayIcon, QVBoxLayout, QWidget)
+                             QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
+                             QSystemTrayIcon, QVBoxLayout, QWidget)
 
 from config import KILL_HOTKEY, NOTES_DIR
+from logger_setup import LOG_FILE, LOGS_DIR
 
 IDLE_WIDTH = 136
 IDLE_HEIGHT = 48
 SHADOW_MARGIN = 7
 SUBTITLE_WIDTH = 352
-DRAWER_WIDTH = 360
-DRAWER_HEIGHT = 240
+DRAWER_WIDTH = 430
+DRAWER_HEIGHT = 282
 DRAWER_GAP = 8
+ACTIVE_FPS_MS = 16
+IDLE_FPS_MS = 100
+IDLE_STILL_SECONDS = 1.5
 CLICK_DISTANCE = 5
 CLICK_SECONDS = 0.25
 BOOP_SECONDS = 0.18
@@ -92,6 +97,12 @@ class MiviPill(QWidget):
     live_mode_toggled = pyqtSignal(bool)
     live_status_changed = pyqtSignal(bool)
     calibrate_mic_requested = pyqtSignal()
+    pending_confirm_requested = pyqtSignal(str, int)
+    pending_confirm_cleared = pyqtSignal()
+    confirm_clicked = pyqtSignal()
+    cancel_clicked = pyqtSignal()
+    text_command_submitted = pyqtSignal(str)
+    reload_config_requested = pyqtSignal()
 
     def __init__(self, level_provider: Callable[[], float] | None = None,
                  settings: QSettings | None = None) -> None:
@@ -108,6 +119,34 @@ class MiviPill(QWidget):
             "QPlainTextEdit { background: #161618; color: #f5f5f7; border: 1px solid #2e2e36;"
             " border-radius: 8px; padding: 6px; font-size: 12px; }")
         self._result_view.hide()
+        self._confirm_bar = QFrame(self)
+        self._confirm_bar.setStyleSheet(
+            "QFrame { background: transparent; }"
+            "QPushButton { color: #f5f5f7; background: #252529; border: 1px solid #3a3a44;"
+            " border-radius: 7px; padding: 3px 12px; font: 9pt 'Segoe UI'; }"
+            "QPushButton#confirmYes { background: #143326; border-color: #2ecc71; color: #b8f5d0; }"
+            "QPushButton#confirmYes:hover { background: #1c4734; }"
+            "QPushButton#confirmNo:hover { background: #3b2226; border-color: #e04f4f; }"
+        )
+        confirm_layout = QHBoxLayout(self._confirm_bar)
+        confirm_layout.setContentsMargins(0, 0, 0, 0)
+        confirm_layout.setSpacing(8)
+        confirm_layout.addStretch()
+        yes_btn = QPushButton("Confirm", self._confirm_bar)
+        yes_btn.setObjectName("confirmYes")
+        yes_btn.clicked.connect(self._on_confirm_clicked)
+        no_btn = QPushButton("Cancel", self._confirm_bar)
+        no_btn.setObjectName("confirmNo")
+        no_btn.clicked.connect(self._on_cancel_clicked)
+        confirm_layout.addWidget(yes_btn)
+        confirm_layout.addWidget(no_btn)
+        confirm_layout.addStretch()
+        self._confirm_bar.hide()
+        self._confirm_expiry_timer = QTimer(self)
+        self._confirm_expiry_timer.setSingleShot(True)
+        self._confirm_expiry_timer.timeout.connect(self._clear_pending_confirm)
+        self.pending_confirm_requested.connect(self._show_pending_confirm)
+        self.pending_confirm_cleared.connect(self._clear_pending_confirm)
         self._state = "idle"
         self._user_text = ""
         self._status_text = ""
@@ -147,6 +186,8 @@ class MiviPill(QWidget):
         self._level = 0.0
         self._epoch = time.monotonic()
         self._last_tick = self._epoch
+        self._last_activity_ts = self._epoch
+        self._last_breath_step = -1
         self._last_cursor: QPoint | None = None
         self._cursor_still_since = self._epoch
         self._idle_glance_until = 0.0
@@ -182,7 +223,7 @@ class MiviPill(QWidget):
         self._anim.finished.connect(self._sync_drawer)
 
         self._fx_timer = QTimer(self)
-        self._fx_timer.setInterval(16)
+        self._fx_timer.setInterval(ACTIVE_FPS_MS)
         self._fx_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._fx_timer.timeout.connect(self._on_fx_tick)
         self._blink_timer = QTimer(self)
@@ -215,7 +256,33 @@ class MiviPill(QWidget):
     @pyqtSlot()
     def _flash_pill(self):
         self._flash_started = time.monotonic()
+        self._wake_fx(self._flash_started)
         self.update()
+
+    @pyqtSlot(str, int)
+    def _show_pending_confirm(self, message: str, expiry_ms: int = 15000) -> None:
+        self._confirm_expiry_timer.stop()
+        self._apply_state("confirm", "", message)
+        self._confirm_bar.show()
+        self._confirm_bar.raise_()
+        self._confirm_expiry_timer.start(max(1000, int(expiry_ms)))
+
+    @pyqtSlot()
+    def _clear_pending_confirm(self) -> None:
+        self._confirm_expiry_timer.stop()
+        self._confirm_bar.hide()
+        if self._state == "confirm":
+            self._apply_state("idle", "", "")
+
+    def _on_confirm_clicked(self) -> None:
+        self._confirm_expiry_timer.stop()
+        self._confirm_bar.hide()
+        self.confirm_clicked.emit()
+
+    def _on_cancel_clicked(self) -> None:
+        self._confirm_expiry_timer.stop()
+        self._confirm_bar.hide()
+        self.cancel_clicked.emit()
 
     @pyqtSlot(object)
     def _confirm_action(self, request) -> None:
@@ -241,6 +308,10 @@ class MiviPill(QWidget):
                 border: 1px solid #38383e; border-radius: 6px; padding: 4px 7px; font: 9pt "Segoe UI"; }
             QPushButton:hover, QComboBox:hover { background: #333338; }
             QPushButton#liveToggle:checked { background: #143326; border-color: #2ecc71; color: #b8f5d0; }
+            QLineEdit { color: #f5f5f7; background: #0f0f12; border: 1px solid #383842;
+                border-radius: 7px; padding: 5px 8px; font: 9pt "Segoe UI"; }
+            QLineEdit:focus { border-color: #6b6b80; }
+            QPushButton#sendCmd { background: #2d2d36; border-color: #4a4a58; padding: 5px 11px; }
             QComboBox QAbstractItemView { color: #f5f5f7; background: #252529; }
         """)
         layout = QVBoxLayout(card)
@@ -256,9 +327,25 @@ class MiviPill(QWidget):
         top = row()
         top.addWidget(QLabel("Mivi controls", card))
         top.addStretch()
+        reload_btn = QPushButton("Reload Config", card)
+        reload_btn.setToolTip("Reload config.yaml & macros.yaml")
+        reload_btn.clicked.connect(lambda: self._drawer_action(self.reload_config_requested.emit))
+        top.addWidget(reload_btn)
         listen = QPushButton("Listen", card)
         listen.clicked.connect(lambda: self._drawer_action(self.listen_requested.emit))
         top.addWidget(listen)
+
+        cmd_row = row()
+        self._cmd_input = QLineEdit(card)
+        self._cmd_input.setPlaceholderText("Type a command...")
+        self._cmd_input.setClearButtonEnabled(True)
+        self._cmd_input.returnPressed.connect(self._submit_text_command)
+        self._cmd_input.installEventFilter(self)
+        cmd_row.addWidget(self._cmd_input, 1)
+        send_btn = QPushButton("Send", card)
+        send_btn.setObjectName("sendCmd")
+        send_btn.clicked.connect(self._submit_text_command)
+        cmd_row.addWidget(send_btn)
         toggles = row()
         self._drawer_wake = QCheckBox("Wake word", card)
         self._drawer_wake.toggled.connect(self.wake_word_toggled.emit)
@@ -295,6 +382,7 @@ class MiviPill(QWidget):
         for label, callback in (
             ("Screenshot", lambda: self._drawer_action(self.screenshot_requested.emit)),
             ("Open Notes", self._open_notes_folder),
+            ("View Logs", self._open_logs),
             ("Reset Position", lambda: self._drawer_action(self.reset_position)),
             ("Quit", lambda: self._drawer_action(self.quit_requested.emit)),
         ):
@@ -308,16 +396,52 @@ class MiviPill(QWidget):
         self._set_drawer_open(False)
         callback()
 
+    def _submit_text_command(self) -> None:
+        text = self._cmd_input.text().strip()
+        if not text:
+            return
+        self._cmd_input.clear()
+        self._set_drawer_open(False)
+        self.text_command_submitted.emit(text)
+
+    def _set_focusable(self, focusable: bool) -> None:
+        currently_non_focus = bool(self.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
+        want_non_focus = not focusable
+        if currently_non_focus == want_non_focus:
+            return
+        was_visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, want_non_focus)
+        if was_visible:
+            self.show()
+
     def _set_drawer_open(self, opened: bool) -> None:
         if self._drawer_open == opened:
             return
         self._drawer_open = opened
+        self._wake_fx()
         if opened:
+            self._set_focusable(True)
             self._outside_buttons = 0
             self._outside_timer.start()
         else:
             self._outside_timer.stop()
+            self._cmd_input.clearFocus()
+            self._set_focusable(False)
         self._resize_for_state()
+        if opened:
+            QTimer.singleShot(30, self._focus_cmd_input)
+
+    def _focus_cmd_input(self) -> None:
+        if self._drawer_open and self._drawer.isVisible():
+            self.activateWindow()
+            self._cmd_input.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is getattr(self, "_cmd_input", None) and event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Escape:
+                self._set_drawer_open(False)
+                return True
+        return super().eventFilter(obj, event)
 
     def _check_drawer_dismissal(self) -> None:
         if not self._drawer_open or QApplication.activePopupWidget() is not None:
@@ -365,6 +489,9 @@ class MiviPill(QWidget):
         notes = QAction("Open Notes Folder", menu)
         notes.triggered.connect(self._open_notes_folder)
         menu.addAction(notes)
+        reload_action = QAction("Reload Config & Macros", menu)
+        reload_action.triggered.connect(lambda checked=False: self.reload_config_requested.emit())
+        menu.addAction(reload_action)
         menu.addSeparator()
         quit_action = QAction("Quit Mivi", menu)
         quit_action.triggered.connect(lambda checked=False: self.quit_requested.emit())
@@ -399,6 +526,15 @@ class MiviPill(QWidget):
         try:
             NOTES_DIR.mkdir(parents=True, exist_ok=True)
             os.startfile(str(NOTES_DIR))
+        except OSError:
+            pass
+
+    def _open_logs(self) -> None:
+        try:
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            if not LOG_FILE.exists():
+                LOG_FILE.touch()
+            os.startfile(str(LOG_FILE))
         except OSError:
             pass
 
@@ -467,8 +603,11 @@ class MiviPill(QWidget):
         if self._state == "result":
             self._result_view.setGeometry(20, SHADOW_MARGIN + IDLE_HEIGHT + 5,
                                           max(1, width - 40), max(1, round(self._header_size[1]) - 62))
+        if self._state == "confirm":
+            self._confirm_bar.setGeometry(20, SHADOW_MARGIN + 78, max(1, width - 40), 28)
 
     def _pointer_press(self, pos: QPoint) -> None:
+        self._wake_fx()
         self._press_pos = pos
         self._press_origin = self.pos()
         self._press_time = time.monotonic()
@@ -480,6 +619,7 @@ class MiviPill(QWidget):
         self._shaking = False
 
     def _pointer_move(self, pos: QPoint) -> None:
+        self._wake_fx()
         if self._press_pos is None or self._press_origin is None:
             return
         delta = pos - self._press_pos
@@ -562,6 +702,7 @@ class MiviPill(QWidget):
             self._velocity[3] = _clamp(self._velocity[3] + 1.8, -3.5, 3.5)
         elif name == "angry":
             self._velocity[0] = _clamp(self._velocity[0] + 55.0, -90.0, 90.0)
+        self._wake_fx(now)
         self.update()
 
     def _boop(self, global_pos: QPoint) -> None:
@@ -576,6 +717,7 @@ class MiviPill(QWidget):
         for i, limit in enumerate((90, 70, 110, 3)):
             self._velocity[i] = _clamp(self._velocity[i], -limit, limit)
         self._boop_started = time.monotonic()
+        self._wake_fx(self._boop_started)
         self.update()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
@@ -631,6 +773,7 @@ class MiviPill(QWidget):
         self._user_text = (user_text or "").strip()
         self._status_text = (status_text or "").strip()
         self._result_view.setVisible(state == "result")
+        self._confirm_bar.setVisible(state == "confirm")
         if state == "result":
             self._result_view.setPlainText(self._status_text)
         if state == "listening":
@@ -644,6 +787,7 @@ class MiviPill(QWidget):
         if state == "idle":
             self._level = 0.0
             self._schedule_blink()
+        self._wake_fx()
         self.update()
 
     def _resize_for_state(self) -> None:
@@ -653,6 +797,8 @@ class MiviPill(QWidget):
             header = (200, 76)
         elif self._state == "result":
             header = (SUBTITLE_WIDTH, 220)
+        elif self._state == "confirm":
+            header = (SUBTITLE_WIDTH, 118)
         else:
             header = (SUBTITLE_WIDTH, 98 if self._user_text else 76)
         target = (max(header[0], DRAWER_WIDTH) if self._drawer_open else header[0],
@@ -696,7 +842,9 @@ class MiviPill(QWidget):
 
     def _start_blink(self) -> None:
         if self._state == "idle":
-            self._blink_started = time.monotonic()
+            now = time.monotonic()
+            self._blink_started = now
+            self._wake_fx(now)
             if self._second_blink:
                 self._second_blink = False
                 self._blink_kind = "normal"
@@ -705,8 +853,23 @@ class MiviPill(QWidget):
                 self._blink_kind = "asymmetric" if chance < 0.22 else "normal"
                 self._double_pending = chance > 0.91
 
+    def _wake_fx(self, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else now
+        self._last_activity_ts = ts
+        if self._fx_timer.interval() != ACTIVE_FPS_MS:
+            self._fx_timer.setInterval(ACTIVE_FPS_MS)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._wake_fx()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._wake_fx()
+        super().leaveEvent(event)
+
     def showEvent(self, event) -> None:  # noqa: N802
         self._last_tick = time.monotonic()
+        self._wake_fx(self._last_tick)
         self._fx_timer.start()
         super().showEvent(event)
 
@@ -734,13 +897,55 @@ class MiviPill(QWidget):
         if not self._emotion and self._emotion_blend < 0.01:
             self._emotion_blend = 0.0
             self._emotion_draw = ""
-        self._update_gaze(now, dt)
+
+        cursor = QCursor.pos()
+        cursor_moved = self._last_cursor is None or cursor != self._last_cursor
+        hovering = self.geometry().contains(cursor)
+        prev_gaze = self._gaze
+        self._update_gaze(now, dt, cursor=cursor)
         self._update_eye_motion(now, dt)
         self._step_spring(dt)
+
+        is_animating = (
+            self._state != "idle"
+            or self._drawer_open
+            or self._anim.state() == QVariantAnimation.State.Running
+            or self._dragging
+            or self._blink_started is not None
+            or bool(self._emotion)
+            or self._emotion_blend > 0.01
+            or any(abs(v) > 0.001 for v in self._spring)
+            or any(abs(v) > 0.001 for v in self._velocity)
+            or (now - self._boop_started < BOOP_SECONDS + 0.05)
+            or (now - self._flash_started < 0.85)
+            or now < self._idle_glance_until
+            or cursor_moved
+            or hovering
+        )
+        if is_animating:
+            self._wake_fx(now)
+            self._last_breath_step = int((now - self._epoch) * 1.8 / 0.35)
+            self.update()
+            return
+
+        if now - self._last_activity_ts >= IDLE_STILL_SECONDS:
+            if self._fx_timer.interval() != IDLE_FPS_MS:
+                self._fx_timer.setInterval(IDLE_FPS_MS)
+            breath_step = int((now - self._epoch) * 1.8 / 0.35)
+            gaze_changed = (
+                abs(self._gaze.x() - prev_gaze.x()) > 0.004
+                or abs(self._gaze.y() - prev_gaze.y()) > 0.004
+            )
+            if breath_step != self._last_breath_step or gaze_changed:
+                self._last_breath_step = breath_step
+                self.update()
+            return
+
         self.update()
 
-    def _update_gaze(self, now: float, dt: float) -> None:
-        cursor = QCursor.pos()
+    def _update_gaze(self, now: float, dt: float, cursor: QPoint | None = None) -> None:
+        if cursor is None:
+            cursor = QCursor.pos()
         if self._last_cursor is None or cursor != self._last_cursor:
             self._cursor_still_since = now
             self._idle_glance_until = 0.0

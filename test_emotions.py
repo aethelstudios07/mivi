@@ -14,6 +14,7 @@ from PyQt6.QtGui import QColor, QImage, QPainter
 from PyQt6.QtWidgets import QApplication
 
 import battery_watcher
+import config
 import llm_router
 import main
 from ui_pill import IDLE_HEIGHT, SHADOW_MARGIN, VALID_EMOTIONS, MiviPill
@@ -186,16 +187,17 @@ class EmotionTriggerTests(unittest.TestCase):
             pill_cls.return_value.emotion_requested.emit.assert_any_call("confused", 1800)
 
             # Log workout milestone -> rewarding
-            with patch.object(main, "transcribe_audio", return_value="log workout 5k run"), \
-                 patch.object(main, "execute_action", return_value=(True, "Workout logged.")):
-                ctrl._process_audio(b"wav", 0, ctrl._active_cancel)
-            pill_cls.return_value.emotion_requested.emit.assert_any_call("rewarding", 2200)
+            with patch.dict(config.PLUGINS, {"personal": True}, clear=False):
+                with patch.object(main, "transcribe_audio", return_value="log workout 5k run"), \
+                     patch.object(main, "execute_action", return_value=(True, "Workout logged.")):
+                    ctrl._process_audio(b"wav", 0, ctrl._active_cancel)
+                pill_cls.return_value.emotion_requested.emit.assert_any_call("rewarding", 2200)
 
-            # Night mode -> sleepy
-            with patch.object(main, "transcribe_audio", return_value="night mode"), \
-                 patch.object(main, "execute_action", return_value=(True, "Night mode requested.")):
-                ctrl._process_audio(b"wav", 0, ctrl._active_cancel)
-            pill_cls.return_value.emotion_requested.emit.assert_any_call("sleepy", 2600)
+                # Night mode -> sleepy
+                with patch.object(main, "transcribe_audio", return_value="night mode"), \
+                     patch.object(main, "execute_action", return_value=(True, "Night mode requested.")):
+                    ctrl._process_audio(b"wav", 0, ctrl._active_cancel)
+                pill_cls.return_value.emotion_requested.emit.assert_any_call("sleepy", 2600)
 
             # Guardrail confirmation -> scared
             def auto_approve(req):

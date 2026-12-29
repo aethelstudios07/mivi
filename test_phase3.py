@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 import audio_io
+import config
 import fast_router
 import file_reader
 import integrations
@@ -211,16 +212,22 @@ class SystemAudioAndRoutingTests(unittest.TestCase):
             "check unread emails": ("gmail_list_unread", {"max_results": 5}),
             "show upcoming calendar events": ("cal_list_events", {"max_results": 10, "days": 7}),
         }
-        for phrase, (tool, args) in cases.items():
-            with self.subTest(phrase):
-                self.assertEqual(fast_router.route_fast(phrase)["actions"], [{"tool": tool, "args": args}])
-        for name in (
-            "read_and_summarize_file", "trash_file", "empty_recycle_bin",
-            "gmail_list_unread", "gmail_read", "gmail_draft", "gmail_send",
-            "cal_list_events", "cal_add_event", "telegram_send", "slack_send",
-            "listen_system_audio",
-        ):
-            self.assertIn(name, llm_router.VALID_TOOLS)
+        with patch.dict(config.PLUGINS, {"gmail_calendar": True, "slack_telegram": True}, clear=False):
+            llm_router.refresh_valid_tools()
+            try:
+                for phrase, (tool, args) in cases.items():
+                    with self.subTest(phrase):
+                        self.assertEqual(fast_router.route_fast(phrase)["actions"], [{"tool": tool, "args": args}])
+                for name in (
+                    "read_and_summarize_file", "trash_file", "empty_recycle_bin",
+                    "gmail_list_unread", "gmail_read", "gmail_draft", "gmail_send",
+                    "cal_list_events", "cal_add_event", "telegram_send", "slack_send",
+                    "listen_system_audio",
+                ):
+                    self.assertIn(name, llm_router.VALID_TOOLS)
+            finally:
+                pass
+        llm_router.refresh_valid_tools()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Mivi Chrome Bridge",
+  "version": "1.0.0",
+  "description": "Lightweight local WebSocket bridge allowing Mivi to control tabs in your daily Chrome profile.",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "activeTab",
+    "alarms"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*/*",
+        "http://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

@@ -1,0 +1,112 @@
+# Mivi configuration template.
+# On first run, Mivi copies this file to config.yaml (gitignored).
+# Edit config.yaml locally for your paths, models, and enabled plugins.
+
+hotkeys:
+  ptt_toggle: "f8"
+  kill: "ctrl+shift+m"
+  active_session_seconds: 60
+
+audio:
+  language: "en"
+  vad_speech_threshold: 0.55
+  min_voice_rms: 0.015
+  proximity_multiplier: 2.2
+  silence_timeout: 1.1
+  max_listen_seconds: 12
+  recording_tail_seconds: 0.2
+  pre_roll_seconds: 0.3
+  wakeword_enabled: true
+  wakeword_model: "models/hey_mivi.onnx"
+  wakeword_phrase: "hey mivi"
+  use_elevenlabs: false
+  edge_tts_voice: "en-IN-NeerjaNeural"
+  elevenlabs_model_id: "eleven_flash_v2_5"
+  elevenlabs_default_voice_id: "JBFqnCBsd6RMkjVDRZzb"
+  barge_in_enabled: true
+  barge_in_rms_threshold: 0.045
+  silent_text_replies: true
+  whisper_prompt: >-
+    Open Chrome, close tab, switch tab, VS Code, YouTube, Spotify, Notepad,
+    Explorer, Downloads, Desktop, minimize, maximize, snap left, snap right,
+    arrange windows, take screenshot, paste screenshot, organize folder,
+    save note, lock screen, sleep, standby, exit.
+
+models:
+  llm_timeout_seconds: 12
+  # Failover order is evaluated top-to-bottom.
+  llm:
+    - provider: groq
+      base_url: "https://api.groq.com/openai/v1"
+      model: "openai/gpt-oss-20b"
+      backup_model: "openai/gpt-oss-120b"
+      use_json_mode: true
+      reasoning_effort: "low"
+    - provider: openrouter
+      base_url: "https://openrouter.ai/api/v1"
+      model: "openrouter/free"
+      backup_model: ""
+      use_json_mode: false
+    - provider: nvidia
+      base_url: "https://integrate.api.nvidia.com/v1"
+      model: "meta/llama-3.3-70b-instruct"
+      backup_model: ""
+      use_json_mode: false
+    - provider: gemini
+      model: "gemini-3.5-flash-lite"
+      backup_model: "gemini-3.8-flash"
+  vision_timeout_seconds: 25
+  vision_max_width: 1280
+  vision_jpeg_quality: 80
+  vision:
+    - provider: groq
+      base_url: "https://api.groq.com/openai/v1"
+      model: "qwen/qwen3.8-27b"
+      backup_model: ""
+    - provider: openrouter
+      base_url: "https://openrouter.ai/api/v1"
+      model: "nvidia/nemotron-3.5-super-vl:free"
+      backup_model: "openrouter/free"
+    - provider: gemini
+      model: "gemini-3.5-flash-lite"
+      backup_model: "gemini-3.8-flash"
+  stt:
+    url: "https://api.groq.com/openai/v1/audio/transcriptions"
+    model: "whisper-large-v3-turbo"
+  gemini_live:
+    model: "gemini-4-live"
+
+paths:
+  allowed_dirs:
+    - "~/Desktop"
+    - "~/Downloads"
+    - "~/Documents"
+  notes_dir: "notes"
+  # Optional named project paths for the `dev` plugin, e.g.:
+  # projects:
+  #   my_app:
+  #     path: "~/Projects/my_app"
+  #     dev_url: "http://localhost:5173"
+  projects: {}
+  # Optional custom app path or command overrides, e.g.:
+  # app_overrides:
+  #   editor: "code"
+  app_overrides: {}
+
+browser:
+  bridge_port: 17373
+  # Keep false to control your real daily Chrome via chrome_extension/ without launching a blank profile.
+  use_separate_cdp_profile: false
+
+plugins:
+  core_os: true
+  browser: true
+  files: true
+  vision: true
+  dev: false
+  personal: false # journal, workout, expenses, checklists, practice timer
+  gmail_calendar: false
+  slack_telegram: false
+  # WARNING: DOM automation on personal WhatsApp accounts is experimental
+  # and carries Terms-of-Service / account ban risk. Enable at your own risk.
+  whatsapp_experimental: false

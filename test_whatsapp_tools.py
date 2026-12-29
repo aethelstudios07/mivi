@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import config
 import fast_router
 import llm_router
 import main
@@ -253,25 +254,28 @@ class WhatsAppToolsTests(unittest.TestCase):
             "video call Vansh on WhatsApp": ("wa_start_call", {"contact_or_group": "Vansh", "video": True}),
             "open WhatsApp chat with Vansh": ("wa_open_chat", {"contact_or_group": "Vansh"}),
         }
-        for phrase, (tool, args) in cases.items():
-            with self.subTest(phrase):
-                self.assertEqual(fast_router.route_fast(phrase)["actions"], [{"tool": tool, "args": args}])
+        with patch.dict(config.PLUGINS, {"whatsapp_experimental": True}, clear=False):
+            llm_router.refresh_valid_tools()
+            for phrase, (tool, args) in cases.items():
+                with self.subTest(phrase):
+                    self.assertEqual(fast_router.route_fast(phrase)["actions"], [{"tool": tool, "args": args}])
 
-        self.assertIsNone(fast_router.route_fast("read last 5 messages from Vansh and summarize them"))
-        self.assertEqual(
-            fast_router.route_fast("open WhatsApp")["actions"],
-            [{"tool": "open_app", "args": {"name": "whatsapp"}}],
-        )
-        for name in (
-            "wa_open_chat", "wa_read_messages", "wa_draft_message",
-            "wa_send_confirmed_message", "wa_start_call",
-        ):
-            self.assertIn(name, llm_router.VALID_TOOLS)
-        normalized = llm_router._normalize_result({
-            "reply": "Reading messages.",
-            "actions": [{"tool": "wa_read_messages", "args": {"contact_or_group": "Vansh", "count": 5}}],
-        })
-        self.assertEqual(normalized["actions"][0]["tool"], "wa_read_messages")
+            self.assertIsNone(fast_router.route_fast("read last 5 messages from Vansh and summarize them"))
+            self.assertEqual(
+                fast_router.route_fast("open WhatsApp")["actions"],
+                [{"tool": "open_app", "args": {"name": "whatsapp"}}],
+            )
+            for name in (
+                "wa_open_chat", "wa_read_messages", "wa_draft_message",
+                "wa_send_confirmed_message", "wa_start_call",
+            ):
+                self.assertIn(name, llm_router.VALID_TOOLS)
+            normalized = llm_router._normalize_result({
+                "reply": "Reading messages.",
+                "actions": [{"tool": "wa_read_messages", "args": {"contact_or_group": "Vansh", "count": 5}}],
+            })
+            self.assertEqual(normalized["actions"][0]["tool"], "wa_read_messages")
+        llm_router.refresh_valid_tools()
 
     def test_launch_uses_persistent_profile_and_rejects_port_clash(self):
         with patch.object(whatsapp_tools, "WA_DEBUG_PORT", whatsapp_tools.CHROME_DEBUG_PORT):
@@ -293,7 +297,8 @@ class WhatsAppToolsTests(unittest.TestCase):
         with patch.object(main, "AudioRecorder"), patch.object(main, "TTSPlayer") as tts_cls, \
              patch.object(main, "MiviPill") as pill_cls, patch.object(main, "WakeWordListener"):
             controller = main.MiviController(Mock())
-        with patch.object(main, "transcribe_audio", return_value="draft a WhatsApp message to Vansh saying Hi"), \
+        with patch.dict(config.PLUGINS, {"whatsapp_experimental": True}, clear=False), \
+             patch.object(main, "transcribe_audio", return_value="draft a WhatsApp message to Vansh saying Hi"), \
              patch.object(main, "execute_action", return_value=(True, "Draft ready for Vansh (not sent): Hi")):
             controller._process_audio(b"wav", 0, controller._active_cancel)
         pill_cls.return_value.state_changed.emit.assert_any_call(

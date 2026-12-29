@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import chrome_control
+import config
 import fast_router
 import native_apps
 import reminders
@@ -32,11 +33,12 @@ class FastDesktopTests(unittest.TestCase):
             "morning brief": ("morning_brief", {}),
             "open video 2": ("open_youtube_item", {"index": 2}),
         }
-        for phrase, (tool, args) in cases.items():
-            with self.subTest(phrase):
-                self.assertEqual(fast_router.route_fast(phrase)["actions"], [{"tool": tool, "args": args}])
-        self.assertIsNone(fast_router.route_fast("open Chrome and write an email"))
-        self.assertIsNone(fast_router.route_fast("volume 999"))
+        with patch.dict(config.PLUGINS, {"personal": True}, clear=False):
+            for phrase, (tool, args) in cases.items():
+                with self.subTest(phrase):
+                    self.assertEqual(fast_router.route_fast(phrase)["actions"], [{"tool": tool, "args": args}])
+            self.assertIsNone(fast_router.route_fast("open Chrome and write an email"))
+            self.assertIsNone(fast_router.route_fast("volume 999"))
 
     def test_native_before_web_fallback(self):
         with patch.object(native_apps, "find_native_app", return_value="native.lnk"), \
@@ -56,7 +58,9 @@ class FastDesktopTests(unittest.TestCase):
             self.assertTrue(tools.snap_window("chrome", "left")[0])
             focus.assert_called_once_with(window)
             keys.assert_called_once_with("win", "left")
-        with patch.object(tools, "open_app", return_value=(True, "ok")) as launch, \
+        coding_ws = {"coding": (("antigravity", "left"), ("chrome", "right"), ("spotify", None))}
+        with patch.object(tools, "WORKSPACES", coding_ws), \
+             patch.object(tools, "open_app", return_value=(True, "ok")) as launch, \
              patch.object(tools, "_find_matching_windows", return_value=[window]), \
              patch.object(tools, "snap_window", return_value=(True, "ok")) as snap:
             self.assertTrue(tools.launch_workspace("coding")[0])

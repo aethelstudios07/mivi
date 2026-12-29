@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import battery_watcher
+import config
 import fast_router
 import llm_router
 import main
@@ -43,10 +44,11 @@ class PersonalToolsTests(unittest.TestCase):
             "Start bansuri practice": ("start_bansuri_practice", {"minutes": 30}),
             "Translate this": ("explain_or_translate_selected", {"mode": "translate"}),
         }
-        for phrase, (tool, args) in cases.items():
-            with self.subTest(phrase):
-                self.assertEqual(fast_router.route_fast(phrase)["actions"], [{"tool": tool, "args": args}])
-        self.assertEqual(fast_router.route_fast("journal entry")["capture"], "journal")
+        with patch.dict(config.PLUGINS, {"personal": True}, clear=False):
+            for phrase, (tool, args) in cases.items():
+                with self.subTest(phrase):
+                    self.assertEqual(fast_router.route_fast(phrase)["actions"], [{"tool": tool, "args": args}])
+            self.assertEqual(fast_router.route_fast("journal entry")["capture"], "journal")
 
     def test_battery_alert_once_until_recharged(self):
         notify = Mock()
@@ -82,7 +84,8 @@ class PersonalToolsTests(unittest.TestCase):
         with patch.object(main, "AudioRecorder"), patch.object(main, "TTSPlayer"), \
              patch.object(main, "MiviPill"), patch.object(main, "WakeWordListener"):
             controller = main.MiviController(Mock())
-        with patch.object(main, "transcribe_audio", side_effect=["journal entry", "A calm morning"]), \
+        with patch.dict(config.PLUGINS, {"personal": True}, clear=False), \
+             patch.object(main, "transcribe_audio", side_effect=["journal entry", "A calm morning"]), \
              patch.object(main, "execute_action", return_value=(True, "Saved")) as execute, \
              patch.object(main, "route_command") as llm, patch.object(controller, "_start_tap_listen"):
             controller._process_audio(b"wav", 0, controller._active_cancel)

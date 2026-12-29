@@ -16,17 +16,15 @@ from google import genai
 from google.genai import types
 from openai import OpenAI
 
+from logger_setup import get_logger
+
+log = get_logger("vision")
+
+import config as _cfg
 from config import (
     GEMINI_API_KEY,
-    GEMINI_BACKUP_MODEL,
-    GEMINI_VISION_MODEL,
     GROQ_API_KEY,
-    GROQ_BASE_URL,
-    GROQ_VISION_MODEL,
     OPENROUTER_API_KEY,
-    OPENROUTER_BASE_URL,
-    OPENROUTER_VISION_BACKUP_MODEL,
-    OPENROUTER_VISION_MODEL,
     VISION_JPEG_QUALITY,
     VISION_MAX_WIDTH,
     VISION_TIMEOUT_SECONDS,
@@ -175,6 +173,19 @@ def _extract_json(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
+def _move_cursor_verified(px: int, py: int, duration: float = 0.25) -> None:
+    """Move cursor smoothly and correct DPI drift using win32api.SetCursorPos if needed."""
+    pyautogui.moveTo(px, py, duration=duration)
+    try:
+        import win32api
+
+        cur_x, cur_y = win32api.GetCursorPos()
+        if abs(cur_x - px) > 4 or abs(cur_y - py) > 4:
+            win32api.SetCursorPos((int(px), int(py)))
+    except Exception:
+        pass
+
+
 def _call_openai_vision(
     *,
     api_key: str,
@@ -217,12 +228,23 @@ def _call_openai_vision(
     return _extract_json(raw)
 
 
+def _vision_entry(provider: str) -> dict[str, Any]:
+    key = provider.lower()
+    for entry in _cfg.VISION_PROVIDERS_CONFIG:
+        if str(entry.get("provider") or "").strip().lower() == key:
+            return entry
+    return {}
+
+
 def _call_groq_vision(prompt: str, jpeg_bytes: bytes) -> dict[str, Any]:
+    entry = _vision_entry("groq")
+    model = str(entry.get("model") or _cfg.GROQ_VISION_MODEL).strip()
+    base_url = str(entry.get("base_url") or _cfg.GROQ_BASE_URL).strip()
     return _call_openai_vision(
         api_key=GROQ_API_KEY,
         key_name="GROQ_API_KEY",
-        base_url=GROQ_BASE_URL,
-        model=GROQ_VISION_MODEL,
+        base_url=base_url,
+        model=model,
         prompt=prompt,
         jpeg_bytes=jpeg_bytes,
     )
@@ -233,17 +255,18 @@ def _call_openrouter_vision(prompt: str, jpeg_bytes: bytes) -> dict[str, Any]:
         "HTTP-Referer": "https://localhost/mivi",
         "X-Title": "Mivi Voice Assistant",
     }
-    models = (OPENROUTER_VISION_MODEL,) if OPENROUTER_VISION_MODEL == OPENROUTER_VISION_BACKUP_MODEL else (
-        OPENROUTER_VISION_MODEL,
-        OPENROUTER_VISION_BACKUP_MODEL,
-    )
+    entry = _vision_entry("openrouter")
+    primary = str(entry.get("model") or _cfg.OPENROUTER_VISION_MODEL).strip()
+    backup = str(entry.get("backup_model") or _cfg.OPENROUTER_VISION_BACKUP_MODEL).strip()
+    base_url = str(entry.get("base_url") or _cfg.OPENROUTER_BASE_URL).strip()
+    models = tuple(m for m in dict.fromkeys((primary, backup)) if m)
     last_exc: Exception | None = None
     for model in models:
         try:
             return _call_openai_vision(
                 api_key=OPENROUTER_API_KEY,
                 key_name="OPENROUTER_API_KEY",
-                base_url=OPENROUTER_BASE_URL,
+                base_url=base_url,
                 model=model,
                 prompt=prompt,
                 jpeg_bytes=jpeg_bytes,
@@ -251,7 +274,7 @@ def _call_openrouter_vision(prompt: str, jpeg_bytes: bytes) -> dict[str, Any]:
             )
         except Exception as exc:
             last_exc = exc
-            print(f"[VISION] OpenRouter model {model} failed ({type(exc).__name__})")
+            log.warning("[LLM] OpenRouter vision model %s failed (%s)", model, type(exc).__name__)
     raise last_exc or RuntimeError("OpenRouter vision failed")
 
 
@@ -260,13 +283,13 @@ def _call_gemini_vision(prompt: str, jpeg_bytes: bytes) -> dict[str, Any]:
         raise RuntimeError("missing GEMINI_API_KEY")
     client = genai.Client(
         api_key=GEMINI_API_KEY,
-        http_options=types.HttpOptions(timeout=VISION_TIMEOUT_SECONDS * 1000),
+        http_options=types.HttpOptions(timeout=_cfg.VISION_TIMEOUT_SECONDS * 1000),
     )
     image_part = types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg")
-    models = (GEMINI_VISION_MODEL,) if GEMINI_VISION_MODEL == GEMINI_BACKUP_MODEL else (
-        GEMINI_VISION_MODEL,
-        GEMINI_BACKUP_MODEL,
-    )
+    entry = _vision_entry("gemini")
+    primary = str(entry.get("model") or _cfg.GEMINI_VISION_MODEL).strip()
+    backup = str(entry.get("backup_model") or _cfg.GEMINI_BACKUP_MODEL).strip()
+    models = tuple(m for m in dict.fromkeys((primary, backup)) if m)
     last_exc: Exception | None = None
     for model in models:
         try:
@@ -282,15 +305,36 @@ def _call_gemini_vision(prompt: str, jpeg_bytes: bytes) -> dict[str, Any]:
             return _extract_json(response.text or "")
         except Exception as exc:
             last_exc = exc
-            print(f"[VISION] Gemini model {model} failed ({type(exc).__name__})")
+            log.warning("[LLM] Gemini vision model %s failed (%s)", model, type(exc).__name__)
     raise last_exc or RuntimeError("Gemini vision failed")
 
 
-VISION_PROVIDERS = (
-    ("Groq", GROQ_VISION_MODEL, _call_groq_vision),
-    ("OpenRouter", OPENROUTER_VISION_MODEL, _call_openrouter_vision),
-    ("Gemini", GEMINI_VISION_MODEL, _call_gemini_vision),
-)
+_VISION_PROVIDER_META = {
+    "groq": ("Groq", _call_groq_vision),
+    "openrouter": ("OpenRouter", _call_openrouter_vision),
+    "gemini": ("Gemini", _call_gemini_vision),
+}
+
+VISION_PROVIDERS: tuple[tuple[str, str, Any], ...] = ()
+
+
+def rebuild_vision_providers() -> tuple[tuple[str, str, Any], ...]:
+    """Rebuild VISION_PROVIDERS failover tuple dynamically from config.yaml."""
+    global VISION_PROVIDERS
+    built: list[tuple[str, str, Any]] = []
+    for entry in _cfg.VISION_PROVIDERS_CONFIG:
+        key = str(entry.get("provider") or "").strip().lower()
+        meta = _VISION_PROVIDER_META.get(key)
+        if not meta:
+            continue
+        label, caller = meta
+        model = str(entry.get("model") or "").strip()
+        built.append((label, model, caller))
+    VISION_PROVIDERS = tuple(built)
+    return VISION_PROVIDERS
+
+
+rebuild_vision_providers()
 
 
 def _query_vision(
@@ -305,12 +349,12 @@ def _query_vision(
             return None, "Canceled."
         try:
             result = caller(prompt, jpeg_bytes)
-            print(f"[VISION] Succeeded via {name}")
+            log.info("[LLM] Vision succeeded via %s", name)
             return result, ""
         except Exception as exc:
             msg = str(exc).strip().splitlines()[0][:120] if str(exc).strip() else type(exc).__name__
             errors.append(f"{name}: {msg}")
-            print(f"[VISION] {name} failed ({msg}) — failing over")
+            log.warning("[LLM] Vision %s failed (%s) — failing over", name, msg)
     return None, "All vision providers are unavailable right now."
 
 
@@ -365,6 +409,25 @@ def look_and_click(
     if cancel_event is not None and cancel_event.is_set():
         return False, "Canceled."
 
+    # Tier 2: Try local Windows UI Automation first (~50ms, zero API calls).
+    try:
+        import uia_tools
+
+        uia_ok, uia_msg = uia_tools.uia_click(
+            clean_target,
+            double_click=double_click,
+            right_click=right_click,
+            confirmed=confirmed,
+        )
+        if uia_ok:
+            log.info("[UIA] Handled look_and_click for '%s'", clean_target)
+            return True, uia_msg
+        if uia_msg.startswith("Confirmation required before clicking"):
+            return False, uia_msg
+        log.info("[VISION] UIA missed '%s'; falling back to Vision LLM.", clean_target)
+    except Exception as exc:
+        log.debug("[UIA] Escalating to Vision after UIA error: %s", exc)
+
     try:
         jpeg, bounds = capture_screen_jpeg()
     except Exception as exc:
@@ -401,7 +464,7 @@ def look_and_click(
         return False, "Canceled."
 
     px, py = point
-    pyautogui.moveTo(px, py, duration=0.25)
+    _move_cursor_verified(px, py, duration=0.25)
     if double_click:
         pyautogui.doubleClick(px, py)
         return True, f"Double-clicked '{label}'."
@@ -483,12 +546,41 @@ def fill_form_visually(
     if not clean_fields:
         return False, "No valid form fields were provided."
 
+    # Tier 2: Try local Windows UI Automation EditControl matching first.
+    filled: list[str] = []
+    remaining: dict[str, str] = {}
+    try:
+        import uia_tools
+
+        for name, value in clean_fields.items():
+            if cancel_event is not None and cancel_event.is_set():
+                return False, "Canceled."
+            ok, msg = uia_tools.uia_fill_field(name, value)
+            if ok:
+                filled.append(name)
+            elif msg.startswith("Paused:"):
+                return False, msg
+            else:
+                remaining[name] = value
+    except Exception as exc:
+        log.debug("[UIA] Escalating fill_form_visually to Vision: %s", exc)
+        remaining = dict(clean_fields)
+
+    if filled and not remaining:
+        log.info("[UIA] Handled all %d form field(s) locally.", len(filled))
+        return True, f"Filled {len(filled)} form field(s): {', '.join(filled)}."
+
+    if remaining:
+        log.info("[VISION] UIA missed field(s) %s; falling back to Vision LLM.", list(remaining.keys()))
+
     try:
         jpeg, bounds = capture_screen_jpeg()
     except Exception as exc:
+        if filled:
+            return True, f"Filled {', '.join(filled)} via UIA; couldn't capture screen for {', '.join(remaining)}."
         return False, f"Couldn't capture the screen: {exc}"
 
-    names = list(clean_fields.keys())
+    names = list(remaining.keys())
     prompt = (
         f"Locate these input fields on screen: {json.dumps(names)}\n"
         "For each field name, return normalized [x, y] coordinates (0-1000) inside its text box, or null if missing.\n"
@@ -497,6 +589,8 @@ def fill_form_visually(
     )
     data, err = _query_vision(prompt, jpeg, cancel_event)
     if data is None:
+        if filled:
+            return True, f"Filled {', '.join(filled)} via UIA; Vision unavailable for {', '.join(remaining)}."
         return False, err
 
     manual_msg = _manual_action_message(data.get("manual_action"))
@@ -509,10 +603,9 @@ def fill_form_visually(
     except Exception:
         prev_clip = None
 
-    filled: list[str] = []
     missing: list[str] = []
     try:
-        for name, value in clean_fields.items():
+        for name, value in remaining.items():
             if cancel_event is not None and cancel_event.is_set():
                 return False, "Canceled."
             point = normalized_to_pixels(located.get(name), bounds)

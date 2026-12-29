@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import io
 import os
+import queue
 import tempfile
 import threading
 import time
 from collections import deque
 import math
 from pathlib import Path
+from typing import Callable
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 
@@ -21,6 +23,11 @@ import requests
 import sounddevice as sd
 import soundfile as sf
 
+from logger_setup import get_logger
+
+log = get_logger("audio")
+
+import config as _cfg
 from config import (
     AMBIENT_CALIBRATE_STARTUP_SECONDS,
     BARGE_IN_CONSECUTIVE_FRAMES,
@@ -97,7 +104,7 @@ def calibrate_ambient_noise(duration: float = AMBIENT_CALIBRATE_STARTUP_SECONDS)
             rms = float(np.sqrt(np.mean(np.square(frame.astype(np.float32) / 32768.0))))
             samples.append(rms)
     except Exception as exc:
-        print(f"[VAD] Mic calibration skipped: {exc}")
+        log.warning("[AUDIO] Mic calibration skipped: %s", exc)
         return get_proximity_floor()
     finally:
         if stream is not None:
@@ -113,7 +120,7 @@ def calibrate_ambient_noise(duration: float = AMBIENT_CALIBRATE_STARTUP_SECONDS)
         # 60th percentile stays resilient against isolated brief clicks.
         ambient = float(np.percentile(samples, 60))
         floor = set_ambient_rms(ambient)
-        print(f"[VAD] Calibrated ambient={ambient:.4f}, proximity_floor={floor:.4f}")
+        log.info("[AUDIO] Calibrated ambient=%.4f, proximity_floor=%.4f", ambient, floor)
         return floor
     return get_proximity_floor()
 
@@ -124,7 +131,7 @@ def ensure_silero_vad_model(path: Path = VAD_MODEL_PATH) -> Path:
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_suffix(path.suffix + ".part")
-    print("[VAD] Downloading silero_vad.onnx...")
+    log.info("[AUDIO] Downloading silero_vad.onnx...")
     try:
         with requests.get(_SILERO_VAD_URL, stream=True, timeout=(10, 45)) as resp:
             resp.raise_for_status()
@@ -173,7 +180,7 @@ class SileroVAD:
             return self._session
         except Exception as exc:
             self._failed = True
-            print(f"[VAD] Silero ONNX unavailable ({exc}); using proximity gate fallback.")
+            log.warning("[AUDIO] Silero ONNX unavailable (%s); using proximity gate fallback.", exc)
             return None
 
     def reset(self) -> None:
@@ -464,33 +471,533 @@ class AudioRecorder:
                 pass
 
 
+_offline_whisper_model = None
+_offline_whisper_lock = threading.Lock()
+
+
+def _transcribe_offline_faster_whisper(wav_bytes: bytes) -> str:
+    """Lazy optional offline STT via faster-whisper (tiny.en, int8, CPU)."""
+    global _offline_whisper_model
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError as exc:
+        raise RuntimeError("Offline: check internet connection") from exc
+
+    with _offline_whisper_lock:
+        if _offline_whisper_model is None:
+            log.info("[AUDIO] Loading optional faster-whisper tiny.en (int8, CPU)...")
+            _offline_whisper_model = WhisperModel("tiny.en", device="cpu", compute_type="int8")
+        model = _offline_whisper_model
+
+    temp_path: Path | None = None
+    try:
+        fd, raw_path = tempfile.mkstemp(suffix=".wav", prefix="mivi_stt_")
+        os.close(fd)
+        temp_path = Path(raw_path)
+        temp_path.write_bytes(wav_bytes)
+        segments, _info = model.transcribe(str(temp_path), language=_cfg.STT_LANGUAGE, beam_size=1)
+        text = " ".join((seg.text or "").strip() for seg in segments).strip()
+        log.info("[AUDIO] Transcribed via offline faster-whisper (tiny.en)")
+        return text
+    except Exception as exc:
+        log.warning("[ERROR] Offline faster-whisper failed: %s", exc)
+        raise RuntimeError("Offline: check internet connection") from exc
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def transcribe_audio(wav_bytes: bytes) -> str:
-    """Transcribe WAV audio bytes via Groq Whisper (whisper-large-v3-turbo)."""
+    """Transcribe WAV audio bytes via Groq Whisper, falling back to optional faster-whisper offline."""
     if not is_configured_key(GROQ_API_KEY):
         raise RuntimeError("GROQ_API_KEY is missing in .env")
 
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
     data = {
-        "model": GROQ_STT_MODEL,
+        "model": _cfg.GROQ_STT_MODEL,
         "response_format": "json",
-        "language": "en",
-        "prompt": GROQ_STT_PROMPT,
+        "language": _cfg.STT_LANGUAGE,
+        "prompt": _cfg.GROQ_STT_PROMPT,
     }
     files = {"file": ("command.wav", wav_bytes, "audio/wav")}
 
-    resp = requests.post(
-        GROQ_STT_URL,
-        headers=headers,
-        data=data,
-        files=files,
-        timeout=20,
-    )
+    try:
+        resp = requests.post(
+            _cfg.GROQ_STT_URL,
+            headers=headers,
+            data=data,
+            files=files,
+            timeout=20,
+        )
+    except (requests.ConnectionError, requests.Timeout) as exc:
+        log.warning("[AUDIO] Groq STT unreachable (%s); trying offline fallback.", type(exc).__name__)
+        return _transcribe_offline_faster_whisper(wav_bytes)
+
     if resp.status_code != 200:
         detail = resp.text.strip()[:160]
         raise RuntimeError(f"Groq STT HTTP {resp.status_code}: {detail}")
 
     payload = resp.json()
     return (payload.get("text") or "").strip()
+
+
+class AudioMode:
+    """Thread-safe operating modes for the unified single-stream AudioManager."""
+
+    IDLE_WAKE = "IDLE_WAKE"
+    CAPTURING = "CAPTURING"
+    BARGE_IN = "BARGE_IN"
+    LIVE_MODE = "LIVE_MODE"
+    PAUSED = "PAUSED"
+
+
+class AudioManager:
+    """Owns ONE persistent 16 kHz mono int16 InputStream (512-sample = 32 ms frames).
+
+    Routes chunks across IDLE_WAKE (accumulated into 1280-sample frames for
+    openWakeWord), CAPTURING (Silero VAD + proximity gate), BARGE_IN, LIVE_MODE,
+    and PAUSED, with a 0.3s rolling pre-roll ring buffer and automatic recovery.
+    """
+
+    def __init__(
+        self,
+        sample_rate: int = SAMPLE_RATE,
+        channels: int = CHANNELS,
+        speech_gate: SpeechGate | None = None,
+    ) -> None:
+        self._sample_rate = int(sample_rate)
+        self._channels = int(channels)
+        self._speech_gate = speech_gate
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._mode = AudioMode.PAUSED
+        self._stream: sd.InputStream | None = None
+        self._stream_error = threading.Event()
+        self._last_frame_at = 0.0
+        self._monitor_thread: threading.Thread | None = None
+
+        # 0.3s rolling pre-roll ring buffer (exact sample count).
+        self._preroll: deque[np.ndarray] = deque()
+        self._preroll_samples = 0
+        self._level = 0.0
+
+        # IDLE_WAKE accumulator (512 -> 1280 samples for openWakeWord).
+        self._wake_buf = np.empty((0,), dtype=np.int16)
+        self._wake_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=32)
+        self._wake_thread: threading.Thread | None = None
+        self._wake_enabled = False
+        self._on_wake_detect: Callable | None = None
+        self._on_wake_complete: Callable | None = None
+        self._on_wake_error: Callable[[Exception], None] | None = None
+        self._wake_active_token = None
+        self._wake_capture: WakeCapture | None = None
+        self._wake_phrase = "hey mivi"
+
+        # CAPTURING state (Silero VAD + proximity gate).
+        self._cap_chunks: list[np.ndarray] = []
+        self._cap_active_wait = False
+        self._cap_speech_started = False
+        self._cap_start_time = 0.0
+        self._cap_speech_start = 0.0
+        self._cap_last_voice = 0.0
+
+        # BARGE_IN state.
+        self._barge_started_at = 0.0
+        self._barge_loud_count = 0
+        self._barge_cb: Callable[[], None] | None = None
+
+        # LIVE_MODE callback.
+        self._live_cb: Callable[[np.ndarray], None] | None = None
+
+        # Calibration sample collector (reuses the single stream).
+        self._cal_event: threading.Event | None = None
+        self._cal_samples: list[float] = []
+        self._cal_target = 0
+
+    @property
+    def mode(self) -> str:
+        with self._lock:
+            return self._mode
+
+    @property
+    def level(self) -> float:
+        with self._lock:
+            return self._level
+
+    @property
+    def is_capturing(self) -> bool:
+        with self._lock:
+            return self._mode == AudioMode.CAPTURING
+
+    @property
+    def has_speech(self) -> bool:
+        with self._lock:
+            return self._cap_speech_started
+
+    def _get_gate(self) -> SpeechGate:
+        if self._speech_gate is None:
+            self._speech_gate = SpeechGate()
+        return self._speech_gate
+
+    def configure_wake(self, on_detect, on_complete, on_error) -> None:
+        self._on_wake_detect = on_detect
+        self._on_wake_complete = on_complete
+        self._on_wake_error = on_error
+
+    def start(self) -> None:
+        """Open the single persistent microphone stream and health monitor."""
+        if not self._stop.is_set() and self._monitor_thread and self._monitor_thread.is_alive():
+            return
+        self._stop.clear()
+        self._open_stream()
+        self._monitor_thread = threading.Thread(
+            target=self._monitor_loop, name="MiviAudioMonitor", daemon=True
+        )
+        self._monitor_thread.start()
+
+    def ensure_wake_worker(self) -> None:
+        if self._wake_thread is not None and self._wake_thread.is_alive():
+            return
+        self._wake_enabled = True
+        self._wake_thread = threading.Thread(
+            target=self._wake_worker, name="MiviWakeWorker", daemon=True
+        )
+        self._wake_thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake_enabled = False
+        self.set_mode(AudioMode.PAUSED)
+        self._close_stream()
+        try:
+            self._wake_queue.put_nowait(np.empty((0,), dtype=np.int16))
+        except queue.Full:
+            pass
+        for t in (self._monitor_thread, self._wake_thread):
+            if t is not None and t is not threading.current_thread():
+                t.join(timeout=2.0)
+
+    def _open_stream(self) -> bool:
+        self._close_stream()
+        try:
+            stream = sd.InputStream(
+                samplerate=self._sample_rate,
+                channels=self._channels,
+                dtype="int16",
+                blocksize=VAD_CHUNK_SAMPLES,
+                callback=self._on_audio,
+            )
+            stream.start()
+            with self._lock:
+                self._stream = stream
+                self._last_frame_at = time.monotonic()
+            self._stream_error.clear()
+            log.info("[AUDIO] Persistent mic stream opened (16 kHz mono, 512-sample frames).")
+            return True
+        except Exception as exc:
+            log.warning("[AUDIO] Failed to open mic stream: %s", exc)
+            return False
+
+    def _close_stream(self) -> None:
+        with self._lock:
+            stream = self._stream
+            self._stream = None
+        if stream is not None:
+            try:
+                stream.stop()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def _monitor_loop(self) -> None:
+        backoff = 1.0
+        while not self._stop.wait(0.8):
+            with self._lock:
+                stream = self._stream
+                last_at = self._last_frame_at
+                mode = self._mode
+            broken = (
+                stream is None
+                or self._stream_error.is_set()
+                or (last_at > 0 and time.monotonic() - last_at > 3.5 and mode != AudioMode.PAUSED)
+            )
+            if not broken:
+                try:
+                    broken = not bool(stream.active)
+                except Exception:
+                    broken = True
+            if broken:
+                log.warning("[AUDIO] Mic stream disconnected or stalled; recovering in %.1fs.", backoff)
+                if self._stop.wait(backoff):
+                    return
+                if self._open_stream():
+                    backoff = 1.0
+                else:
+                    backoff = min(5.0, backoff * 2.0)
+
+    def set_mode(
+        self,
+        mode: str,
+        *,
+        active_wait: bool = False,
+        barge_cb: Callable[[], None] | None = None,
+        live_cb: Callable[[np.ndarray], None] | None = None,
+    ) -> None:
+        """Switch mic routing atomically without closing/reopening the InputStream."""
+        if mode == AudioMode.CAPTURING:
+            self._get_gate().reset()
+        with self._lock:
+            self._mode = mode
+            self._level = 0.0
+            if mode == AudioMode.IDLE_WAKE:
+                self._wake_buf = np.empty((0,), dtype=np.int16)
+                self._wake_active_token = None
+                self._wake_capture = None
+            elif mode == AudioMode.CAPTURING:
+                self._cap_active_wait = bool(active_wait)
+                self._cap_speech_started = not bool(active_wait)
+                self._cap_start_time = time.monotonic()
+                self._cap_speech_start = 0.0
+                self._cap_last_voice = 0.0
+                if active_wait:
+                    self._cap_chunks = []
+                else:
+                    self._cap_chunks = list(self._preroll)
+            elif mode == AudioMode.BARGE_IN:
+                self._barge_started_at = time.monotonic()
+                self._barge_loud_count = 0
+                self._barge_cb = barge_cb
+            elif mode == AudioMode.LIVE_MODE:
+                self._live_cb = live_cb
+            elif mode == AudioMode.PAUSED:
+                self._barge_cb = None
+                self._live_cb = None
+
+    def calibrate(self, duration: float = AMBIENT_CALIBRATE_STARTUP_SECONDS) -> float:
+        """Measure ambient room RMS on the active persistent stream (no duplicate stream)."""
+        target = max(1, round(max(0.2, min(3.0, float(duration))) * self._sample_rate / VAD_CHUNK_SAMPLES))
+        event = threading.Event()
+        with self._lock:
+            stream_ready = self._stream is not None
+            if stream_ready:
+                self._cal_samples = []
+                self._cal_target = target
+                self._cal_event = event
+        if not stream_ready:
+            return calibrate_ambient_noise(duration)
+        event.wait(timeout=duration + 1.5)
+        with self._lock:
+            samples = list(self._cal_samples)
+            self._cal_event = None
+            self._cal_samples = []
+            self._cal_target = 0
+        if not samples:
+            return get_proximity_floor()
+        ambient = float(np.percentile(samples, 60))
+        floor = set_ambient_rms(ambient)
+        log.info("[AUDIO] Calibrated ambient=%.4f, proximity_floor=%.4f", ambient, floor)
+        return floor
+
+    def _on_audio(self, indata: np.ndarray, frames: int, time_info, status) -> None:
+        del frames, time_info
+        if status:
+            self._stream_error.set()
+        chunk = np.asarray(indata, dtype=np.int16).reshape(-1).copy()
+        now = time.monotonic()
+        rms = float(np.sqrt(np.mean(np.square(chunk.astype(np.float32) / 32768.0))))
+        norm_level = min(1.0, rms * 14.0)
+
+        fire_barge_cb = None
+        live_cb = None
+        wake_frames: list[np.ndarray] = []
+
+        with self._lock:
+            self._last_frame_at = now
+            # Collect calibration samples seamlessly if requested.
+            if self._cal_event is not None:
+                self._cal_samples.append(rms)
+                if len(self._cal_samples) >= self._cal_target:
+                    self._cal_event.set()
+
+            # Maintain 0.3s rolling pre-roll ring buffer across active modes.
+            max_samples = round(PRE_ROLL_SECONDS * self._sample_rate)
+            self._preroll.append(chunk)
+            self._preroll_samples += chunk.size
+            while self._preroll and self._preroll_samples > max_samples:
+                dropped = self._preroll.popleft()
+                self._preroll_samples -= dropped.size
+
+            mode = self._mode
+            if mode == AudioMode.PAUSED:
+                return
+            if mode == AudioMode.LIVE_MODE:
+                self._level = norm_level
+                live_cb = self._live_cb
+            elif mode == AudioMode.BARGE_IN:
+                if now - self._barge_started_at >= BARGE_IN_GRACE_SECONDS:
+                    if rms >= BARGE_IN_RMS_THRESHOLD:
+                        self._barge_loud_count += 1
+                        if self._barge_loud_count >= BARGE_IN_CONSECUTIVE_FRAMES and self._barge_cb:
+                            fire_barge_cb = self._barge_cb
+                            self._barge_cb = None
+                            self._mode = AudioMode.PAUSED
+                    else:
+                        self._barge_loud_count = 0
+            elif mode == AudioMode.IDLE_WAKE:
+                from config import WAKEWORD_FRAME_SAMPLES
+
+                self._wake_buf = np.concatenate((self._wake_buf, chunk)) if self._wake_buf.size else chunk
+                while self._wake_buf.size >= WAKEWORD_FRAME_SAMPLES:
+                    wake_frames.append(self._wake_buf[:WAKEWORD_FRAME_SAMPLES].copy())
+                    self._wake_buf = self._wake_buf[WAKEWORD_FRAME_SAMPLES:].copy()
+            elif mode == AudioMode.CAPTURING:
+                self._level = norm_level
+
+        if live_cb is not None:
+            try:
+                live_cb(chunk)
+            except Exception:
+                pass
+        elif fire_barge_cb is not None:
+            threading.Thread(target=fire_barge_cb, daemon=True).start()
+        elif wake_frames:
+            for wf in wake_frames:
+                try:
+                    self._wake_queue.put_nowait(wf)
+                except queue.Full:
+                    break
+        elif mode == AudioMode.CAPTURING:
+            is_speech, _lvl = self._get_gate().is_speech(chunk)
+            with self._lock:
+                if self._mode != AudioMode.CAPTURING:
+                    return
+                if is_speech:
+                    self._cap_last_voice = now
+                    if self._cap_active_wait and not self._cap_speech_started:
+                        self._cap_speech_started = True
+                        self._cap_speech_start = now
+                        if self._preroll:
+                            self._cap_chunks.extend(self._preroll)
+                if not (self._cap_active_wait and not self._cap_speech_started):
+                    self._cap_chunks.append(chunk)
+
+    def wait_for_silence(
+        self, cancel_event: threading.Event, start_timeout: float | None = None
+    ) -> bool:
+        """Wait for VAD-gated speech followed by 1.1s non-speech or the 12s hard cap."""
+        from config import WAKEWORD_START_TIMEOUT
+
+        wait_limit = (
+            min(MAX_LISTEN_SECONDS, WAKEWORD_START_TIMEOUT)
+            if start_timeout is None
+            else max(0.2, float(start_timeout))
+        )
+        while not cancel_event.wait(0.032):
+            with self._lock:
+                if self._mode != AudioMode.CAPTURING:
+                    return False
+                started = self._cap_start_time
+                last_voice = self._cap_last_voice
+                speech_at = self._cap_speech_start if self._cap_active_wait else started
+            now = time.monotonic()
+            if last_voice and now - last_voice >= VAD_SILENCE_STOP_SECONDS:
+                return True
+            if last_voice and now - (speech_at or started) >= MAX_LISTEN_SECONDS:
+                return True
+            if not last_voice and now - started >= wait_limit:
+                return False
+        return False
+
+    def stop_capture(self) -> bytes | None:
+        """Finish CAPTURING with a 0.2s tail (when speech occurred) and return WAV bytes."""
+        with self._lock:
+            capturing = self._mode == AudioMode.CAPTURING
+            active_wait = self._cap_active_wait
+            speech_started = self._cap_speech_started
+            base_start = self._cap_speech_start if (active_wait and speech_started) else self._cap_start_time
+            duration = time.monotonic() - base_start if capturing else 0.0
+        if capturing and (not active_wait or speech_started):
+            time.sleep(RECORDING_TAIL_SECONDS)
+        with self._lock:
+            chunks = self._cap_chunks
+            self._cap_chunks = []
+            self._cap_active_wait = False
+            self._cap_speech_started = False
+            self._cap_last_voice = 0.0
+            if self._mode == AudioMode.CAPTURING:
+                self._mode = AudioMode.PAUSED
+            self._level = 0.0
+        if not capturing or (active_wait and not speech_started) or not chunks or duration < MIN_RECORD_SECONDS:
+            return None
+        audio = np.concatenate(chunks, axis=0)
+        if audio.size == 0:
+            return None
+        buf = io.BytesIO()
+        sf.write(buf, audio.reshape(-1, 1), self._sample_rate, format="WAV", subtype="PCM_16")
+        return buf.getvalue()
+
+    def _wake_worker(self) -> None:
+        try:
+            from openwakeword import Model
+            from config import WAKEWORD_PHRASE, WAKEWORD_THRESHOLD
+            from wake_models import prepare_wake_models
+
+            classifier, mel, embedding = prepare_wake_models()
+            self._wake_phrase = "hey jarvis" if classifier.name == "hey_jarvis_v0.1.onnx" else WAKEWORD_PHRASE
+            model = Model(
+                wakeword_models=[str(classifier)],
+                inference_framework="onnx",
+                melspec_model_path=str(mel),
+                embedding_model_path=str(embedding),
+                ncpu=1,
+            )
+            log.info("[AUDIO] Wake word ready on shared stream ('%s').", self._wake_phrase)
+            while not self._stop.is_set() and self._wake_enabled:
+                try:
+                    frame = self._wake_queue.get(timeout=0.25)
+                except queue.Empty:
+                    continue
+                if frame.size == 0 or self._stop.is_set():
+                    continue
+                if self.mode != AudioMode.IDLE_WAKE:
+                    self._wake_capture = None
+                    self._wake_active_token = None
+                    model.reset()
+                    continue
+                if self._wake_capture is not None:
+                    if self._wake_capture.feed(frame):
+                        wav = self._wake_capture.wav_bytes()
+                        token = self._wake_active_token
+                        self._wake_capture = None
+                        self._wake_active_token = None
+                        model.reset()
+                        if token is not None and self._on_wake_complete is not None:
+                            self.set_mode(AudioMode.PAUSED)
+                            self._on_wake_complete(token, wav, self._wake_phrase)
+                    continue
+                scores = model.predict(frame.reshape(-1))
+                if max(scores.values(), default=0.0) <= WAKEWORD_THRESHOLD:
+                    continue
+                token = self._on_wake_detect() if self._on_wake_detect is not None else None
+                if token is None:
+                    model.reset()
+                    continue
+                with self._lock:
+                    recent = list(self._preroll)
+                initial = np.concatenate(recent) if recent else frame
+                self._wake_active_token = token
+                self._wake_capture = WakeCapture(initial.reshape(-1, 1))
+                model.reset()
+        except Exception as exc:
+            log.error("[ERROR] Wake worker disabled: %s", exc)
+            if self._on_wake_error is not None:
+                self._on_wake_error(exc)
 
 
 def listen_system_audio(seconds: float = 15, summarize: bool = False) -> tuple[bool, str]:
@@ -710,7 +1217,7 @@ class WakeWordListener:
             phrase = "hey jarvis" if classifier.name == "hey_jarvis_v0.1.onnx" else WAKEWORD_PHRASE
             model = Model(wakeword_models=[str(classifier)], inference_framework="onnx",
                           melspec_model_path=str(mel), embedding_model_path=str(embedding), ncpu=1)
-            print(f"[WAKE] Ready. Say '{phrase}' to listen.")
+            log.info("[AUDIO] Wake word ready. Say '%s' to listen.", phrase)
             while not self._stop.is_set():
                 if not self._gate.wait(0.2):
                     continue
@@ -769,7 +1276,7 @@ class WakeWordListener:
                 model.reset()
         except Exception as exc:
             self._gate.clear()
-            print(f"[WAKE] Disabled after error: {exc}")
+            log.error("[AUDIO] Wake word disabled after error: %s", exc)
             self._on_error(exc)
         finally:
             self._closed.set()
@@ -842,7 +1349,7 @@ class BargeInListener:
                 else:
                     loud_count = 0
         except Exception as exc:
-            print(f"[BARGE-IN] Mic monitor unavailable: {exc}")
+            log.warning("[AUDIO] Barge-in mic monitor unavailable: %s", exc)
         finally:
             if stream is not None:
                 try:
@@ -883,7 +1390,7 @@ class TTSPlayer:
                 self._mixer_ready = True
                 return True
             except pygame.error as exc:
-                print(f"[TTS] pygame.mixer init failed: {exc}")
+                log.warning("[AUDIO] pygame.mixer init failed: %s", exc)
                 return False
 
     def stop(self) -> None:
@@ -927,15 +1434,12 @@ class TTSPlayer:
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=15)
             if resp.status_code == 200 and resp.content:
-                print("[TTS] Synthesized via ElevenLabs")
+                log.info("[AUDIO] TTS synthesized via ElevenLabs")
                 return resp.content
-            print(
-                f"[TTS] ElevenLabs failed (HTTP {resp.status_code}) "
-                "— falling back to edge-tts"
-            )
+            log.warning("[AUDIO] ElevenLabs failed (HTTP %s) — falling back to edge-tts", resp.status_code)
             return None
         except Exception as exc:
-            print(f"[TTS] ElevenLabs error ({exc}) — falling back to edge-tts")
+            log.warning("[AUDIO] ElevenLabs error (%s) — falling back to edge-tts", exc)
             return None
 
     async def _edge_tts_collect(
@@ -957,10 +1461,10 @@ class TTSPlayer:
             mp3_bytes = asyncio.run(self._edge_tts_collect(text, cancel_event))
             if not mp3_bytes:
                 return None
-            print(f"[TTS] Synthesized via edge-tts ({EDGE_TTS_VOICE})")
+            log.info("[AUDIO] TTS synthesized via edge-tts (%s)", EDGE_TTS_VOICE)
             return mp3_bytes
         except Exception as exc:
-            print(f"[TTS] edge-tts error: {exc}")
+            log.error("[AUDIO] edge-tts error: %s", exc)
             return None
 
     def _play_mp3(self, mp3_bytes: bytes, cancel_event: threading.Event | None) -> None:
@@ -999,7 +1503,7 @@ class TTSPlayer:
                     break
                 time.sleep(0.04)
         except Exception as exc:
-            print(f"[TTS] Playback error: {exc}")
+            log.error("[AUDIO] TTS playback error: %s", exc)
         finally:
             with self._mixer_lock:
                 if self._mixer_ready and pygame.mixer.get_init():

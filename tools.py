@@ -314,6 +314,138 @@ def _force_foreground(win) -> None:
     win.activate()
 
 
+_last_window_lock = threading.Lock()
+_last_non_mivi_window: dict[str, Any] = {"title": "", "process": "", "hwnd": 0}
+
+
+def get_active_window_context() -> dict[str, Any]:
+    """Return {title, process, hwnd} for the foreground app, remembering last non-Mivi window."""
+    if os.name != "nt":
+        with _last_window_lock:
+            return dict(_last_non_mivi_window)
+    try:
+        import win32gui
+        import win32process
+
+        hwnd = int(win32gui.GetForegroundWindow() or 0)
+        if not hwnd:
+            with _last_window_lock:
+                return dict(_last_non_mivi_window)
+        title = (win32gui.GetWindowText(hwnd) or "").strip()
+        _tid, pid = win32process.GetWindowThreadProcessId(hwnd)
+        proc_name = ""
+        if pid:
+            try:
+                proc_name = psutil.Process(int(pid)).name()
+            except (psutil.Error, OSError):
+                proc_name = ""
+        if title.lower() == "mivi" or (pid and int(pid) == os.getpid()):
+            with _last_window_lock:
+                return dict(_last_non_mivi_window)
+        ctx = {"title": title, "process": proc_name, "hwnd": hwnd}
+        with _last_window_lock:
+            _last_non_mivi_window.clear()
+            _last_non_mivi_window.update(ctx)
+        return dict(ctx)
+    except Exception:
+        with _last_window_lock:
+            return dict(_last_non_mivi_window)
+
+
+ACTION_HISTORY_FILE = NOTES_DIR / "action_history.json"
+_history_lock = threading.Lock()
+_MAX_ACTION_HISTORY = 10
+
+
+def _load_action_history() -> list[dict[str, Any]]:
+    try:
+        if not ACTION_HISTORY_FILE.is_file():
+            return []
+        data = json.loads(ACTION_HISTORY_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_action_history(entries: list[dict[str, Any]]) -> None:
+    ACTION_HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    ACTION_HISTORY_FILE.write_text(
+        json.dumps(entries[-_MAX_ACTION_HISTORY:], indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def _record_file_action(
+    action: str,
+    moves: list[dict[str, str]],
+    created_dirs: list[str] | None = None,
+) -> None:
+    if not moves:
+        return
+    entry = {
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "action": action,
+        "moves": moves,
+        "created_dirs": list(created_dirs or []),
+    }
+    with _history_lock:
+        entries = _load_action_history()
+        entries.append(entry)
+        _save_action_history(entries)
+
+
+def undo_last_file_action() -> tuple[bool, str]:
+    """Undo the most recent reversible move_file or organize_folder action safely."""
+    with _history_lock:
+        entries = _load_action_history()
+        if not entries:
+            return False, "No recent file move or organize action to undo."
+        last = entries.pop()
+        _save_action_history(entries)
+
+    action_name = str(last.get("action") or "file action")
+    moves = last.get("moves") or []
+    created_dirs = last.get("created_dirs") or []
+    restored = 0
+    skipped: list[str] = []
+
+    for pair in reversed(moves):
+        src = Path(str(pair.get("src") or ""))
+        dst = Path(str(pair.get("dst") or ""))
+        if not dst.exists() and not dst.is_symlink():
+            skipped.append(dst.name or str(dst))
+            continue
+        if src.exists() or src.is_symlink():
+            skipped.append(f"{src.name} (already exists)")
+            continue
+        if not _is_path_allowed(src) or not _is_path_allowed(dst):
+            skipped.append(f"{dst.name} (outside allowed dirs)")
+            continue
+        try:
+            src.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(dst), str(src))
+            restored += 1
+        except Exception as exc:
+            skipped.append(f"{dst.name} ({exc})")
+
+    removed_dirs = 0
+    for raw_dir in reversed(created_dirs):
+        folder = Path(str(raw_dir))
+        try:
+            if folder.is_dir() and _is_path_allowed(folder) and not any(folder.iterdir()):
+                folder.rmdir()
+                removed_dirs += 1
+        except OSError:
+            continue
+
+    summary = f"Undid {action_name}: restored {restored} file(s)"
+    if removed_dirs:
+        summary += f", removed {removed_dirs} empty folder(s)"
+    if skipped:
+        summary += f"; skipped {len(skipped)} ({', '.join(skipped[:3])})"
+    return (restored > 0 or not skipped), summary + "."
+
+
 def _foreground_window_title() -> str:
     """Return the title of the current foreground window on Windows."""
     try:
@@ -534,6 +666,8 @@ def organize_folder(folder: str, dry_run: bool = True,
     try:
         root = _resolve_single_folder(folder)
         moves = []
+        recorded_moves: list[dict[str, str]] = []
+        created_dirs: list[str] = []
         skipped = []
         for src in sorted(root.iterdir(), key=lambda p: p.name.casefold()):
             if cancel_event is not None and cancel_event.is_set():
@@ -551,12 +685,19 @@ def organize_folder(folder: str, dry_run: bool = True,
                 skipped.append(src.name)
                 continue
             if not dry_run:
+                existed = dest_dir.exists()
                 dest_dir.mkdir(exist_ok=True)
+                if not existed:
+                    created_dirs.append(str(dest_dir.resolve()))
                 if _is_reparse_point(dest_dir) or dest_dir.resolve().parent != root:
                     skipped.append(src.name)
                     continue
+                src_resolved = str(src.resolve())
                 src.rename(dest)
+                recorded_moves.append({"src": src_resolved, "dst": str(dest.resolve())})
             moves.append(f"{src.name} → {group}/")
+        if not dry_run and recorded_moves:
+            _record_file_action("organize_folder", recorded_moves, created_dirs)
         label = "Preview" if dry_run else "Organized"
         detail = "; ".join(moves) or "no files to move"
         if skipped:
@@ -1029,10 +1170,12 @@ def _close_named_chrome_tab(windows, target: str, cancel_event=None, close=True)
 def chrome_tab_action(action: str, target: str | None = None,
                       cancel_event: threading.Event | None = None) -> tuple[bool, str]:
     act = (action or "").strip().lower()
-    if act in {"close", "switch"} and target and CHROME_DEBUG_ENABLED:
+    if act in {"close", "switch"} and target:
         import chrome_control
-        chrome_control.tab_action(act, target)
-        return True, f"{'Closed' if act == 'close' else 'Switched to'} {target} tab."
+        import chrome_bridge
+        if chrome_bridge.is_connected() or (CHROME_DEBUG_ENABLED and chrome_control.is_debug_port_open()):
+            chrome_control.tab_action(act, target)
+            return True, f"{'Closed' if act == 'close' else 'Switched to'} {target} tab."
     chrome_windows = _find_matching_windows("chrome")
 
     if act in {"close", "close_tab", "switch"} and target:
@@ -1332,7 +1475,9 @@ def move_file(src: str, dst_folder: str) -> tuple[bool, str]:
         return False, f"Skipped: {src_path.name} already exists in {target_dir.name}"
 
     try:
-        shutil.move(str(src_path.resolve()), str(dst_path))
+        src_resolved = str(src_path.resolve())
+        shutil.move(src_resolved, str(dst_path))
+        _record_file_action("move_file", [{"src": src_resolved, "dst": str(dst_path.resolve())}], [])
         return True, f"Moved {src_path.name} to {target_dir.name}"
     except Exception as exc:
         return False, f"Couldn't move file: {exc}"
@@ -1700,10 +1845,14 @@ def snap_window(name, side):
     return True, f"Snapped {name} {side}."
 
 
-def launch_workspace(name, cancel_event=None):
-    preset = WORKSPACES.get((name or "").strip().lower())
+def launch_workspace(name, cancel_event=None, confirm_action=None):
+    key = (name or "").strip().lower()
+    preset = WORKSPACES.get(key)
     if not preset:
-        return False, "Unknown workspace."
+        import macros
+        if key in macros.load_macros():
+            return macros.run_macro(key, cancel_event=cancel_event, confirm_action=confirm_action)
+        return False, f"Unknown workspace: {name}. Define it in macros.yaml."
     failures = []
     for app, side in preset:
         if cancel_event and cancel_event.is_set():
@@ -1756,6 +1905,16 @@ def list_chrome_tabs():
     import chrome_control
     tabs = chrome_control.tabs()
     return True, "\n".join(tab.get("title", "Untitled") for tab in tabs) or "No Chrome tabs found."
+
+
+def click_dom_target(target=None, index=None):
+    import chrome_control
+    return chrome_control.click_dom_target(target=target, index=index)
+
+
+def get_page_summary_text(max_chars=4000):
+    import chrome_control
+    return chrome_control.get_page_summary_text(max_chars=int(max_chars))
 
 
 def scroll(direction):
@@ -2398,6 +2557,48 @@ def explain_or_translate_selected(mode="explain", assist=None, display=None, can
     return True, result["summary"]
 
 
+UNTRUSTED_TOOLS: frozenset[str] = frozenset({
+    "read_and_summarize_file",
+    "describe_screen",
+    "gmail_list_unread",
+    "gmail_read",
+    "wa_read_messages",
+    "listen_system_audio",
+    "list_chrome_tabs",
+    "get_page_summary_text",
+})
+
+SENSITIVE_WRITE_TOOLS: frozenset[str] = frozenset({
+    "trash_file",
+    "empty_recycle_bin",
+    "gmail_send",
+    "wa_send_confirmed_message",
+    "telegram_send",
+    "slack_send",
+    "force_kill_app",
+})
+
+
+class ToolResult(tuple):
+    """2-tuple (ok, status) that also carries an ``untrusted`` provenance flag."""
+
+    untrusted: bool
+
+    def __new__(cls, ok: bool, status: str, untrusted: bool = False):
+        obj = super().__new__(cls, (bool(ok), str(status)))
+        obj.untrusted = bool(untrusted)
+        return obj
+
+
+def _requires_untrusted_confirmation(tool: str, args: dict[str, Any]) -> bool:
+    if tool in SENSITIVE_WRITE_TOOLS or tool in {"look_and_click", "uia_click"}:
+        return True
+    if tool == "windows_setting":
+        act = str(args.get("action", "") or "").strip().lower()
+        return act in {"sleep", "restart", "shutdown"}
+    return False
+
+
 def execute_action(
     tool: str,
     args: dict[str, Any],
@@ -2408,13 +2609,101 @@ def execute_action(
     transform_text=None,
     assist_text=None,
     display_text=None,
+    untrusted_context: bool = False,
+) -> ToolResult:
+    """Dispatch a validated tool call with untrusted-content tagging and guardrails."""
+    safe_args = args if isinstance(args, dict) else {}
+    if untrusted_context and _requires_untrusted_confirmation(tool, safe_args):
+        approved = bool(
+            confirm_action
+            and confirm_action(
+                f"External/untrusted content was read during this turn.\n"
+                f"Allow sensitive action '{tool}'?",
+                cancel_event,
+            )
+        )
+        if cancel_event is not None and cancel_event.is_set():
+            return ToolResult(False, "Canceled.", untrusted=False)
+        if not approved:
+            return ToolResult(
+                False,
+                f"Blocked '{tool}': explicit confirmation required after reading external content.",
+                untrusted=False,
+            )
+    ok, status = _dispatch_action(
+        tool,
+        safe_args,
+        cancel_event=cancel_event,
+        request_quit=request_quit,
+        confirm_action=confirm_action,
+        request_timer=request_timer,
+        transform_text=transform_text,
+        assist_text=assist_text,
+        display_text=display_text,
+    )
+    return ToolResult(ok, status, untrusted=(tool in UNTRUSTED_TOOLS))
+
+
+def _dispatch_action(
+    tool: str,
+    args: dict[str, Any],
+    cancel_event: threading.Event | None = None,
+    request_quit=None,
+    confirm_action=None,
+    request_timer=None,
+    transform_text=None,
+    assist_text=None,
+    display_text=None,
 ) -> tuple[bool, str]:
-    """Dispatch a validated tool call and return (ok, short_status_message)."""
+    """Internal tool dispatcher returning (ok, short_status_message)."""
     if cancel_event is not None and cancel_event.is_set():
         return False, "Canceled"
 
     safe_args = args if isinstance(args, dict) else {}
     try:
+        if tool == "uia_list_elements":
+            import uia_tools
+            items = uia_tools.uia_list_elements(
+                int(safe_args.get("max_depth", 5)),
+                int(safe_args.get("limit", 60)),
+            )
+            if not items:
+                return False, "No interactive UIA controls found in the active window."
+            lines = [f"- {i.get('control_type')}: {i.get('name') or i.get('automation_id')}" for i in items[:15]]
+            return True, f"Found {len(items)} UIA control(s):\n" + "\n".join(lines)
+        if tool == "uia_find_element":
+            import uia_tools
+            found = uia_tools.uia_find_element(str(safe_args.get("target", "")))
+            if not found:
+                return False, f"No confident UIA match for '{safe_args.get('target', '')}'."
+            return True, f"Found {found['control_type']} '{found['name'] or found['automation_id']}' (confidence {found['confidence']})."
+        if tool == "uia_click":
+            import uia_tools
+            target = str(safe_args.get("target", "") or "").strip()
+            double_click = bool(safe_args.get("double_click", False))
+            right_click = bool(safe_args.get("right_click", False))
+            if uia_tools.is_risky_target(target):
+                approved = bool(
+                    confirm_action
+                    and confirm_action(f"Click risky target '{target}'?", cancel_event)
+                )
+                if cancel_event is not None and cancel_event.is_set():
+                    return False, "Canceled."
+                return uia_tools.uia_click(target, double_click, right_click, confirmed=approved)
+            ok, msg = uia_tools.uia_click(target, double_click, right_click, confirmed=False)
+            if not ok and msg.startswith("Confirmation required before clicking"):
+                approved = bool(confirm_action and confirm_action(msg, cancel_event))
+                if cancel_event is not None and cancel_event.is_set():
+                    return False, "Canceled."
+                if approved:
+                    return uia_tools.uia_click(target, double_click, right_click, confirmed=True)
+            return ok, msg
+        if tool == "uia_fill_field":
+            import uia_tools
+            return uia_tools.uia_fill_field(
+                str(safe_args.get("field_name", "")),
+                safe_args.get("value", ""),
+            )
         if tool == "describe_screen":
             import vision_tools
             return vision_tools.describe_screen(
@@ -2693,7 +2982,17 @@ def execute_action(
         if tool == "snap_window":
             return snap_window(str(safe_args.get("name", "")), str(safe_args.get("side", "")))
         if tool == "launch_workspace":
-            return launch_workspace(str(safe_args.get("name", "")), cancel_event)
+            return launch_workspace(str(safe_args.get("name", "")), cancel_event, confirm_action)
+        if tool == "run_macro":
+            import macros
+            return macros.run_macro(
+                str(safe_args.get("name", "")),
+                cancel_event=cancel_event,
+                confirm_action=confirm_action,
+            )
+        if tool == "list_macros":
+            import macros
+            return macros.list_macros()
         if tool == "play_spotify":
             return play_spotify(str(safe_args.get("query", "")))
         if tool == "play_youtube":
@@ -2702,6 +3001,15 @@ def execute_action(
             return open_youtube_item(safe_args.get("index"))
         if tool == "list_chrome_tabs":
             return list_chrome_tabs()
+        if tool == "click_dom_target":
+            target = safe_args.get("target")
+            index = safe_args.get("index")
+            return click_dom_target(
+                str(target) if target is not None else None,
+                int(index) if index is not None else None,
+            )
+        if tool == "get_page_summary_text":
+            return get_page_summary_text(int(safe_args.get("max_chars", 4000)))
         if tool == "add_reminder":
             return add_reminder(str(safe_args.get("text", "")), safe_args.get("minutes_from_now"))
         if tool == "list_reminders":
@@ -2811,6 +3119,8 @@ def execute_action(
                 str(safe_args.get("src", "")),
                 str(safe_args.get("dst_folder", "")),
             )
+        if tool == "undo_last_file_action":
+            return undo_last_file_action()
         return False, f"Unknown tool: {tool}"
     except pyautogui.FailSafeException:
         return False, "Action aborted (PyAutoGUI failsafe triggered)"

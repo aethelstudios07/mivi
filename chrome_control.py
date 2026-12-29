@@ -1,4 +1,4 @@
-"""Always-on local Chrome DevTools integration (attaches if port 9222 is open)."""
+"""Chrome control with 3-tier priority: Extension Bridge -> Existing CDP -> Keyboard fallback."""
 from __future__ import annotations
 
 import json
@@ -7,11 +7,22 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote, urlparse
 
 import requests
 
+import config as _cfg
 from config import CHROME_DEBUG_ENABLED, CHROME_DEBUG_PORT, CHROME_DEBUG_PROFILE
+from logger_setup import get_logger
+
+log = get_logger("chrome")
+
+
+def _bridge():
+    import chrome_bridge
+
+    return chrome_bridge
 
 
 def _request(path: str, method: str = "GET", timeout: float = 0.8):
@@ -57,10 +68,7 @@ def find_chrome_exe() -> str | None:
 
 
 def launch_debug_chrome(url: str | None = None, wait_seconds: float = 6.0) -> tuple[bool, str]:
-    """Attach to an already-open Chrome debug session or launch one on CHROME_DEBUG_PORT."""
-    if not CHROME_DEBUG_ENABLED or not 1 <= CHROME_DEBUG_PORT <= 65535:
-        return False, "Chrome debugging is disabled. Enable CHROME_DEBUG_ENABLED in config."
-
+    """Open Chrome using bridge -> existing CDP -> normal Chrome (separate profile opt-in only)."""
     clean_url = None
     if url:
         parsed = urlparse(url.strip())
@@ -68,6 +76,18 @@ def launch_debug_chrome(url: str | None = None, wait_seconds: float = 6.0) -> tu
             return False, f"Invalid URL: {url}"
         clean_url = url.strip()
 
+    # 1. Chrome Extension Bridge (real daily profile, zero extra RAM).
+    bridge = _bridge()
+    if bridge.is_connected():
+        if clean_url:
+            ok, res = bridge.new_tab(clean_url)
+            if ok:
+                return True, f"Opened {urlparse(clean_url).netloc} in Chrome."
+            log.debug("[TOOL] Bridge new_tab failed: %s", res)
+        else:
+            return True, "Connected to Chrome via extension bridge."
+
+    # 2. Existing CDP port 9222 (attach only if already open).
     if is_debug_port_open():
         if clean_url:
             try:
@@ -80,6 +100,20 @@ def launch_debug_chrome(url: str | None = None, wait_seconds: float = 6.0) -> tu
     exe = find_chrome_exe()
     if not exe or not Path(exe).is_file():
         return False, "Chrome executable not found."
+
+    # Only launch a separate blank MiviChromeProfile when explicitly opted in via config.yaml.
+    if not _cfg.USE_SEPARATE_CDP_PROFILE:
+        cmd = [exe]
+        if clean_url:
+            cmd.append(clean_url)
+        try:
+            subprocess.Popen(cmd, shell=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True, "Opened Chrome."
+        except OSError as exc:
+            return False, f"Couldn't launch Chrome: {exc}"
+
+    if not CHROME_DEBUG_ENABLED or not 1 <= CHROME_DEBUG_PORT <= 65535:
+        return False, "Chrome debugging is disabled. Enable CHROME_DEBUG_ENABLED in config."
 
     profile = Path(CHROME_DEBUG_PROFILE)
     profile.mkdir(parents=True, exist_ok=True)
@@ -109,32 +143,56 @@ def launch_debug_chrome(url: str | None = None, wait_seconds: float = 6.0) -> tu
     return True, "Launched Chrome (debug port is still starting)."
 
 
-def tabs():
+def tabs() -> list[dict[str, Any]]:
+    """List open Chrome tabs via Extension Bridge first, then existing CDP port 9222."""
+    bridge = _bridge()
+    if bridge.is_connected():
+        ok, res = bridge.list_tabs()
+        if ok and isinstance(res, list):
+            return res
+        raise RuntimeError(f"Chrome bridge error: {res}")
     return [tab for tab in _request("/json/list").json() if tab.get("type") == "page"]
 
 
-def _match_title(title):
+def _match_title(title: str) -> dict[str, Any]:
     matches = [tab for tab in tabs() if title.casefold() in tab.get("title", "").casefold()]
     if not title or len(matches) != 1:
         raise ValueError("Tab title is missing or ambiguous.")
     return matches[0]
 
 
-def tab_action(action, title):
-    tab = _match_title(title)
-    endpoint = {"switch": "activate", "close": "close"}.get(action)
-    if not endpoint:
+def tab_action(action: str, title: str) -> tuple[bool, str]:
+    """Switch or close a tab via Extension Bridge first, then CDP port 9222."""
+    act = (action or "").strip().lower()
+    if act not in {"switch", "close"}:
         raise ValueError("Unsupported tab action.")
+
+    bridge = _bridge()
+    if bridge.is_connected():
+        ok, res = bridge.switch_tab(title) if act == "switch" else bridge.close_tab(title)
+        if not ok:
+            raise RuntimeError(str(res))
+        return True, f"{'Closed' if act == 'close' else 'Switched to'} {title} tab."
+
+    tab = _match_title(title)
+    endpoint = {"switch": "activate", "close": "close"}[act]
     _request(f"/json/{endpoint}/{quote(tab['id'], safe='')}")
+    return True, f"{'Closed' if act == 'close' else 'Switched to'} {title} tab."
 
 
-def open_youtube_card(index):
-    """Click the numbered visible video card on an open YouTube home page."""
-    import websocket
-
+def open_youtube_card(index: int) -> bool:
+    """Click the numbered visible video card on an open YouTube tab (Bridge -> CDP)."""
     index = int(index)
     if not 1 <= index <= 100:
         raise ValueError("Video number must be between 1 and 100.")
+
+    bridge = _bridge()
+    if bridge.is_connected():
+        ok, res = bridge.click_dom_target(index=index)
+        return bool(ok and isinstance(res, dict) and res.get("ok"))
+
+    import websocket
+
     pages = [
         tab
         for tab in tabs()
@@ -153,7 +211,6 @@ def open_youtube_card(index):
         or not parsed.path.startswith("/devtools/page/")
     ):
         raise ValueError("Invalid local debugger address.")
-    # The only interpolated value is a validated integer.
     expression = """(() => {
       if (!['youtube.com','www.youtube.com'].includes(location.hostname) || location.pathname !== '/') return false;
       const links = [...document.querySelectorAll('ytd-rich-grid-media a#video-title-link, ytd-rich-grid-media a#video-title')];
@@ -184,3 +241,38 @@ def open_youtube_card(index):
                 return reply.get("result", {}).get("result", {}).get("value") is True
     finally:
         socket.close()
+
+
+def click_dom_target(target: str | None = None, index: int | None = None) -> tuple[bool, str]:
+    """Click a link/button or numbered video card via the Chrome Extension Bridge."""
+    bridge = _bridge()
+    if not bridge.is_connected():
+        if index is not None:
+            try:
+                ok = open_youtube_card(index)
+                return (True, f"Opened YouTube item {index}.") if ok else (False, "That YouTube card was not found.")
+            except Exception as exc:
+                return False, str(exc)
+        return False, "Chrome extension bridge is not connected."
+    ok, res = bridge.click_dom_target(target=target, index=index)
+    if not ok:
+        return False, str(res)
+    label = res.get("label", target or f"#{index}") if isinstance(res, dict) else str(target or index)
+    return True, f"Clicked '{label}' in Chrome."
+
+
+def get_page_summary_text(max_chars: int = 4000) -> tuple[bool, str]:
+    """Extract truncated visible text from the active Chrome tab (always treated as untrusted)."""
+    bridge = _bridge()
+    if not bridge.is_connected():
+        return False, "Chrome extension bridge is not connected. Load chrome_extension/ in Chrome first."
+    ok, res = bridge.get_page_summary_text(max_chars=max_chars)
+    if not ok:
+        return False, str(res)
+    if not isinstance(res, dict):
+        return False, "Unexpected response from Chrome extension bridge."
+    title = str(res.get("title") or "").strip()
+    url = str(res.get("url") or "").strip()
+    text = str(res.get("text") or "").strip()[:max_chars]
+    header = f"Page: {title} ({url})" if (title or url) else "Active page:"
+    return True, f"{header}\n{text}" if text else f"{header}\n(No visible text)"

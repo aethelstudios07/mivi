@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import signal
@@ -10,13 +11,39 @@ import threading
 import time
 from types import SimpleNamespace
 
+
+def _enable_dpi_awareness() -> None:
+    """Enable Per-Monitor V2 DPI awareness BEFORE importing PyQt6, pyautogui, or mss."""
+    if os.name != "nt":
+        return
+    try:
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == -4
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        return
+    except Exception:
+        pass
+    try:
+        # PROCESS_PER_MONITOR_DPI_AWARE == 2
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+
+
+_enable_dpi_awareness()
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+
+from logger_setup import get_logger, install_crash_hooks, setup_logging
+
+log = setup_logging()
+install_crash_hooks(log)
 
 import keyboard
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication
 
 from audio_io import (
+    AudioManager,
+    AudioMode,
     AudioRecorder,
     BargeInListener,
     TTSPlayer,
@@ -25,6 +52,8 @@ from audio_io import (
     transcribe_audio,
 )
 from battery_watcher import BatteryWatcher
+import config as _cfg
+import macros as _macros
 from config import (
     ACTIVE_SESSION_SECONDS,
     AMBIENT_CALIBRATE_BUTTON_SECONDS,
@@ -39,13 +68,72 @@ from fast_router import route_fast
 from llm_router import (
     assist_text,
     print_provider_status,
+    rebuild_providers,
     rewrite_text,
     route_command,
     set_failover_callback,
 )
 from reminders import store as reminders
-from tools import ClipboardMonitor, cancel_all_timers, execute_action, take_screenshot
+from session_memory import SessionMemory
+from state_manager import (
+    PendingActionStore,
+    build_action_summary,
+    classify_confirmation_reply,
+)
+from tool_registry import TOOL_TO_DOMAIN
+from tools import (
+    SENSITIVE_WRITE_TOOLS,
+    UNTRUSTED_TOOLS,
+    ClipboardMonitor,
+    _unlock_and_focus_hwnd,
+    cancel_all_timers,
+    execute_action,
+    get_active_window_context,
+    take_screenshot,
+)
 from ui_pill import MiviPill
+
+_ACTIVE_WINDOW_TOOLS: frozenset[str] = frozenset({
+    "type_text",
+    "press_key",
+    "paste_screenshot",
+    "paste_from_history",
+    "transform_selected_text",
+    "find_on_page",
+    "zoom",
+})
+
+_MUTEX_NAME = r"Local\MiviAssistantSingleInstanceMutex"
+
+
+def acquire_single_instance_mutex(name: str = _MUTEX_NAME):
+    """Acquire a Windows named mutex; return handle or None if another instance is running."""
+    if os.name != "nt":
+        return True
+    try:
+        import win32api
+        import win32event
+        import winerror
+
+        handle = win32event.CreateMutex(None, False, name)
+        if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
+            win32api.CloseHandle(handle)
+            return None
+        return handle
+    except Exception as exc:
+        log.warning("[ERROR] Single-instance mutex check skipped: %s", exc)
+        return True
+
+
+def release_single_instance_mutex(handle) -> None:
+    if handle in (None, True) or os.name != "nt":
+        return
+    try:
+        import win32api
+
+        win32api.CloseHandle(handle)
+    except Exception:
+        pass
 
 
 class MiviController:
@@ -71,7 +159,10 @@ class MiviController:
 
         self._recorder = AudioRecorder()
         self._barge_in = BargeInListener()
+        self._audio_manager: AudioManager | None = None
         self._live = None
+        self._memory = SessionMemory()
+        self._pending = PendingActionStore()
         self._clipboard = ClipboardMonitor()
         self._battery = BatteryWatcher(
             self._battery_fired,
@@ -93,48 +184,72 @@ class MiviController:
         self._pill.screenshot_requested.connect(self._quick_screenshot)
         self._pill.live_mode_toggled.connect(self._toggle_live_mode)
         self._pill.calibrate_mic_requested.connect(self._calibrate_mic)
+        self._pill.confirm_clicked.connect(self._handle_confirm_button)
+        self._pill.cancel_clicked.connect(self._handle_cancel_button)
+        self._pill.text_command_submitted.connect(self._on_text_command)
+        self._pill.reload_config_requested.connect(self.reload_config_and_macros)
         self._pill.set_wake_word_enabled(self._wake_enabled)
         self._pill.set_voice_engine(self._tts.use_elevenlabs)
         self._pill.set_live_mode_enabled(False)
         self._app.aboutToQuit.connect(self._cleanup_hooks)
 
     def _current_level(self) -> float:
+        if self._audio_manager is not None:
+            return self._audio_manager.level
         if self._live_active and self._live is not None:
             return self._live.level
         return self._recorder.level
 
     def start(self) -> None:
-        NOTES_DIR.mkdir(parents=True, exist_ok=True)
+        _cfg.NOTES_DIR.mkdir(parents=True, exist_ok=True)
+        _macros.load_macros()
         print_provider_status()
         self._pill.show()
         self._register_hotkeys()
         self._clipboard.start()
         self._battery.start()
-        reminders.start(self._reminder_fired)
+        if _cfg.is_plugin_enabled("personal"):
+            reminders.start(self._reminder_fired)
+        if _cfg.is_plugin_enabled("browser"):
+            try:
+                import chrome_bridge
+                chrome_bridge.start_bridge(_cfg.BROWSER_BRIDGE_PORT)
+            except Exception as exc:
+                log.warning("[ERROR] Chrome bridge startup skipped: %s", exc)
+
+        # Single persistent microphone stream owned by AudioManager.
+        self._audio_manager = AudioManager()
+        self._audio_manager.configure_wake(
+            self._on_wake_detect, self._on_wake_complete, self._on_wake_error
+        )
+        self._audio_manager.start()
 
         def startup_audio():
             try:
                 import native_apps
                 native_apps.refresh_apps()
-            except Exception:
-                pass
-            calibrate_ambient_noise(AMBIENT_CALIBRATE_STARTUP_SECONDS)
+            except Exception as exc:
+                log.warning("[ERROR] StartApps warmup failed: %s", exc)
+            if self._audio_manager is not None:
+                self._audio_manager.calibrate(AMBIENT_CALIBRATE_STARTUP_SECONDS)
+            else:
+                calibrate_ambient_noise(AMBIENT_CALIBRATE_STARTUP_SECONDS)
             with self._lock:
                 should_wake = self._wake_enabled and not self._shutting_down and not self._live_active
-            if should_wake:
-                self._wake.start()
-                self._wake.resume()
+            if should_wake and self._audio_manager is not None:
+                self._audio_manager.ensure_wake_worker()
+                self._audio_manager.set_mode(AudioMode.IDLE_WAKE)
 
         threading.Thread(target=startup_audio, name="MiviStartupAudio", daemon=True).start()
 
-        print("=" * 48)
-        print("Mivi is running (low-RAM Windows 11 assistant)")
-        print(f"  Tap   {PTT_HOTKEY.upper():<12} -> Toggle {ACTIVE_SESSION_SECONDS}s Active Mode / barge-in")
-        print(f"  Wake word          -> {'Enabled' if self._wake_enabled else 'Disabled'}")
-        print(f"  Press {KILL_HOTKEY.upper():<12} -> Stop / cancel immediately")
-        print(f"  Notes folder      -> {NOTES_DIR}")
-        print("  Right-click pill or tray icon to Quit.")
-        print("=" * 48)
+        log.info("=" * 48)
+        log.info("[AUDIO] Mivi is running (low-RAM Windows 11 assistant)")
+        log.info("[FAST] Tap %s -> Toggle %ss Active Mode / barge-in", PTT_HOTKEY.upper(), ACTIVE_SESSION_SECONDS)
+        log.info("[AUDIO] Wake word -> %s", "Enabled" if self._wake_enabled else "Disabled")
+        log.info("[FAST] Press %s -> Stop / cancel immediately", KILL_HOTKEY.upper())
+        log.info("[TOOL] Notes folder -> %s", NOTES_DIR)
+        log.info("Right-click pill or tray icon to Quit.")
+        log.info("=" * 48)
 
     def _register_hotkeys(self) -> None:
         try:
@@ -142,7 +257,7 @@ class MiviController:
             keyboard.on_release_key(PTT_HOTKEY, self._on_ptt_up, suppress=False)
             keyboard.add_hotkey(KILL_HOTKEY, self._on_kill_hotkey, suppress=False)
         except Exception as exc:
-            print(f"[HOTKEY] Failed to register global hotkeys: {exc}")
+            log.error("[ERROR] Failed to register global hotkeys: %s", exc)
             self._pill.state_changed.emit("error", "", f"Hotkey error: {exc}")
             self._pill.collapse_requested.emit(4000)
 
@@ -156,10 +271,17 @@ class MiviController:
         self._barge_in.stop()
         if self._live is not None:
             self._live.stop()
+        if self._audio_manager is not None:
+            self._audio_manager.stop()
         self._wake.stop()
         self._clipboard.stop()
         self._battery.stop()
         reminders.stop()
+        try:
+            import chrome_bridge
+            chrome_bridge.stop_bridge()
+        except Exception:
+            pass
         cancel_all_timers()
         set_failover_callback(None)
         try:
@@ -261,16 +383,22 @@ class MiviController:
                     return
                 self._busy = True
             try:
-                self._wake.pause(wait=True)
                 self._pill.state_changed.emit("listening", "", "Calibrating mic (1s)...")
-                floor = calibrate_ambient_noise(AMBIENT_CALIBRATE_BUTTON_SECONDS)
+                if self._audio_manager is not None:
+                    floor = self._audio_manager.calibrate(AMBIENT_CALIBRATE_BUTTON_SECONDS)
+                else:
+                    self._wake.pause(wait=True)
+                    floor = calibrate_ambient_noise(AMBIENT_CALIBRATE_BUTTON_SECONDS)
                 self._pill.state_changed.emit("action", "", f"Mic calibrated (floor {floor:.3f})")
                 self._pill.collapse_requested.emit(2400)
             finally:
                 with self._lock:
                     self._busy = False
                     if self._wake_enabled and not self._live_active and not self._shutting_down:
-                        self._wake.resume()
+                        if self._audio_manager is not None:
+                            self._audio_manager.set_mode(AudioMode.IDLE_WAKE)
+                        else:
+                            self._wake.resume()
 
         threading.Thread(target=run, name="MiviCalibrateMic", daemon=True).start()
 
@@ -307,6 +435,7 @@ class MiviController:
         session = LiveModeSession(
             on_state=lambda st, usr, msg: self._pill.state_changed.emit(st, usr, msg),
             on_error=self._on_live_error,
+            audio_manager=self._audio_manager,
         )
         self._live = session
         if not session.start():
@@ -331,7 +460,10 @@ class MiviController:
         with self._lock:
             resume_wake = self._wake_enabled and not self._shutting_down
         if resume_wake:
-            self._wake.resume()
+            if self._audio_manager is not None:
+                self._audio_manager.set_mode(AudioMode.IDLE_WAKE)
+            else:
+                self._wake.resume()
 
     def _on_live_error(self, message: str) -> None:
         session = None
@@ -349,7 +481,10 @@ class MiviController:
         with self._lock:
             resume_wake = self._wake_enabled and not self._shutting_down
         if resume_wake:
-            self._wake.resume()
+            if self._audio_manager is not None:
+                self._audio_manager.set_mode(AudioMode.IDLE_WAKE)
+            else:
+                self._wake.resume()
 
     def _toggle_wake(self, enabled: bool) -> None:
         with self._lock:
@@ -357,12 +492,20 @@ class MiviController:
                 return
             self._wake_enabled = enabled
             if enabled:
-                self._wake.start()
-                if not self._busy:
-                    self._wake.resume()
+                if self._audio_manager is not None:
+                    self._audio_manager.ensure_wake_worker()
+                    if not self._busy and not self._live_active:
+                        self._audio_manager.set_mode(AudioMode.IDLE_WAKE)
+                else:
+                    self._wake.start()
+                    if not self._busy:
+                        self._wake.resume()
             else:
-                self._wake.pause()
-        print(f"[WAKE] {'Enabled' if enabled else 'Disabled'}")
+                if self._audio_manager is not None and self._audio_manager.mode == AudioMode.IDLE_WAKE:
+                    self._audio_manager.set_mode(AudioMode.PAUSED)
+                else:
+                    self._wake.pause()
+        log.info("[AUDIO] Wake word %s", "enabled" if enabled else "disabled")
 
     def _set_voice_engine(self, elevenlabs: bool) -> None:
         self._tts.use_elevenlabs = elevenlabs
@@ -374,7 +517,7 @@ class MiviController:
     def _quick_screenshot(self) -> None:
         def capture() -> None:
             ok, status = take_screenshot()
-            print(f"[SCREENSHOT] {status}")
+            log.info("[TOOL] screenshot -> %s", status)
             with self._lock:
                 if self._busy or self._shutting_down:
                     return
@@ -392,16 +535,25 @@ class MiviController:
         barge_started = False
         try:
             if allow_barge_in and BARGE_IN_ENABLED and not getattr(self._tts, "muted", False):
-                self._wake.pause(wait=True)
-                self._barge_in.start(
-                    cancel_event,
-                    lambda: self._trigger_barge_in(session_id, cancel_event),
-                )
+                if self._audio_manager is not None:
+                    self._audio_manager.set_mode(
+                        AudioMode.BARGE_IN,
+                        barge_cb=lambda: self._trigger_barge_in(session_id, cancel_event),
+                    )
+                else:
+                    self._wake.pause(wait=True)
+                    self._barge_in.start(
+                        cancel_event,
+                        lambda: self._trigger_barge_in(session_id, cancel_event),
+                    )
                 barge_started = True
             self._tts.speak(text, cancel_event=cancel_event)
         finally:
             if barge_started:
-                self._barge_in.stop()
+                if self._audio_manager is not None and self._audio_manager.mode == AudioMode.BARGE_IN:
+                    self._audio_manager.set_mode(AudioMode.PAUSED)
+                else:
+                    self._barge_in.stop()
             with self._lock:
                 if session_id == self._session_id:
                     self._is_speaking = False
@@ -420,7 +572,7 @@ class MiviController:
             ready = self._recording_ready = threading.Event()
             self._busy = True
         self._tts.stop()
-        print("[BARGE-IN] Interrupted speech; listening for new command.")
+        log.info("[AUDIO] Barge-in interrupted speech; listening for new command.")
         threading.Thread(
             target=self._begin_listening,
             args=(session_id, cancel_event, ready, None, True, True),
@@ -476,7 +628,9 @@ class MiviController:
         if speaking:
             self._trigger_barge_in(session_id, cancel_event)
             return
-        if self._recorder.is_recording is True and self._recorder.has_speech is True:
+        if (self._audio_manager is not None and self._audio_manager.is_capturing and self._audio_manager.has_speech) or (
+            self._recorder.is_recording is True and self._recorder.has_speech is True
+        ):
             self._finish_listening_and_process(session_id, cancel_event, ready)
             return
         if active:
@@ -484,11 +638,107 @@ class MiviController:
             return
         self._start_active_listen(reset_timer=True)
 
+    def _requires_pending_confirmation(
+        self, tool_name: str, tool_args: dict, turn_saw_untrusted: bool
+    ) -> tuple[bool, str]:
+        if tool_name in SENSITIVE_WRITE_TOOLS:
+            reason = "untrusted_content" if turn_saw_untrusted else "sensitive_action"
+            return True, reason
+        if tool_name == "windows_setting":
+            act = str(tool_args.get("action", "") or "").strip().lower()
+            if act in {"sleep", "restart", "shutdown"}:
+                return True, "power_action"
+        if tool_name in {"look_and_click", "uia_click"}:
+            if turn_saw_untrusted:
+                return True, "untrusted_content"
+            target = str(tool_args.get("target", "") or "")
+            try:
+                import uia_tools
+                if uia_tools.is_risky_target(target):
+                    return True, "risky_click"
+            except Exception:
+                pass
+        return False, ""
+
+    def _arm_pending_action(
+        self,
+        tool_name: str,
+        tool_args: dict,
+        reason: str,
+        transcript: str,
+        session_id: int,
+        cancel_event: threading.Event,
+    ) -> None:
+        resolved = dict(tool_args or {})
+        if tool_name == "wa_send_confirmed_message":
+            if not str(resolved.get("contact_or_group") or "").strip() or not str(resolved.get("text") or "").strip():
+                try:
+                    import whatsapp_tools
+                    draft = whatsapp_tools.get_last_draft()
+                except Exception:
+                    draft = None
+                if draft:
+                    resolved.setdefault("contact_or_group", draft.get("contact", ""))
+                    if not resolved.get("contact_or_group"):
+                        resolved["contact_or_group"] = draft.get("contact", "")
+                    if not resolved.get("text"):
+                        resolved["text"] = draft.get("text", "")
+        summary = build_action_summary(tool_name, resolved)
+        self._pending.set(tool_name, resolved, summary, reason=reason, expiry_seconds=15.0)
+        prompt = f"Confirm: {summary}? Say yes or click confirm."
+        self._pill.emotion_requested.emit("scared", 2000)
+        self._pill.pending_confirm_requested.emit(f"Confirm: {summary}?", 15000)
+        self._speak_with_barge_in(prompt, session_id, cancel_event, allow_barge_in=True)
+        self._memory.add_turn(transcript, prompt, tool_summary=f"Pending confirmation: {summary}", domain=TOOL_TO_DOMAIN.get(tool_name, ""))
+
+    def _execute_pending_action(self, pending) -> None:
+        self._pill.pending_confirm_cleared.emit()
+        with self._lock:
+            self._session_id += 1
+            session_id = self._session_id
+            cancel_event = self._active_cancel = threading.Event()
+        args = dict(pending.args)
+        args["confirmed"] = True
+        ok, status = execute_action(
+            pending.tool,
+            args,
+            cancel_event=cancel_event,
+            request_quit=self._pill.quit_requested.emit,
+            confirm_action=lambda *_: True,
+            request_timer=self._timer_fired,
+            transform_text=self._rewrite_text,
+            assist_text=self._assist_text,
+        )
+        log.info("[TOOL] Confirmed pending '%s' -> %s", pending.tool, "OK" if ok else "FAIL")
+        self._pill.emotion_requested.emit("rewarding" if ok else "confused", 1800)
+        self._pill.state_changed.emit("speaking" if ok else "error", "", status)
+        self._memory.add_turn("yes", status, tool_summary=status, domain=TOOL_TO_DOMAIN.get(pending.tool, ""))
+        self._speak_with_barge_in(status[:220], session_id, cancel_event, allow_barge_in=True)
+        if not self._is_stale(session_id, cancel_event):
+            self._pill.collapse_requested.emit(3000)
+
+    def _handle_confirm_button(self) -> None:
+        pending = self._pending.pop_if_valid()
+        if pending is None:
+            return
+        threading.Thread(target=self._execute_pending_action, args=(pending,), daemon=True).start()
+
+    def _handle_cancel_button(self) -> None:
+        pending = self._pending.clear("user clicked cancel")
+        if pending is None:
+            return
+        self._pill.state_changed.emit("action", "", "Cancelled.")
+        self._memory.add_turn("cancel", "Cancelled.", domain=TOOL_TO_DOMAIN.get(pending.tool, ""))
+        self._pill.collapse_requested.emit(1500)
+
     def end_active_session(self, mood: str = "sleepy", duration_ms: int = 2400) -> None:
-        """Exit Active Mode back to standby without touching PC power state."""
+        """Exit Active Mode back to standby, clearing short-term memory and pending actions."""
         with self._lock:
             self._active_mode = False
             self._active_deadline = 0.0
+        self._memory.clear()
+        self._pending.clear("session ended")
+        self._pill.pending_confirm_cleared.emit()
         if mood:
             self._pill.emotion_requested.emit(mood, duration_ms)
 
@@ -564,7 +814,10 @@ class MiviController:
                     self._active_deadline = 0.0
                     timed_out_active = True
             if not listen_journal and not continue_active and self._wake_enabled and not self._live_active:
-                self._wake.resume()
+                if self._audio_manager is not None:
+                    self._audio_manager.set_mode(AudioMode.IDLE_WAKE)
+                else:
+                    self._wake.resume()
         if timed_out_active:
             self._pill.emotion_requested.emit("sleepy", 2400)
         if listen_journal:
@@ -619,8 +872,13 @@ class MiviController:
         if live_session is not None:
             live_session.stop()
             self._pill.live_status_changed.emit(False)
+        if self._audio_manager is not None:
+            self._audio_manager.set_mode(AudioMode.PAUSED)
+        self._memory.clear()
+        self._pending.clear("stop_all")
+        self._pill.pending_confirm_cleared.emit()
         self._tts.stop()
-        print("[MIVI] Stopped by kill hotkey / user.")
+        log.info("[FAST] Stopped by kill hotkey / user.")
         self._pill.state_changed.emit("action", "", "Stopped")
         self._pill.collapse_requested.emit(1200)
         self._finish_session(session_id)
@@ -638,13 +896,19 @@ class MiviController:
             with self._audio_lock:
                 if self._is_stale(session_id, cancel_event):
                     return
-                self._barge_in.stop()
-                self._wake.pause(wait=True)
                 self._tts.stop()
-                self._recorder.cancel()
-                self._recorder.start(preroll=preroll, active_wait=active_wait)
-                if self._is_stale(session_id, cancel_event):
+                if self._audio_manager is not None:
+                    self._audio_manager.set_mode(AudioMode.CAPTURING, active_wait=active_wait)
+                else:
+                    self._barge_in.stop()
+                    self._wake.pause(wait=True)
                     self._recorder.cancel()
+                    self._recorder.start(preroll=preroll, active_wait=active_wait)
+                if self._is_stale(session_id, cancel_event):
+                    if self._audio_manager is not None:
+                        self._audio_manager.set_mode(AudioMode.PAUSED)
+                    else:
+                        self._recorder.cancel()
                     return
                 self._pill.state_changed.emit("listening", "", "Listening...")
                 if tap:
@@ -656,7 +920,7 @@ class MiviController:
         except Exception as exc:
             if self._is_stale(session_id, cancel_event):
                 return
-            print(f"[AUDIO] Mic start error: {exc}")
+            log.error("[AUDIO] Mic start error: %s", exc)
             self._pill.state_changed.emit("error", "", f"Mic error: {exc}")
             self._pill.collapse_requested.emit(3000)
             with self._lock:
@@ -681,7 +945,10 @@ class MiviController:
                 remaining = self._active_deadline - time.monotonic()
             if remaining <= 0:
                 if not self._is_stale(session_id, cancel_event):
-                    self._recorder.cancel()
+                    if self._audio_manager is not None:
+                        self._audio_manager.set_mode(AudioMode.PAUSED)
+                    else:
+                        self._recorder.cancel()
                     with self._lock:
                         if session_id == self._session_id:
                             self._active_mode = False
@@ -691,12 +958,16 @@ class MiviController:
                     self._finish_session(session_id)
                 return
             start_timeout = remaining
-        if self._recorder.wait_for_silence(cancel_event, start_timeout=start_timeout) and not self._is_stale(
+        waiter = self._audio_manager if self._audio_manager is not None else self._recorder
+        if waiter.wait_for_silence(cancel_event, start_timeout=start_timeout) and not self._is_stale(
             session_id, cancel_event
         ):
             self._finish_listening_and_process(session_id, cancel_event, ready)
         elif not self._is_stale(session_id, cancel_event):
-            self._recorder.cancel()
+            if self._audio_manager is not None:
+                self._audio_manager.set_mode(AudioMode.PAUSED)
+            else:
+                self._recorder.cancel()
             timed_out = False
             with self._lock:
                 if active_wait and session_id == self._session_id:
@@ -716,7 +987,11 @@ class MiviController:
             with self._audio_lock:
                 if self._is_stale(session_id, cancel_event):
                     return
-                wav_bytes = self._recorder.stop()
+                wav_bytes = (
+                    self._audio_manager.stop_capture()
+                    if self._audio_manager is not None
+                    else self._recorder.stop()
+                )
             self._process_audio(wav_bytes, session_id, cancel_event)
         finally:
             self._finish_session(session_id)
@@ -745,7 +1020,7 @@ class MiviController:
         except Exception as exc:
             if self._is_stale(session_id, cancel_event):
                 return
-            print(f"[STT] Error: {exc}")
+            log.error("[ERROR] STT error: %s", exc)
             self._pill.state_changed.emit("error", "", str(exc))
             self._pill.collapse_requested.emit(3200)
             return
@@ -759,24 +1034,147 @@ class MiviController:
             self._pill.collapse_requested.emit(1500)
             return
 
-        print("[STT] Command received.")
+        self._process_text_command(
+            transcript,
+            session_id=session_id,
+            cancel_event=cancel_event,
+            journal_capture=journal_capture,
+            from_text=False,
+            restore_hwnd=0,
+        )
+
+    def _on_text_command(self, text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        last_win = get_active_window_context()
+        restore_hwnd = int(last_win.get("hwnd") or 0)
+        with self._lock:
+            if self._shutting_down or self._live_active:
+                return
+            self._active_cancel.set()
+            self._session_id += 1
+            session_id = self._session_id
+            cancel_event = self._active_cancel = threading.Event()
+            self._busy = True
+
+        def run() -> None:
+            try:
+                self._process_text_command(
+                    cleaned,
+                    session_id=session_id,
+                    cancel_event=cancel_event,
+                    journal_capture=False,
+                    from_text=True,
+                    restore_hwnd=restore_hwnd,
+                )
+            finally:
+                self._finish_session(session_id)
+
+        threading.Thread(target=run, name="MiviTextCmd", daemon=True).start()
+
+    def reload_config_and_macros(self) -> None:
+        """Hot-reload config.yaml, macros.yaml, LLM/vision providers, and plugin hooks."""
+        try:
+            _cfg.reload_config()
+            _macros.load_macros(force=True)
+            rebuild_providers()
+            try:
+                import vision_tools
+                vision_tools.rebuild_vision_providers()
+            except Exception as exc:
+                log.warning("[ERROR] Vision provider reload skipped: %s", exc)
+            self._tts.use_elevenlabs = _cfg.USE_ELEVENLABS
+            self._pill.set_voice_engine(_cfg.USE_ELEVENLABS)
+            if _cfg.is_plugin_enabled("personal"):
+                reminders.start(self._reminder_fired)
+            else:
+                reminders.stop()
+            try:
+                import chrome_bridge
+                if _cfg.is_plugin_enabled("browser"):
+                    chrome_bridge.start_bridge(_cfg.BROWSER_BRIDGE_PORT)
+                else:
+                    chrome_bridge.stop_bridge()
+            except Exception as exc:
+                log.warning("[ERROR] Chrome bridge reload skipped: %s", exc)
+            msg = "Config & macros reloaded."
+            log.info("[FAST] %s", msg)
+            self._pill.emotion_requested.emit("rewarding", 1000)
+            self._pill.state_changed.emit("action", "", msg)
+            self._pill.collapse_requested.emit(2200)
+        except Exception as exc:
+            log.error("[ERROR] Reload failed: %s", exc)
+            self._pill.state_changed.emit("error", "", f"Reload failed: {exc}")
+            self._pill.collapse_requested.emit(3200)
+
+    def _process_text_command(
+        self,
+        transcript: str,
+        session_id: int,
+        cancel_event: threading.Event,
+        journal_capture: bool = False,
+        from_text: bool = False,
+        restore_hwnd: int = 0,
+    ) -> None:
+        if self._is_stale(session_id, cancel_event):
+            return
+
+        skip_tts = from_text and bool(_cfg.SILENT_TEXT_REPLIES)
+        log.info("[AUDIO] %s command received.", "Text" if from_text else "Voice")
         self._pill.state_changed.emit("thinking", transcript, "Thinking...")
 
-        # 2. Route through multi-provider LLM failover
+        # 1b. Handle active PendingAction confirmation state machine before routing.
+        active_pending = self._pending.get()
+        if active_pending is not None:
+            decision = classify_confirmation_reply(transcript)
+            if decision == "confirm":
+                confirmed_action = self._pending.pop_if_valid()
+                if confirmed_action is not None:
+                    self._execute_pending_action(confirmed_action)
+                    return
+            elif decision == "cancel":
+                self._pending.clear("user cancelled by voice")
+                self._pill.pending_confirm_cleared.emit()
+                self._pill.state_changed.emit("speaking", transcript, "Cancelled.")
+                self._memory.add_turn(transcript, "Cancelled.", domain=TOOL_TO_DOMAIN.get(active_pending.tool, ""))
+                if not skip_tts:
+                    self._speak_with_barge_in("Cancelled.", session_id, cancel_event, allow_barge_in=False)
+                if not self._is_stale(session_id, cancel_event):
+                    self._pill.collapse_requested.emit(1500)
+                return
+            else:
+                # Unrelated command: discard pending confirmation and proceed normally.
+                self._pending.clear("superseded by new command")
+                self._pill.pending_confirm_cleared.emit()
+
+        # 2. Route through fast lane, then domain-filtered multi-provider LLM failover
         with self._lock:
             provider = self._provider
-        plan = ({"reply": "Journal entry saved.", "actions": [
+        active_window = get_active_window_context()
+        fast_plan = ({"reply": "Journal entry saved.", "actions": [
             {"tool": "log_journal", "args": {"text": transcript}}]}
             if journal_capture else route_fast(transcript))
-        if plan is None:
-            plan = route_command(transcript, cancel_event=cancel_event, provider=provider)
+        if fast_plan is not None:
+            log.info("[FAST] Matched local route.")
+            plan = fast_plan
+        else:
+            plan = route_command(
+                transcript,
+                cancel_event=cancel_event,
+                provider=provider,
+                active_window=active_window,
+                history=self._memory.format_for_llm(),
+                last_domain=self._memory.last_domain,
+            )
         if self._is_stale(session_id, cancel_event):
             return
         if plan.get("sleep") or any(a.get("tool") == "standby" for a in (plan.get("actions") or [])):
             self.end_active_session("sleepy", 2400)
             sleep_reply = (plan.get("reply") or "Going back to sleep.").strip()
             self._pill.state_changed.emit("speaking", transcript, sleep_reply)
-            self._speak_with_barge_in(sleep_reply, session_id, cancel_event, allow_barge_in=False)
+            if not skip_tts:
+                self._speak_with_barge_in(sleep_reply, session_id, cancel_event, allow_barge_in=False)
             if not self._is_stale(session_id, cancel_event):
                 self._pill.collapse_requested.emit(1500)
             return
@@ -785,7 +1183,8 @@ class MiviController:
                 self._journal_pending = "armed"
             prompt = plan["reply"]
             self._pill.state_changed.emit("speaking", transcript, prompt)
-            self._speak_with_barge_in(prompt, session_id, cancel_event, allow_barge_in=False)
+            if not skip_tts:
+                self._speak_with_barge_in(prompt, session_id, cancel_event, allow_barge_in=False)
             return
 
         reply = (plan.get("reply") or "").strip() or "Done."
@@ -794,34 +1193,65 @@ class MiviController:
         if mood and mood != "neutral":
             self._pill.emotion_requested.emit(mood, 1800)
 
-        # 3. Execute requested actions sequentially
+        # 3. Execute requested actions sequentially with untrusted-content & PendingAction tracking
         last_status = ""
+        last_domain = ""
         displayed = []
         failures: list[str] = []
+        turn_saw_untrusted = False
         for idx, action in enumerate(actions):
             if self._is_stale(session_id, cancel_event):
                 return
 
             tool_name = str(action.get("tool") or "")
             tool_args = action.get("args") or {}
-            ok, status = execute_action(tool_name, tool_args, cancel_event=cancel_event,
-                                        request_quit=self._pill.quit_requested.emit,
-                                        confirm_action=self._confirm_action,
-                                        request_timer=self._timer_fired,
-                                        transform_text=self._rewrite_text,
-                                        assist_text=self._assist_text,
-                                        display_text=displayed.append)
+            last_domain = TOOL_TO_DOMAIN.get(tool_name, last_domain)
+            needs_confirm, confirm_reason = self._requires_pending_confirmation(
+                tool_name, tool_args, turn_saw_untrusted
+            )
+            if needs_confirm:
+                self._arm_pending_action(
+                    tool_name, tool_args, confirm_reason, transcript, session_id, cancel_event
+                )
+                return
+
+            # Critical focus handoff: restore last non-Mivi window before typed active-window tools.
+            if from_text and restore_hwnd and tool_name in _ACTIVE_WINDOW_TOOLS:
+                try:
+                    _unlock_and_focus_hwnd(restore_hwnd)
+                    time.sleep(0.12)
+                except Exception as exc:
+                    log.warning("[ERROR] Focus handoff failed before '%s': %s", tool_name, exc)
+
+            extra_kw = {"untrusted_context": True} if turn_saw_untrusted else {}
+            action_result = execute_action(
+                tool_name,
+                tool_args,
+                cancel_event=cancel_event,
+                request_quit=self._pill.quit_requested.emit,
+                confirm_action=self._confirm_action,
+                request_timer=self._timer_fired,
+                transform_text=self._rewrite_text,
+                assist_text=self._assist_text,
+                display_text=displayed.append,
+                **extra_kw,
+            )
+            ok, status = action_result
+            if tool_name in UNTRUSTED_TOOLS or getattr(action_result, "untrusted", False):
+                turn_saw_untrusted = True
+                log.info("[TOOL] Marked turn untrusted after '%s'", tool_name)
             if tool_name == "quit_assistant" and ok:
                 return
             if tool_name in {
                 "read_list", "wa_read_messages", "wa_draft_message",
                 "describe_screen", "read_and_summarize_file",
                 "gmail_list_unread", "gmail_read", "cal_list_events",
-                "listen_system_audio",
+                "listen_system_audio", "list_macros",
+                "get_page_summary_text", "uia_list_elements",
             } and ok:
                 displayed.append(status)
             last_status = status
-            print(f"[TOOL] {tool_name} -> {'OK' if ok else 'FAIL'}")
+            log.info("[TOOL] %s -> %s", tool_name, "OK" if ok else "FAIL")
 
             if self._is_stale(session_id, cancel_event):
                 return
@@ -870,7 +1300,7 @@ class MiviController:
                                               "git_quick_commit", "paste_from_history", "insert_snippet",
                                               "transform_selected_text", "set_volume", "toggle_mute",
                                               "media_key", "set_brightness", "set_timer",
-                                              "open_latest_file",
+                                              "open_latest_file", "run_macro", "list_macros",
                                               "open_app", "switch_app", "focus_window", "open_via_start_search",
                                               "window_action", "open_folder", "arrange_windows",
                                               "task_view", "snap_layout", "virtual_desktop",
@@ -880,6 +1310,8 @@ class MiviController:
                                               "windows_setting",
                                               "describe_screen", "look_and_click", "drag_and_drop",
                                               "fill_form_visually", "switch_app_chat",
+                                              "uia_list_elements", "uia_find_element", "uia_click", "uia_fill_field",
+                                              "click_dom_target", "get_page_summary_text",
                                               "read_and_summarize_file", "trash_file", "empty_recycle_bin",
                                               "gmail_list_unread", "gmail_read", "gmail_draft", "gmail_send",
                                               "cal_list_events", "cal_add_event", "telegram_send", "slack_send",
@@ -894,8 +1326,16 @@ class MiviController:
         else:
             self._pill.state_changed.emit(pill_state, transcript, spoken_reply)
 
-        # 4. Speak reply using the configured voice provider (with barge-in support)
-        self._speak_with_barge_in(spoken_reply, session_id, cancel_event, allow_barge_in=True)
+        # 4. Record short-term memory & speak reply (skip TTS for typed cmds when silent_text_replies=true)
+        self._memory.add_turn(
+            transcript,
+            spoken_reply,
+            tool_summary=last_status,
+            untrusted=turn_saw_untrusted,
+            domain=last_domain,
+        )
+        if not skip_tts:
+            self._speak_with_barge_in(spoken_reply, session_id, cancel_event, allow_barge_in=True)
 
         if self._is_stale(session_id, cancel_event):
             return
@@ -917,25 +1357,33 @@ class MiviController:
 
 
 def main() -> int:
-    app = QApplication(sys.argv)
-    app.setApplicationName("Mivi")
-    app.setQuitOnLastWindowClosed(False)
+    mutex = acquire_single_instance_mutex()
+    if mutex is None:
+        log.info("[ERROR] Mivi is already running; exiting duplicate instance.")
+        return 0
 
-    controller = MiviController(app)
-    controller.start()
+    try:
+        app = QApplication(sys.argv)
+        app.setApplicationName("Mivi")
+        app.setQuitOnLastWindowClosed(False)
 
-    # Keep Ctrl+C responsive in Windows console while Qt event loop runs
-    def _handle_sigint(signum, frame) -> None:
-        del signum, frame
-        controller.shutdown()
+        controller = MiviController(app)
+        controller.start()
 
-    signal.signal(signal.SIGINT, _handle_sigint)
-    sig_timer = QTimer()
-    sig_timer.setInterval(250)
-    sig_timer.timeout.connect(lambda: None)
-    sig_timer.start()
+        # Keep Ctrl+C responsive in Windows console while Qt event loop runs
+        def _handle_sigint(signum, frame) -> None:
+            del signum, frame
+            controller.shutdown()
 
-    return app.exec()
+        signal.signal(signal.SIGINT, _handle_sigint)
+        sig_timer = QTimer()
+        sig_timer.setInterval(250)
+        sig_timer.timeout.connect(lambda: None)
+        sig_timer.start()
+
+        return app.exec()
+    finally:
+        release_single_instance_mutex(mutex)
 
 
 if __name__ == "__main__":

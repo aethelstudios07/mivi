@@ -1,0 +1,246 @@
+"""Lightweight local WebSocket RPC server for the Mivi Chrome Extension Bridge.
+
+Binds strictly to 127.0.0.1:<browser.bridge_port> (default 17373) and accepts
+connections only from chrome-extension:// origins (or originless local clients).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import threading
+import uuid
+from typing import Any
+
+import config as _cfg
+from logger_setup import get_logger
+
+log = get_logger("chrome_bridge")
+
+_ALLOWED_ORIGINS = [None, re.compile(r"^chrome-extension://[a-z]{16,40}$")]
+
+
+class ChromeBridgeServer:
+    """Thread-safe background asyncio WebSocket server talking to chrome_extension/."""
+
+    def __init__(self, host: str = "127.0.0.1", port: int | None = None) -> None:
+        self._host = host
+        self._port = int(port if port is not None else _cfg.BROWSER_BRIDGE_PORT)
+        self._thread: threading.Thread | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stop_event: asyncio.Event | None = None
+        self._started = threading.Event()
+        self._client = None
+        self._pending: dict[str, asyncio.Future[Any]] = {}
+        self._lock = threading.Lock()
+        self._last_error = ""
+
+    @property
+    def host(self) -> str:
+        return self._host
+
+    @property
+    def port(self) -> int:
+        return self._port
+
+    @property
+    def last_error(self) -> str:
+        return self._last_error
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def is_connected(self) -> bool:
+        with self._lock:
+            client = self._client
+        return client is not None
+
+    def start(self, port: int | None = None) -> bool:
+        if self.is_running():
+            return True
+        if port is not None:
+            self._port = int(port)
+        else:
+            self._port = int(_cfg.BROWSER_BRIDGE_PORT)
+        self._started.clear()
+        self._last_error = ""
+        self._thread = threading.Thread(
+            target=self._thread_main,
+            name="MiviChromeBridge",
+            daemon=True,
+        )
+        self._thread.start()
+        self._started.wait(timeout=2.5)
+        return self.is_running() and not self._last_error
+
+    def stop(self) -> None:
+        loop = self._loop
+        stop_ev = self._stop_event
+        if loop is not None and stop_ev is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(stop_ev.set)
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.5)
+        with self._lock:
+            self._client = None
+            self._pending.clear()
+        self._thread = None
+
+    def _thread_main(self) -> None:
+        try:
+            asyncio.run(self._serve())
+        except Exception as exc:
+            self._last_error = str(exc)
+            log.warning("[ERROR] Chrome bridge stopped: %s", exc)
+            self._started.set()
+
+    async def _serve(self) -> None:
+        from websockets.asyncio.server import serve
+
+        self._loop = asyncio.get_running_loop()
+        self._stop_event = asyncio.Event()
+        try:
+            async with serve(
+                self._handle_client,
+                self._host,
+                self._port,
+                origins=_ALLOWED_ORIGINS,
+                max_size=2_000_000,
+                ping_interval=20,
+                ping_timeout=20,
+            ):
+                log.info("[TOOL] Chrome bridge listening on ws://%s:%d", self._host, self._port)
+                self._started.set()
+                await self._stop_event.wait()
+        except OSError as exc:
+            self._last_error = str(exc)
+            log.warning("[ERROR] Chrome bridge port %d unavailable: %s", self._port, exc)
+            self._started.set()
+
+    async def _handle_client(self, ws) -> None:
+        with self._lock:
+            self._client = ws
+        log.info("[TOOL] Chrome extension connected.")
+        try:
+            async for raw in ws:
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                req_id = msg.get("id")
+                if req_id is None:
+                    continue
+                with self._lock:
+                    fut = self._pending.pop(str(req_id), None)
+                if fut is not None and not fut.done():
+                    if msg.get("ok"):
+                        fut.set_result(msg.get("result"))
+                    else:
+                        fut.set_exception(RuntimeError(str(msg.get("error") or "Bridge error")))
+        finally:
+            with self._lock:
+                if self._client is ws:
+                    self._client = None
+                for req_id, fut in list(self._pending.items()):
+                    if not fut.done():
+                        fut.set_exception(RuntimeError("Chrome extension disconnected."))
+                    self._pending.pop(req_id, None)
+            log.info("[TOOL] Chrome extension disconnected.")
+
+    async def _send_rpc(self, method: str, params: dict[str, Any], timeout: float) -> Any:
+        with self._lock:
+            ws = self._client
+        if ws is None:
+            raise RuntimeError("Chrome extension bridge is not connected.")
+        req_id = uuid.uuid4().hex
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Any] = loop.create_future()
+        with self._lock:
+            self._pending[req_id] = fut
+        try:
+            await ws.send(json.dumps({"id": req_id, "method": method, "params": params}))
+            return await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            with self._lock:
+                self._pending.pop(req_id, None)
+
+    def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        timeout: float = 3.0,
+    ) -> tuple[bool, Any]:
+        """Synchronously invoke a JSON-RPC method on the connected Chrome extension."""
+        loop = self._loop
+        if not self.is_connected() or loop is None or loop.is_closed():
+            return False, "Chrome extension bridge is not connected."
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                self._send_rpc(method, params or {}, timeout),
+                loop,
+            )
+            result = future.result(timeout=timeout + 0.5)
+            return True, result
+        except Exception as exc:
+            return False, str(exc) or type(exc).__name__
+
+
+_bridge_instance = ChromeBridgeServer()
+
+
+def get_bridge() -> ChromeBridgeServer:
+    return _bridge_instance
+
+
+def start_bridge(port: int | None = None) -> bool:
+    return _bridge_instance.start(port=port)
+
+
+def stop_bridge() -> None:
+    _bridge_instance.stop()
+
+
+def is_connected() -> bool:
+    return _bridge_instance.is_connected()
+
+
+def list_tabs(timeout: float = 2.5) -> tuple[bool, Any]:
+    return _bridge_instance.call("list_tabs", {}, timeout=timeout)
+
+
+def switch_tab(target_or_id: str | int, timeout: float = 2.5) -> tuple[bool, Any]:
+    params = {"id": target_or_id} if isinstance(target_or_id, int) else {"target": str(target_or_id)}
+    return _bridge_instance.call("switch_tab", params, timeout=timeout)
+
+
+def close_tab(target_or_id: str | int, timeout: float = 2.5) -> tuple[bool, Any]:
+    params = {"id": target_or_id} if isinstance(target_or_id, int) else {"target": str(target_or_id)}
+    return _bridge_instance.call("close_tab", params, timeout=timeout)
+
+
+def new_tab(url: str = "", timeout: float = 2.5) -> tuple[bool, Any]:
+    return _bridge_instance.call("new_tab", {"url": str(url or "")}, timeout=timeout)
+
+
+def click_dom_target(
+    target: str | None = None,
+    index: int | None = None,
+    timeout: float = 3.0,
+) -> tuple[bool, Any]:
+    params: dict[str, Any] = {}
+    if target is not None:
+        params["target"] = str(target)
+    if index is not None:
+        params["index"] = int(index)
+    return _bridge_instance.call("click_dom_target", params, timeout=timeout)
+
+
+def get_page_summary_text(max_chars: int = 4000, timeout: float = 3.5) -> tuple[bool, Any]:
+    return _bridge_instance.call(
+        "get_page_summary_text",
+        {"max_chars": int(max_chars)},
+        timeout=timeout,
+    )

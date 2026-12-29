@@ -242,6 +242,7 @@ class ChromeQuickSettingsAndVerifyTests(unittest.TestCase):
         popen.assert_not_called()
 
         with patch.object(chrome_control, "CHROME_DEBUG_ENABLED", True), \
+             patch.object(config, "USE_SEPARATE_CDP_PROFILE", True), \
              patch.object(chrome_control, "is_debug_port_open", side_effect=[False, True]), \
              patch.object(chrome_control, "find_chrome_exe", return_value=__file__), \
              patch.object(chrome_control.subprocess, "Popen") as popen, \

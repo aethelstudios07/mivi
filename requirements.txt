@@ -4,6 +4,7 @@ soundfile
 numpy
 requests
 python-dotenv
+pyyaml
 keyboard
 pyautogui
 pyperclip
@@ -32,3 +33,7 @@ google-api-python-client
 google-auth-oauthlib
 google-auth-httplib2
 pyaudiowpatch; sys_platform == "win32"
+uiautomation; sys_platform == "win32"
+websockets
+# Optional offline STT fallback (CPU int8, no PyTorch required):
+# faster-whisper
