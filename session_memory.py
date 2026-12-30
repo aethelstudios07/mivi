@@ -26,7 +26,9 @@ class TurnRecord:
     domain: str = ""
 
     def render(self) -> str:
-        parts = [f"User: {self.user}", f"Mivi: {self.reply}"]
+        safe_user = re.sub(r"</?\s*untrusted_data\s*>", "[untrusted_data]", self.user, flags=re.IGNORECASE)
+        reply_text = _wrap_untrusted(self.reply) if self.untrusted else self.reply
+        parts = [f"User: {safe_user}", f"Mivi: {reply_text}"]
         if self.tool_summary:
             summary = (
                 _wrap_untrusted(self.tool_summary) if self.untrusted else self.tool_summary

@@ -563,7 +563,9 @@ def route_command(
     if isinstance(active_window, dict) and (active_window.get("process") or active_window.get("title")):
         proc = str(active_window.get("process") or "unknown").strip()
         title = str(active_window.get("title") or "").strip()[:140]
-        context_parts.append(f"[ACTIVE_WINDOW] Process: {proc} | Title: {title}")
+        context_parts.append(
+            f"[ACTIVE_WINDOW] Process: {proc}\nTitle:\n{wrap_untrusted_data(title)}"
+        )
     if history and history.strip():
         context_parts.append(f"[RECENT_CONVERSATION]\n{history.strip()}")
     if untrusted_text:
