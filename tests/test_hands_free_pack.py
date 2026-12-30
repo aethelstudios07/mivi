@@ -145,5 +145,123 @@ class VoiceStopTests(unittest.TestCase):
         stop_all.assert_called_once()
 
 
+class ShowNumbersOverlayTests(unittest.TestCase):
+    def test_physical_to_logical_mapping_across_mixed_dpi_monitors(self) -> None:
+        import number_overlay
+
+        monitors = [
+            {"phys_rect": (0, 0, 2880, 1800), "log_origin": (0.0, 0.0), "dpr": 1.5},
+            {"phys_rect": (2880, 0, 4800, 1080), "log_origin": (1920.0, 0.0), "dpr": 1.0},
+        ]
+        # Primary 150% laptop screen: physical (300, 150) -> logical (200, 100).
+        self.assertEqual(
+            number_overlay.physical_to_logical_point(300, 150, monitors),
+            (200.0, 100.0),
+        )
+        # Secondary 100% external monitor: physical (3080, 200) -> logical (2120, 200).
+        self.assertEqual(
+            number_overlay.physical_to_logical_point(3080, 200, monitors),
+            (2120.0, 200.0),
+        )
+
+    def test_uia_walk_respects_timeout_and_limit(self) -> None:
+        import uia_tools
+
+        class _SlowNode:
+            def __init__(self, idx: int) -> None:
+                self.ControlTypeName = "ButtonControl"
+                self.IsOffscreen = False
+                self.Name = f"Btn {idx}"
+                self.AutomationId = f"btn_{idx}"
+                self.BoundingRectangle = Mock(left=10, top=10, right=80, bottom=40)
+
+            def GetChildren(self):
+                import time as _t
+                _t.sleep(0.03)
+                return [_SlowNode(1), _SlowNode(2)]
+
+        fake_auto = Mock()
+        fake_auto.ControlFromHandle.return_value = _SlowNode(0)
+        cm = Mock()
+        cm.__enter__ = Mock(return_value=None)
+        cm.__exit__ = Mock(return_value=False)
+        fake_auto.UIAutomationInitializerInThread.return_value = cm
+
+        with patch("os.name", "nt"), patch.dict(sys.modules, {"uiautomation": fake_auto}):
+            items = uia_tools.uia_list_elements(max_depth=5, limit=40, hwnd=1234, timeout_seconds=0.06)
+        self.assertLess(len(items), 40)
+
+    def test_overlay_uses_signals_and_click_number_enforces_safety_gate(self) -> None:
+        import number_overlay
+
+        ctrl = _make_controller()
+        number_overlay._set_overlay_state(False)
+        fake_items = [
+            {"name": "Delete project", "automation_id": "del", "control_type": "ButtonControl", "rect": [10, 10, 90, 40]},
+            {"name": "Save draft", "automation_id": "save", "control_type": "ButtonControl", "rect": [100, 10, 180, 40]},
+        ]
+        # Verify request_show updates thread-safe state and emits signal (never touches QWidget directly).
+        emitted: list[tuple[int, object]] = []
+        ctrl._number_overlay.show_requested.disconnect()
+        ctrl._number_overlay.show_requested.connect(lambda hwnd, entries: emitted.append((hwnd, entries)))
+        with patch.dict(config.FEATURES, {"show_numbers": True}), \
+             patch("uia_tools.uia_list_elements", return_value=fake_items), \
+             patch.object(number_overlay, "_query_qt_monitors", return_value=[
+                 {"phys_rect": (0, 0, 1920, 1080), "log_origin": (0.0, 0.0), "dpr": 1.0}
+             ]):
+            ctrl._handle_number_overlay_command(
+                "show_numbers", {}, transcript="show numbers",
+                session_id=ctrl._session_id, cancel_event=ctrl._active_cancel,
+                active_window={"hwnd": 42, "process": "chrome.exe", "title": "App"},
+                turn_saw_untrusted=False, from_text=True,
+            )
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0][0], 42)
+        self.assertTrue(number_overlay.is_overlay_visible())
+
+        # Risky badge ("Delete project") MUST arm PendingAction and NOT click!
+        with patch.dict(config.FEATURES, {"show_numbers": True}), \
+             patch("uia_tools._click_rect_center") as click_mock, \
+             patch.object(ctrl, "_arm_pending_action") as arm_mock:
+            ctrl._handle_number_overlay_command(
+                "click_number", {"index": 1}, transcript="click 1",
+                session_id=ctrl._session_id, cancel_event=ctrl._active_cancel,
+                active_window={"hwnd": 42, "process": "chrome.exe", "title": "App"},
+                turn_saw_untrusted=False, from_text=True,
+            )
+        click_mock.assert_not_called()
+        arm_mock.assert_called_once()
+        self.assertEqual(arm_mock.call_args.args[0], "uia_click")
+        self.assertFalse(number_overlay.is_overlay_visible())
+
+        # Safe badge ("Save draft") clicks directly and hides overlay.
+        number_overlay._set_overlay_state(True, hwnd=42, entries=[
+            {"index": 2, "name": "Save draft", "automation_id": "save", "control_type": "ButtonControl", "rect": [100, 10, 180, 40]}
+        ])
+        with patch.dict(config.FEATURES, {"show_numbers": True}), \
+             patch("uia_tools._click_rect_center") as click_mock:
+            ctrl._handle_number_overlay_command(
+                "click_number", {"index": 2}, transcript="click 2",
+                session_id=ctrl._session_id, cancel_event=ctrl._active_cancel,
+                active_window={"hwnd": 42, "process": "chrome.exe", "title": "App"},
+                turn_saw_untrusted=False, from_text=True,
+            )
+        click_mock.assert_called_once_with([100, 10, 180, 40])
+        self.assertFalse(number_overlay.is_overlay_visible())
+
+    def test_main_wires_show_numbers_off_does_not_invoke_overlay(self) -> None:
+        ctrl = _make_controller()
+        with patch.dict(config.FEATURES, {"show_numbers": False}), \
+             patch.object(ctrl, "_handle_number_overlay_command") as handler, \
+             patch.object(main, "route_command", return_value={"reply": "Nope", "actions": []}):
+            ctrl._process_text_command(
+                "show numbers",
+                session_id=ctrl._session_id,
+                cancel_event=ctrl._active_cancel,
+                from_text=True,
+            )
+        handler.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

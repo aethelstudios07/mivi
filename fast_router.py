@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import sys
 
 import config as _cfg
 import macros as _macros
@@ -116,7 +117,43 @@ def _canonical(text):
     return cleaned
 
 
-def route_fast(text: str):
+_SHOW_NUMBERS_PHRASES = frozenset({
+    "show numbers",
+    "show number",
+    "show numbers on screen",
+    "show number on screen",
+    "show number on the screen",
+    "show numbers on the screen",
+    "share numbers",
+    "share numbers on screen",
+    "number the screen",
+    "label screen",
+})
+_HIDE_NUMBERS_PHRASES = frozenset({
+    "hide numbers",
+    "hide number",
+    "clear numbers",
+    "remove numbers",
+})
+
+
+def _is_number_overlay_visible(explicit: bool | None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    overlay_mod = sys.modules.get("number_overlay")
+    if overlay_mod is None:
+        return False
+    for attr in ("is_overlay_visible", "is_visible"):
+        fn = getattr(overlay_mod, attr, None)
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:
+                return False
+    return False
+
+
+def route_fast(text: str, *, number_overlay_visible: bool | None = None):
     """Return a router plan or None. Disabled plugins are never matched."""
     original = (text or "").strip().rstrip(".!?")
     text = re.sub(r"\s+", " ", (text or "").strip().lower()).rstrip(".!?")
@@ -137,6 +174,19 @@ def route_fast(text: str):
     # Optional Voice Stop: strictly bare "stop" / "cancel" (never intercepts "stop recording", etc.).
     if _cfg.is_feature_enabled("voice_stop") and text in {"stop", "cancel"}:
         return {"reply": "Stopped.", "actions": [], "voice_stop": True}
+
+    # Optional Show Numbers overlay routes (zero LLM call; click/press/select only when visible).
+    if _cfg.is_feature_enabled("show_numbers"):
+        if text in _SHOW_NUMBERS_PHRASES:
+            return plan("show_numbers")
+        if text in _HIDE_NUMBERS_PHRASES:
+            return plan("hide_numbers")
+        if _is_number_overlay_visible(number_overlay_visible):
+            num_match = re.fullmatch(r"(?:click|press|select) (?:number )?(\d{1,3}|[a-z]+)", text)
+            if num_match:
+                num = _parse_ordinal_or_int(num_match[1])
+                if num is not None:
+                    return plan("click_number", index=num)
 
     # Browser tab, site-open, URL-navigation, and YouTube controls ALWAYS precede generic open_app/vision.
     if enabled("browser"):

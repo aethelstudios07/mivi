@@ -106,6 +106,7 @@ def _walk_controls(
     max_depth: int = 5,
     limit: int = 60,
     allowed_types: frozenset[str] | None = None,
+    timeout_seconds: float | None = None,
 ) -> list[tuple[dict[str, Any], Any]]:
     """Inspect visible interactive controls beneath ``hwnd`` up to ``max_depth``."""
     if os.name != "nt" or not hwnd:
@@ -119,6 +120,11 @@ def _walk_controls(
     results: list[tuple[dict[str, Any], Any]] = []
     max_d = max(1, min(10, int(max_depth)))
     max_items = max(1, min(250, int(limit)))
+    deadline = (
+        time.monotonic() + max(0.05, float(timeout_seconds))
+        if timeout_seconds is not None
+        else None
+    )
 
     def _run() -> None:
         root = auto.ControlFromHandle(hwnd)
@@ -126,6 +132,14 @@ def _walk_controls(
             return
         stack: list[tuple[Any, int]] = [(root, 0)]
         while stack and len(results) < max_items:
+            if deadline is not None and time.monotonic() >= deadline:
+                log.info(
+                    "[UIA] Walk hit timeout (%.2fs) on hwnd=%s after %d element(s)",
+                    float(timeout_seconds or 0.0),
+                    hwnd,
+                    len(results),
+                )
+                break
             node, depth = stack.pop()
             try:
                 ctype = str(node.ControlTypeName or "")
@@ -168,12 +182,18 @@ def uia_list_elements(
     max_depth: int = 5,
     limit: int = 60,
     hwnd: int | None = None,
+    timeout_seconds: float | None = None,
 ) -> list[dict[str, Any]]:
     """Return visible interactive controls in the last non-Mivi foreground window."""
     target_hwnd = _get_target_hwnd(hwnd)
     if not target_hwnd:
         return []
-    items = _walk_controls(target_hwnd, max_depth=max_depth, limit=limit)
+    items = _walk_controls(
+        target_hwnd,
+        max_depth=max_depth,
+        limit=limit,
+        timeout_seconds=timeout_seconds,
+    )
     return [meta for meta, _ctrl in items]
 
 

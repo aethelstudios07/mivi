@@ -39,7 +39,8 @@ audio:
     switch window, switch to Chrome, scroll to the bottom, paste screenshot,
     VS Code, YouTube, Spotify, Notepad, Explorer, Downloads, Desktop, minimize,
     maximize, snap left, snap right, arrange windows, take screenshot,
-    organize folder, save note, lock screen, sleep, standby, exit.
+    organize folder, save note, lock screen, sleep, standby, exit,
+    show numbers, hide numbers, click 1, start dictation, stop dictation.
 
 models:
   llm_timeout_seconds: 12
@@ -125,6 +126,7 @@ safety:
 
 features:
   voice_stop: false
+  show_numbers: false
 
 plugins:
   core_os: true

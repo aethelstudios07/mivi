@@ -76,6 +76,11 @@ from llm_router import (
     set_failover_callback,
 )
 from reminders import store as reminders
+from number_overlay import (
+    DEFAULT_OVERLAY_LIMIT,
+    DEFAULT_WALK_TIMEOUT_SECONDS,
+    NumberOverlayController,
+)
 from session_memory import SessionMemory
 from state_manager import (
     PendingActionStore,
@@ -243,6 +248,7 @@ class MiviController:
         )
         self._tts = TTSPlayer()
         self._pill = MiviPill(level_provider=self._current_level)
+        self._number_overlay = NumberOverlayController()
         set_failover_callback(lambda _from, _to: self._pill.emotion_requested.emit("flicker", 650))
         self._wake = WakeWordListener(self._on_wake_detect, self._on_wake_complete, self._on_wake_error)
 
@@ -380,6 +386,7 @@ class MiviController:
             pass
         self._recorder.cancel()
         self._tts.stop()
+        self._number_overlay.request_hide()
         self._pill.hide_tray()
 
     def _is_stale(self, session_id: int, cancel_event: threading.Event) -> bool:
@@ -1402,6 +1409,7 @@ class MiviController:
         self._memory.clear()
         self._pending.clear("stop_all")
         self._pill.pending_confirm_cleared.emit()
+        self._number_overlay.request_hide()
         self._tts.stop()
         log.info("[FAST] Stopped by kill hotkey / user.")
         self._pill.state_changed.emit("action", "", "Stopped")
@@ -1765,6 +1773,21 @@ class MiviController:
             log.info("[FAST] Voice Stop matched -> invoking stop_all().")
             self.stop_all()
             return
+        # Handle optional Show Numbers overlay routes locally on main Qt GUI thread via signals.
+        plan_actions = plan.get("actions") or []
+        overlay_tool = str(plan_actions[0].get("tool") or "") if len(plan_actions) == 1 else ""
+        if overlay_tool in {"show_numbers", "hide_numbers", "click_number"} and _cfg.is_feature_enabled("show_numbers"):
+            self._handle_number_overlay_command(
+                overlay_tool,
+                plan_actions[0].get("args") or {},
+                transcript=transcript,
+                session_id=session_id,
+                cancel_event=cancel_event,
+                active_window=active_window,
+                turn_saw_untrusted=False,
+                from_text=from_text,
+            )
+            return
         if plan.get("sleep") or any(a.get("tool") == "standby" for a in (plan.get("actions") or [])):
             self.end_active_session("sleepy", 2400)
             sleep_reply = (plan.get("reply") or "Going back to sleep.").strip()
@@ -2018,6 +2041,102 @@ class MiviController:
         collapse_ms = 8000 if displayed else 3000
         if not keep_active:
             self._pill.collapse_requested.emit(collapse_ms)
+
+    def _handle_number_overlay_command(
+        self,
+        tool_name: str,
+        tool_args: dict,
+        *,
+        transcript: str,
+        session_id: int,
+        cancel_event: threading.Event,
+        active_window: dict | None,
+        turn_saw_untrusted: bool,
+        from_text: bool,
+    ) -> None:
+        """Handle show_numbers, hide_numbers, and click_number locally via Qt overlay signals."""
+        skip_tts = from_text and bool(_cfg.SILENT_TEXT_REPLIES)
+        if tool_name == "show_numbers":
+            import uia_tools
+
+            hwnd = int((active_window or {}).get("hwnd") or 0)
+            items = uia_tools.uia_list_elements(
+                max_depth=5,
+                limit=DEFAULT_OVERLAY_LIMIT,
+                hwnd=hwnd,
+                timeout_seconds=DEFAULT_WALK_TIMEOUT_SECONDS,
+            )
+            if not items:
+                msg = "No clickable elements found."
+                self._pill.emotion_requested.emit("confused", 1800)
+                self._pill.state_changed.emit("error", transcript, msg)
+            else:
+                entries = self._number_overlay.request_show(hwnd, items)
+                msg = f"Showing {len(entries)} numbers." if entries else "No clickable elements found."
+                self._pill.state_changed.emit("speaking" if entries else "error", transcript, msg)
+            if not skip_tts and should_speak_reply(from_text=from_text, untrusted=False):
+                self._speak_with_barge_in(msg, session_id, cancel_event, allow_barge_in=True)
+            if not self._is_stale(session_id, cancel_event):
+                self._pill.collapse_requested.emit(2400)
+            return
+
+        if tool_name == "hide_numbers":
+            self._number_overlay.request_hide()
+            msg = "Numbers hidden."
+            self._pill.state_changed.emit("action", transcript, msg)
+            if not skip_tts and should_speak_reply(from_text=from_text, untrusted=False):
+                self._speak_with_barge_in(msg, session_id, cancel_event, allow_barge_in=True)
+            if not self._is_stale(session_id, cancel_event):
+                self._pill.collapse_requested.emit(1500)
+            return
+
+        # click_number: check safety.py BEFORE clicking and always clear overlay.
+        import uia_tools
+
+        idx = int(tool_args.get("index") or 0)
+        entry = self._number_overlay.get_entry(idx)
+        if entry is None:
+            msg = f"Number {idx} is not on screen."
+            self._pill.emotion_requested.emit("confused", 1500)
+            self._pill.state_changed.emit("error", transcript, msg)
+            if not skip_tts and should_speak_reply(from_text=from_text, untrusted=False):
+                self._speak_with_barge_in(msg, session_id, cancel_event, allow_barge_in=True)
+            if not self._is_stale(session_id, cancel_event):
+                self._pill.collapse_requested.emit(1800)
+            return
+
+        label = str(entry.get("name") or entry.get("automation_id") or f"element {idx}").strip()
+        self._number_overlay.request_hide()
+        needs_confirm, confirm_reason = self._requires_pending_confirmation(
+            "uia_click",
+            {"target": label},
+            turn_saw_untrusted,
+            active_window=active_window,
+        )
+        if needs_confirm:
+            self._arm_pending_action(
+                "uia_click",
+                {"target": label},
+                confirm_reason,
+                transcript,
+                session_id,
+                cancel_event,
+                from_text=from_text,
+            )
+            return
+
+        rect = entry.get("rect")
+        if rect:
+            uia_tools._click_rect_center(rect)
+            msg = f"Clicked {idx}."
+            self._pill.state_changed.emit("action", transcript, msg)
+        else:
+            msg = f"Element {idx} has no clickable bounds."
+            self._pill.state_changed.emit("error", transcript, msg)
+        if not skip_tts and should_speak_reply(from_text=from_text, untrusted=False):
+            self._speak_with_barge_in(msg, session_id, cancel_event, allow_barge_in=True)
+        if not self._is_stale(session_id, cancel_event):
+            self._pill.collapse_requested.emit(1800)
 
     def shutdown(self) -> None:
         self._cleanup_hooks()
