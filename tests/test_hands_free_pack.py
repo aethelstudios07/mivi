@@ -374,5 +374,113 @@ class DictationTests(unittest.TestCase):
         self.assertFalse(sess.is_active())
 
 
+class FollowUpListeningTests(unittest.TestCase):
+    def test_defaults_off_and_seconds_default_5(self) -> None:
+        self.assertFalse(config.DEFAULT_CONFIG["features"]["follow_up_listening"])
+        self.assertEqual(config.DEFAULT_CONFIG["features"]["follow_up_seconds"], 5)
+        example = yaml.safe_load((ROOT / "config.example.yaml").read_text(encoding="utf-8"))
+        self.assertFalse(example["features"]["follow_up_listening"])
+        self.assertEqual(example["features"]["follow_up_seconds"], 5)
+
+    def test_off_state_preserves_existing_behavior(self) -> None:
+        ctrl = _make_controller()
+        ctrl._active_mode = False
+        with patch.dict(config.FEATURES, {"follow_up_listening": False}), \
+             patch.object(main, "route_command", return_value={"reply": "It is noon.", "actions": []}), \
+             patch.object(ctrl, "_speak_with_barge_in"):
+            ctrl._process_text_command(
+                "what time is it",
+                session_id=ctrl._session_id,
+                cancel_event=ctrl._active_cancel,
+                from_text=False,
+            )
+        self.assertFalse(ctrl._active_mode)
+
+        # Active session still resets to ACTIVE_SESSION_SECONDS (60s) when follow-up is OFF.
+        ctrl._active_mode = True
+        with patch.dict(config.FEATURES, {"follow_up_listening": False}), \
+             patch.object(config, "ACTIVE_SESSION_SECONDS", 60), \
+             patch.object(main, "route_command", return_value={"reply": "It is noon.", "actions": []}), \
+             patch.object(ctrl, "_speak_with_barge_in"), \
+             patch("main.time.monotonic", return_value=100.0):
+            ctrl._process_text_command(
+                "what time is it",
+                session_id=ctrl._session_id,
+                cancel_event=ctrl._active_cancel,
+                from_text=False,
+            )
+        self.assertTrue(ctrl._active_mode)
+        self.assertEqual(ctrl._active_deadline, 160.0)
+
+    def test_on_state_arms_follow_up_window_and_respects_smart_f8_sleep(self) -> None:
+        ctrl = _make_controller()
+        ctrl._active_mode = False
+        with patch.dict(config.FEATURES, {"follow_up_listening": True}), \
+             patch.object(config, "FEATURE_FOLLOW_UP_SECONDS", 5.0), \
+             patch.object(main, "route_command", return_value={"reply": "It is noon.", "actions": []}), \
+             patch.object(ctrl, "_speak_with_barge_in"), \
+             patch("main.time.monotonic", return_value=200.0):
+            ctrl._process_text_command(
+                "what time is it",
+                session_id=ctrl._session_id,
+                cancel_event=ctrl._active_cancel,
+                from_text=False,
+            )
+        self.assertTrue(ctrl._active_mode)
+        self.assertEqual(ctrl._active_deadline, 205.0)
+
+        # Smart F8 submit_and_sleep MUST NOT reopen follow-up listening.
+        ctrl._active_mode = True
+        ctrl._sleep_after_this_turn = True
+        with patch.dict(config.FEATURES, {"follow_up_listening": True}), \
+             patch.object(config, "FEATURE_FOLLOW_UP_SECONDS", 5.0), \
+             patch.object(main, "route_command", return_value={"reply": "Done.", "actions": []}), \
+             patch.object(ctrl, "_speak_with_barge_in"):
+            ctrl._process_text_command(
+                "what time is it",
+                session_id=ctrl._session_id,
+                cancel_event=ctrl._active_cancel,
+                from_text=False,
+            )
+        # _finish_session clears _active_mode when _sleep_after_this_turn is True.
+        fake_am = Mock()
+        ctrl._audio_manager = fake_am
+        ctrl._finish_session(ctrl._session_id)
+        self.assertFalse(ctrl._active_mode)
+        fake_am.set_mode.assert_called_with(main.AudioMode.IDLE_WAKE)
+
+    def test_on_state_no_speech_timeout_returns_to_idle_wake_and_skips_silent_text(self) -> None:
+        ctrl = _make_controller()
+        # Silent typed command must never open the mic for follow-up.
+        ctrl._active_mode = False
+        with patch.dict(config.FEATURES, {"follow_up_listening": True}), \
+             patch.object(config, "SILENT_TEXT_REPLIES", True), \
+             patch.object(main, "route_command", return_value={"reply": "Hi.", "actions": []}), \
+             patch.object(ctrl, "_speak_with_barge_in"):
+            ctrl._process_text_command(
+                "hello",
+                session_id=ctrl._session_id,
+                cancel_event=ctrl._active_cancel,
+                from_text=True,
+            )
+        self.assertFalse(ctrl._active_mode)
+
+        # Armed 5s window with no speech passes start_timeout<=5.0 and returns to IDLE_WAKE.
+        fake_am = Mock()
+        fake_am.wait_for_silence.return_value = False
+        fake_am.last_exit_reason.return_value = "no_speech_timeout"
+        ctrl._audio_manager = fake_am
+        ctrl._active_mode = True
+        ctrl._active_deadline = main.time.monotonic() + 5.0
+        ready = threading.Event()
+        ready.set()
+        ctrl._finish_tap_listen(ctrl._session_id, ctrl._active_cancel, ready, active_wait=True)
+        self.assertFalse(ctrl._active_mode)
+        passed_timeout = fake_am.wait_for_silence.call_args.kwargs.get("start_timeout")
+        self.assertIsNotNone(passed_timeout)
+        self.assertLessEqual(passed_timeout, 5.1)
+        fake_am.set_mode.assert_called_with(main.AudioMode.IDLE_WAKE)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -128,6 +128,8 @@ features:
   voice_stop: false
   show_numbers: false
   dictation: false
+  follow_up_listening: false
+  follow_up_seconds: 5
 
 plugins:
   core_os: true

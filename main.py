@@ -2048,11 +2048,33 @@ class MiviController:
         if self._is_stale(session_id, cancel_event):
             return
 
-        # Reset the 60-second Active Mode timer after every completed reply (unless sleeping).
+        # Reset the active-mode timer after every completed reply (or arm configurable follow-up window).
+        follow_up_on = _cfg.is_feature_enabled("follow_up_listening")
         with self._lock:
-            keep_active = self._active_mode and not self._sleep_after_this_turn
-            if keep_active:
-                self._active_deadline = time.monotonic() + _cfg.ACTIVE_SESSION_SECONDS
+            sleep_after = self._sleep_after_this_turn
+            if self._active_mode and not sleep_after:
+                keep_active = True
+                if follow_up_on:
+                    follow_s = max(1.0, float(_cfg.FEATURE_FOLLOW_UP_SECONDS))
+                    self._active_deadline = time.monotonic() + follow_s
+                    log.info("[AUDIO] Follow-up listening window set to %.1fs.", follow_s)
+                else:
+                    self._active_deadline = time.monotonic() + _cfg.ACTIVE_SESSION_SECONDS
+            elif (
+                follow_up_on
+                and not sleep_after
+                and not skip_tts
+                and not failures
+                and not imperative_failed
+                and self._pending.get() is None
+            ):
+                follow_s = max(1.0, float(_cfg.FEATURE_FOLLOW_UP_SECONDS))
+                self._active_mode = True
+                self._active_deadline = time.monotonic() + follow_s
+                keep_active = True
+                log.info("[AUDIO] Follow-up listening armed for %.1fs.", follow_s)
+            else:
+                keep_active = False
 
         # Keep the subtitle visible briefly after playback (or transition to next listen).
         collapse_ms = 8000 if displayed else 3000

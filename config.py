@@ -156,6 +156,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "voice_stop": False,
         "show_numbers": False,
         "dictation": False,
+        "follow_up_listening": False,
+        "follow_up_seconds": 5,
     },
     "plugins": {
         "core_os": True,
@@ -299,6 +301,8 @@ SAFETY_CONFIRM_TERMINAL_ENTER = True
 FEATURE_VOICE_STOP = False
 FEATURE_SHOW_NUMBERS = False
 FEATURE_DICTATION = False
+FEATURE_FOLLOW_UP_LISTENING = False
+FEATURE_FOLLOW_UP_SECONDS = 5.0
 SNIPPETS_FILE = BASE_DIR / "snippets.json"
 STT_LANGUAGE = "en"
 RECORDING_TAIL_SECONDS = 0.2
@@ -453,6 +457,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     global BROWSER_BRIDGE_PORT, USE_SEPARATE_CDP_PROFILE
     global RECORDINGS_DIR, CAPTURE_DEFAULT_FPS, CAPTURE_PREFER_HW_ENCODER, CAPTURE_AUTO_DND_ON_RECORD
     global SAFETY_CONFIRM_TERMINAL_ENTER, FEATURE_VOICE_STOP, FEATURE_SHOW_NUMBERS, FEATURE_DICTATION
+    global FEATURE_FOLLOW_UP_LISTENING, FEATURE_FOLLOW_UP_SECONDS
 
     cfg = load_yaml_config(config_path=config_path)
     RAW_CONFIG.clear()
@@ -480,12 +485,18 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
 
     new_features: dict[str, bool] = {}
     for key, default_val in DEFAULT_CONFIG["features"].items():
-        new_features[key] = bool(features_cfg.get(key, default_val))
+        if isinstance(default_val, bool):
+            new_features[key] = bool(features_cfg.get(key, default_val))
     FEATURES.clear()
     FEATURES.update(new_features)
     FEATURE_VOICE_STOP = bool(FEATURES.get("voice_stop", False))
     FEATURE_SHOW_NUMBERS = bool(FEATURES.get("show_numbers", False))
     FEATURE_DICTATION = bool(FEATURES.get("dictation", False))
+    FEATURE_FOLLOW_UP_LISTENING = bool(FEATURES.get("follow_up_listening", False))
+    try:
+        FEATURE_FOLLOW_UP_SECONDS = max(1.0, min(30.0, float(features_cfg.get("follow_up_seconds", 5))))
+    except (TypeError, ValueError):
+        FEATURE_FOLLOW_UP_SECONDS = 5.0
 
     PTT_HOTKEY = str(hotkeys.get("ptt_toggle") or "f8").strip().lower()
     KILL_HOTKEY = str(hotkeys.get("kill") or "ctrl+shift+m").strip().lower()
