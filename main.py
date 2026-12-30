@@ -66,6 +66,7 @@ from config import (
     PTT_HOTKEY,
     WAKEWORD_ENABLED,
 )
+from dictation import DictationSession
 from fast_router import route_fast
 from llm_router import (
     assist_text,
@@ -239,6 +240,7 @@ class MiviController:
         self._barge_in = BargeInListener()
         self._audio_manager: AudioManager | None = None
         self._live = None
+        self._dictation: DictationSession | None = None
         self._memory = SessionMemory()
         self._pending = PendingActionStore()
         self._clipboard = ClipboardMonitor()
@@ -362,6 +364,8 @@ class MiviController:
         self._barge_in.stop()
         if self._live is not None:
             self._live.stop()
+        if self._dictation is not None:
+            self._dictation.stop()
         if self._audio_manager is not None:
             self._audio_manager.stop()
         self._wake.stop()
@@ -1400,7 +1404,11 @@ class MiviController:
             self._active_cancel = threading.Event()
             self._recorder.cancel()
 
+        dict_session = self._dictation
         self._barge_in.stop()
+        if dict_session is not None:
+            dict_session.stop()
+            self._pill.dictating_indicator_requested.emit(False)
         if live_session is not None:
             live_session.stop()
             self._pill.live_status_changed.emit(False)
@@ -1788,6 +1796,15 @@ class MiviController:
                 from_text=from_text,
             )
             return
+        if overlay_tool in {"start_dictation", "stop_dictation"} and _cfg.is_feature_enabled("dictation"):
+            self._handle_dictation_command(
+                overlay_tool,
+                transcript=transcript,
+                session_id=session_id,
+                cancel_event=cancel_event,
+                from_text=from_text,
+            )
+            return
         if plan.get("sleep") or any(a.get("tool") == "standby" for a in (plan.get("actions") or [])):
             self.end_active_session("sleepy", 2400)
             sleep_reply = (plan.get("reply") or "Going back to sleep.").strip()
@@ -2041,6 +2058,56 @@ class MiviController:
         collapse_ms = 8000 if displayed else 3000
         if not keep_active:
             self._pill.collapse_requested.emit(collapse_ms)
+
+    def _handle_dictation_command(
+        self,
+        tool_name: str,
+        *,
+        transcript: str,
+        session_id: int,
+        cancel_event: threading.Event,
+        from_text: bool,
+    ) -> None:
+        skip_tts = from_text and bool(_cfg.SILENT_TEXT_REPLIES)
+        if tool_name == "stop_dictation":
+            if self._dictation is not None:
+                self._dictation.stop()
+            self._pill.dictating_indicator_requested.emit(False)
+            self._pill.state_changed.emit("action", transcript, "Dictation stopped.")
+            if not skip_tts and should_speak_reply(from_text=from_text, untrusted=False):
+                self._speak_with_barge_in("Dictation stopped.", session_id, cancel_event, allow_barge_in=False)
+            if not self._is_stale(session_id, cancel_event):
+                self._pill.collapse_requested.emit(1500)
+            return
+
+        if self._audio_manager is None:
+            msg = "Microphone stream unavailable for dictation."
+            self._pill.state_changed.emit("error", transcript, msg)
+            self._pill.collapse_requested.emit(2400)
+            return
+
+        session = DictationSession(
+            get_active_window=get_active_window_context,
+            transcribe_fn=transcribe_audio,
+            on_indicator=self._pill.dictating_indicator_requested.emit,
+            on_status=lambda st, usr, msg: self._pill.state_changed.emit(st, usr, msg),
+            on_emotion=lambda emo, ms: self._pill.emotion_requested.emit(emo, ms),
+        )
+        with self._lock:
+            self._dictation = session
+            self._sleep_after_this_turn = False
+        try:
+            if not skip_tts and should_speak_reply(from_text=from_text, untrusted=False):
+                self._speak_with_barge_in("Dictating.", session_id, cancel_event, allow_barge_in=False)
+            self._pill.state_changed.emit("idle", "", "")
+            exit_msg = session.run(self._audio_manager, cancel_event, AudioMode)
+            if not self._is_stale(session_id, cancel_event):
+                self._pill.state_changed.emit("action", "", exit_msg)
+                self._pill.collapse_requested.emit(2000)
+        finally:
+            with self._lock:
+                if self._dictation is session:
+                    self._dictation = None
 
     def _handle_number_overlay_command(
         self,

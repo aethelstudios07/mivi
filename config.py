@@ -155,6 +155,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "features": {
         "voice_stop": False,
         "show_numbers": False,
+        "dictation": False,
     },
     "plugins": {
         "core_os": True,
@@ -297,6 +298,7 @@ CAPTURE_AUTO_DND_ON_RECORD = False
 SAFETY_CONFIRM_TERMINAL_ENTER = True
 FEATURE_VOICE_STOP = False
 FEATURE_SHOW_NUMBERS = False
+FEATURE_DICTATION = False
 SNIPPETS_FILE = BASE_DIR / "snippets.json"
 STT_LANGUAGE = "en"
 RECORDING_TAIL_SECONDS = 0.2
@@ -450,7 +452,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     global GROQ_VISION_MODEL, OPENROUTER_VISION_MODEL, OPENROUTER_VISION_BACKUP_MODEL, GEMINI_VISION_MODEL
     global BROWSER_BRIDGE_PORT, USE_SEPARATE_CDP_PROFILE
     global RECORDINGS_DIR, CAPTURE_DEFAULT_FPS, CAPTURE_PREFER_HW_ENCODER, CAPTURE_AUTO_DND_ON_RECORD
-    global SAFETY_CONFIRM_TERMINAL_ENTER, FEATURE_VOICE_STOP, FEATURE_SHOW_NUMBERS
+    global SAFETY_CONFIRM_TERMINAL_ENTER, FEATURE_VOICE_STOP, FEATURE_SHOW_NUMBERS, FEATURE_DICTATION
 
     cfg = load_yaml_config(config_path=config_path)
     RAW_CONFIG.clear()
@@ -483,6 +485,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     FEATURES.update(new_features)
     FEATURE_VOICE_STOP = bool(FEATURES.get("voice_stop", False))
     FEATURE_SHOW_NUMBERS = bool(FEATURES.get("show_numbers", False))
+    FEATURE_DICTATION = bool(FEATURES.get("dictation", False))
 
     PTT_HOTKEY = str(hotkeys.get("ptt_toggle") or "f8").strip().lower()
     KILL_HOTKEY = str(hotkeys.get("kill") or "ctrl+shift+m").strip().lower()

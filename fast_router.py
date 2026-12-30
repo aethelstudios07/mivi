@@ -175,6 +175,13 @@ def route_fast(text: str, *, number_overlay_visible: bool | None = None):
     if _cfg.is_feature_enabled("voice_stop") and text in {"stop", "cancel"}:
         return {"reply": "Stopped.", "actions": [], "voice_stop": True}
 
+    # Optional Continuous Dictation routes (zero LLM call).
+    if _cfg.is_feature_enabled("dictation"):
+        if text in {"start dictation", "begin dictation", "dictation mode"}:
+            return {"reply": "Dictating.", "actions": [{"tool": "start_dictation", "args": {}}]}
+        if text in {"stop dictation", "end dictation", "exit dictation"}:
+            return {"reply": "Dictation stopped.", "actions": [{"tool": "stop_dictation", "args": {}}]}
+
     # Optional Show Numbers overlay routes (zero LLM call; click/press/select only when visible).
     if _cfg.is_feature_enabled("show_numbers"):
         if text in _SHOW_NUMBERS_PHRASES:

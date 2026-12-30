@@ -127,6 +127,7 @@ safety:
 features:
   voice_stop: false
   show_numbers: false
+  dictation: false
 
 plugins:
   core_os: true

@@ -634,6 +634,7 @@ class MiviPill(QWidget):
     text_command_submitted = pyqtSignal(str)
     reload_config_requested = pyqtSignal()
     recording_indicator_requested = pyqtSignal(bool, str)
+    dictating_indicator_requested = pyqtSignal(bool)
     stop_recording_requested = pyqtSignal()
     record_toggled = pyqtSignal()
 
@@ -702,8 +703,10 @@ class MiviPill(QWidget):
         self.pending_confirm_requested.connect(self._show_pending_confirm)
         self.pending_confirm_cleared.connect(self._clear_pending_confirm)
         self.recording_indicator_requested.connect(self.set_recording_indicator)
+        self.dictating_indicator_requested.connect(self.set_dictating_indicator)
 
         self._rec_active = False
+        self._dictating_active = False
         self._rec_kind = "screen"
         self._rec_started_at = 0.0
         self._last_rec_step = -1
@@ -1668,7 +1671,7 @@ class MiviPill(QWidget):
 
     def _resize_for_state(self) -> None:
         if self._state == "idle":
-            header = (IDLE_WIDTH, IDLE_HEIGHT)
+            header = (176, 68) if self._dictating_active else (IDLE_WIDTH, IDLE_HEIGHT)
         elif self._state == "command_bar":
             header = (COMMAND_BAR_WIDTH, COMMAND_BAR_HEIGHT)
         elif self._state == "listening":
@@ -1758,6 +1761,16 @@ class MiviPill(QWidget):
         elapsed = max(0, int(time.monotonic() - self._rec_started_at))
         mins, secs = divmod(elapsed, 60)
         self._record_btn.setText(f"{mins:02d}:{secs:02d}")
+
+    def set_dictating_indicator(self, active: bool) -> None:
+        """Show/hide a subtle monochrome 'Dictating' indicator on the pill."""
+        val = bool(active)
+        if self._dictating_active == val:
+            return
+        self._dictating_active = val
+        self._resize_for_state()
+        self._wake_fx()
+        self.update()
 
     def set_recording_indicator(self, active: bool, kind: str = "screen") -> None:
         """Show/hide the subtle breathing crimson dot and live elapsed Record button timer."""
@@ -1854,7 +1867,7 @@ class MiviPill(QWidget):
             if self._fx_timer.interval() != IDLE_FPS_MS:
                 self._fx_timer.setInterval(IDLE_FPS_MS)
             breath_step = int((now - self._epoch) * 1.8 / 0.35)
-            rec_step = int((now - self._epoch) * 3.8 / 0.25) if self._rec_active else -1
+            rec_step = int((now - self._epoch) * 3.8 / 0.25) if (self._rec_active or self._dictating_active) else -1
             gaze_changed = (
                 abs(self._gaze.x() - prev_gaze.x()) > 0.004
                 or abs(self._gaze.y() - prev_gaze.y()) > 0.004
@@ -2037,6 +2050,26 @@ class MiviPill(QWidget):
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                     "REC",
                 )
+
+        # Subtle monochrome "Dictating" label when continuous dictation is active.
+        if self._dictating_active and self._state == "idle" and h > IDLE_HEIGHT:
+            dict_font = QFont("Segoe UI", 8, QFont.Weight.Medium)
+            painter.setFont(dict_font)
+            fm = QFontMetrics(dict_font)
+            text = "Dictating"
+            tw = fm.horizontalAdvance(text)
+            total_w = 10.0 + tw
+            sx = left + (w - total_w) / 2.0
+            sy = m + 46.0
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(235, 237, 240, 210))
+            painter.drawEllipse(QPointF(sx + 2.5, sy + 7.5), 2.5, 2.5)
+            painter.setPen(QColor(218, 221, 226, 230))
+            painter.drawText(
+                QRectF(sx + 9.0, sy, tw + 2.0, 15.0),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                text,
+            )
 
         if self._state not in {"idle", "command_bar"} or h > COMMAND_BAR_HEIGHT:
             opacity = max(0.0, min(1.0, (h - IDLE_HEIGHT) / 24))

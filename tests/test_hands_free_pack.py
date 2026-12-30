@@ -263,5 +263,116 @@ class ShowNumbersOverlayTests(unittest.TestCase):
         handler.assert_not_called()
 
 
+class DictationTests(unittest.TestCase):
+    def test_defaults_off_and_routes_only_when_enabled(self) -> None:
+        self.assertFalse(config.DEFAULT_CONFIG["features"]["dictation"])
+        example = yaml.safe_load((ROOT / "config.example.yaml").read_text(encoding="utf-8"))
+        self.assertFalse(example["features"]["dictation"])
+        with patch.dict(config.FEATURES, {"dictation": False}):
+            self.assertIsNone(fast_router.route_fast("start dictation"))
+            self.assertIsNone(fast_router.route_fast("stop dictation"))
+        with patch.dict(config.FEATURES, {"dictation": True}):
+            self.assertEqual(
+                fast_router.route_fast("Start dictation.")["actions"],
+                [{"tool": "start_dictation", "args": {}}],
+            )
+            self.assertEqual(
+                fast_router.route_fast("Stop dictation.")["actions"],
+                [{"tool": "stop_dictation", "args": {}}],
+            )
+
+    def test_phrase_normalization_newline_terminal_guard_clipboard_and_scratch(self) -> None:
+        import dictation
+
+        # Trailing periods & casing normalized before command matching.
+        self.assertEqual(dictation.classify_dictation_utterance("Stop dictation."), ("stop", ""))
+        self.assertEqual(dictation.classify_dictation_utterance("  Scratch that! "), ("scratch", ""))
+        self.assertEqual(dictation.classify_dictation_utterance("New line."), ("new_line", "\n"))
+        self.assertEqual(dictation.classify_dictation_utterance("NEW PARAGRAPH."), ("new_paragraph", "\n\n"))
+
+        win_doc = {"hwnd": 77, "process": "notepad.exe", "title": "notes.txt - Notepad"}
+        win_other = {"hwnd": 88, "process": "chrome.exe", "title": "Other"}
+        win_term = {"hwnd": 99, "process": "WindowsTerminal.exe", "title": "PowerShell"}
+
+        clip_state = ["KEEP_ME"]
+
+        def fake_paste_clip():
+            return clip_state[0]
+
+        def fake_copy_clip(val: str):
+            clip_state[0] = val
+
+        sess = dictation.DictationSession(
+            get_active_window=lambda: win_doc,
+            transcribe_fn=lambda *a, **kw: "",
+        )
+        with patch("dictation.pyperclip.paste", side_effect=fake_paste_clip), \
+             patch("dictation.pyperclip.copy", side_effect=fake_copy_clip), \
+             patch("dictation.pyautogui.hotkey") as hotkey_mock, \
+             patch("dictation.pyautogui.press") as press_mock, \
+             patch("dictation.time.sleep"):
+            # Insert plain text -> preserves user clipboard!
+            ok, _msg, should_stop = sess.handle_utterance("Hello world", active_window=win_doc)
+            self.assertTrue(ok)
+            self.assertFalse(should_stop)
+            self.assertEqual(clip_state[0], "KEEP_ME")
+            hotkey_mock.assert_called_with("ctrl", "v")
+            self.assertEqual(sess.last_insertion()["count"], len("Hello world"))
+
+            # Scratch that refuses when focus moved to a different hwnd!
+            ok, msg, _ = sess.handle_utterance("Scratch that.", active_window=win_other)
+            self.assertFalse(ok)
+            self.assertIn("focus", msg.lower())
+            press_mock.assert_not_called()
+
+            # Scratch that deletes exact inserted count with fast interval on same hwnd.
+            ok, _msg, _ = sess.handle_utterance("Scratch that.", active_window=win_doc)
+            self.assertTrue(ok)
+            press_mock.assert_called_once_with("backspace", presses=len("Hello world"), interval=0.002)
+
+            # New line / new paragraph send Shift+Enter (NEVER plain Enter).
+            hotkey_mock.reset_mock()
+            ok, _msg, _ = sess.handle_utterance("New line.", active_window=win_doc)
+            self.assertTrue(ok)
+            hotkey_mock.assert_called_once_with("shift", "enter")
+
+            hotkey_mock.reset_mock()
+            ok, _msg, _ = sess.handle_utterance("New paragraph.", active_window=win_doc)
+            self.assertTrue(ok)
+            self.assertEqual(hotkey_mock.call_count, 2)
+            for call in hotkey_mock.call_args_list:
+                self.assertEqual(call.args, ("shift", "enter"))
+
+            # Disabled inside terminal windows (no Shift+Enter or Enter sent).
+            hotkey_mock.reset_mock()
+            ok, msg, _ = sess.handle_utterance("New line.", active_window=win_term)
+            self.assertFalse(ok)
+            self.assertIn("terminal", msg.lower())
+            hotkey_mock.assert_not_called()
+
+    def test_dictation_exits_gracefully_on_stt_rate_limit(self) -> None:
+        import dictation
+
+        indicators: list[bool] = []
+        emotions: list[str] = []
+        fake_am = Mock()
+        fake_am.mode = main.AudioMode.CAPTURING
+        fake_am.wait_for_silence.return_value = True
+        fake_am.stop_capture.return_value = b"wav"
+        fake_am.last_capture_meta.return_value = {"max_rms": 0.02, "speech_started": True, "vad_chunks": 5}
+
+        sess = dictation.DictationSession(
+            get_active_window=lambda: {"hwnd": 1, "process": "notepad.exe", "title": "Note"},
+            transcribe_fn=Mock(side_effect=RuntimeError("STT limit reached (HTTP 429)")),
+            on_indicator=indicators.append,
+            on_emotion=lambda emo, _ms: emotions.append(emo),
+        )
+        msg = sess.run(fake_am, threading.Event(), main.AudioMode)
+        self.assertIn("limit", msg.lower())
+        self.assertEqual(indicators, [True, False])
+        self.assertIn("flicker", emotions)
+        self.assertFalse(sess.is_active())
+
+
 if __name__ == "__main__":
     unittest.main()
