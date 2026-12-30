@@ -356,5 +356,76 @@ class AuthenticatedBridgePairingTests(unittest.TestCase):
         asyncio.run(scenario())
 
 
+class LlmClientReuseAndBudgetTests(unittest.TestCase):
+    def test_openai_and_gemini_clients_reused_across_requests(self) -> None:
+        import llm_router
+
+        self.assertTrue(hasattr(llm_router, "reset_clients"))
+        llm_router.reset_clients()
+
+        fake_completion = Mock()
+        fake_completion.choices = [Mock(message=Mock(content='{"reply":"ok","actions":[]}'))]
+        fake_openai_inst = Mock()
+        fake_openai_inst.chat.completions.create.return_value = fake_completion
+
+        with patch.object(llm_router, "OpenAI", return_value=fake_openai_inst) as openai_cls:
+            llm_router._call_openai_compat(
+                api_key="k-test-123456",
+                key_name="GROQ_API_KEY",
+                base_url="https://api.groq.com/openai/v1",
+                model="m1",
+                user_text="hi",
+                system_prompt="sys",
+            )
+            llm_router._call_openai_compat(
+                api_key="k-test-123456",
+                key_name="GROQ_API_KEY",
+                base_url="https://api.groq.com/openai/v1",
+                model="m1",
+                user_text="bye",
+                system_prompt="sys",
+            )
+            self.assertEqual(openai_cls.call_count, 1)
+
+        fake_gem_inst = Mock()
+        fake_gem_inst.models.generate_content.return_value = Mock(text='{"reply":"ok","actions":[]}')
+        with patch.object(llm_router, "GEMINI_API_KEY", "AIzaTestKey123456"), \
+             patch.object(llm_router.genai, "Client", return_value=fake_gem_inst) as gem_cls:
+            llm_router._call_gemini("hi", "sys")
+            llm_router._call_gemini("bye", "sys")
+            self.assertEqual(gem_cls.call_count, 1)
+        llm_router.reset_clients()
+
+    def test_failover_enforces_20s_budget_and_never_retries_full_chain(self) -> None:
+        import llm_router
+
+        self.assertEqual(llm_router.FAILOVER_BUDGET_SECONDS, 20.0)
+        clock = [100.0]
+        calls: list[str] = []
+
+        def slow_p1(_u, _s):
+            calls.append("p1")
+            clock[0] += 13.0
+            raise RuntimeError("timeout")
+
+        def slow_p2(_u, _s):
+            calls.append("p2")
+            clock[0] += 8.0
+            raise RuntimeError("timeout")
+
+        def should_skip_p3(_u, _s):
+            calls.append("p3")
+            raise RuntimeError("should not run")
+
+        providers = (("P1", "m1", slow_p1), ("P2", "m2", slow_p2), ("P3", "m3", should_skip_p3))
+        with patch.object(llm_router, "PROVIDERS", providers), \
+             patch("llm_router.time.monotonic", side_effect=lambda: clock[0]):
+            res = llm_router.route_command("tell me a joke")
+
+        self.assertEqual(calls, ["p1", "p2"])
+        self.assertEqual(res["actions"], [])
+        self.assertIn("unavailable", res["reply"].lower())
+
+
 if __name__ == "__main__":
     unittest.main()

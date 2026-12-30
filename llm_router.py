@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from datetime import datetime
 from typing import Any, Callable
 
@@ -29,6 +30,60 @@ from tool_registry import (
 )
 
 log = get_logger("llm")
+
+FAILOVER_BUDGET_SECONDS = 20.0
+_client_lock = threading.Lock()
+_openai_clients: dict[tuple[str, str, tuple[tuple[str, str], ...]], Any] = {}
+_gemini_clients: dict[str, Any] = {}
+_budget_tls = threading.local()
+
+
+def reset_clients() -> None:
+    """Clear cached OpenAI-compatible and Gemini SDK clients."""
+    with _client_lock:
+        _openai_clients.clear()
+        _gemini_clients.clear()
+
+
+def _effective_timeout() -> float:
+    base = float(_cfg.LLM_TIMEOUT_SECONDS)
+    budget_timeout = getattr(_budget_tls, "timeout", None)
+    if budget_timeout is None:
+        return base
+    return max(0.5, min(base, float(budget_timeout)))
+
+
+def _get_openai_client(
+    api_key: str,
+    base_url: str,
+    extra_headers: dict[str, str] | None = None,
+) -> Any:
+    header_key = tuple(sorted((extra_headers or {}).items()))
+    cache_key = (api_key, base_url, header_key)
+    with _client_lock:
+        client = _openai_clients.get(cache_key)
+        if client is None:
+            client = OpenAI(
+                api_key=api_key,
+                base_url=base_url,
+                timeout=_cfg.LLM_TIMEOUT_SECONDS,
+                max_retries=0,
+                default_headers=extra_headers,
+            )
+            _openai_clients[cache_key] = client
+        return client
+
+
+def _get_gemini_client(api_key: str) -> Any:
+    with _client_lock:
+        client = _gemini_clients.get(api_key)
+        if client is None:
+            client = genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(timeout=int(_cfg.LLM_TIMEOUT_SECONDS * 1000)),
+            )
+            _gemini_clients[api_key] = client
+        return client
 
 
 def wrap_untrusted_data(text: str) -> str:
@@ -176,7 +231,7 @@ def _try_models(provider: str, models: tuple[str, ...],
         key = f"{provider}:{model}"
         with _model_state_lock:
             until = _model_cooldowns.get(key, 0.0)
-        if until > 0.0 and until > __import__("time").monotonic() and index < len(models) - 1:
+        if until > 0.0 and until > time.monotonic() and index < len(models) - 1:
             log.info("[LLM] Skipping %s model %s (400 cooldown)", provider, model)
             continue
         try:
@@ -195,7 +250,7 @@ def _try_models(provider: str, models: tuple[str, ...],
                     streak = _model_400_streaks.get(key, 0) + 1
                     _model_400_streaks[key] = streak
                     if streak >= 2:
-                        _model_cooldowns[key] = __import__("time").monotonic() + 180.0
+                        _model_cooldowns[key] = time.monotonic() + 180.0
                         log.warning(
                             "[LLM] %s model %s placed on 180s cooldown after %d consecutive 400 errors",
                             provider, model, streak,
@@ -229,12 +284,10 @@ def _call_gemini(user_text: str, system_prompt: str) -> dict[str, Any]:
     if not is_configured_key(GEMINI_API_KEY):
         raise RuntimeError("missing GEMINI_API_KEY")
 
-    client = genai.Client(
-        api_key=GEMINI_API_KEY,
-        http_options=types.HttpOptions(timeout=_cfg.LLM_TIMEOUT_SECONDS * 1000),
-    )
+    client = _get_gemini_client(GEMINI_API_KEY)
 
     def call(model: str) -> dict[str, Any]:
+        eff_timeout_ms = int(_effective_timeout() * 1000)
         response = client.models.generate_content(
             model=model,
             contents=user_text,
@@ -242,6 +295,7 @@ def _call_gemini(user_text: str, system_prompt: str) -> dict[str, Any]:
                 system_instruction=system_prompt,
                 temperature=0.1,
                 response_mime_type="application/json",
+                http_options=types.HttpOptions(timeout=eff_timeout_ms),
             ),
         )
         return _normalize_result(_extract_json_object(response.text or ""))
@@ -266,13 +320,7 @@ def _call_openai_compat(
     if not is_configured_key(api_key):
         raise RuntimeError(f"missing {key_name}")
 
-    client = OpenAI(
-        api_key=api_key,
-        base_url=base_url,
-        timeout=_cfg.LLM_TIMEOUT_SECONDS,
-        max_retries=0,
-        default_headers=extra_headers,
-    )
+    client = _get_openai_client(api_key, base_url, extra_headers=extra_headers)
 
     kwargs: dict[str, Any] = {
         "model": model,
@@ -282,6 +330,7 @@ def _call_openai_compat(
         ],
         "temperature": 0.1,
         "max_tokens": 512,
+        "timeout": _effective_timeout(),
     }
     if use_json_mode:
         kwargs["response_format"] = {"type": "json_object"}
@@ -400,6 +449,7 @@ def rebuild_providers() -> tuple[tuple[str, str, Callable[[str, str], dict[str, 
         model = str(entry.get("model") or "").strip()
         built.append((label, model, caller))
     PROVIDERS = tuple(built)
+    reset_clients()
     refresh_valid_tools()
     return PROVIDERS
 
@@ -582,10 +632,19 @@ def route_command(
     )
     if not providers:
         return {"reply": "The selected provider is unknown.", "actions": []}
+    deadline = time.monotonic() + FAILOVER_BUDGET_SECONDS
     for index, (name, model, caller) in enumerate(providers):
         if cancel_event is not None and cancel_event.is_set():
             return {"reply": "Stopped.", "actions": []}
 
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            log.warning("[LLM] Failover budget (%.1fs) exhausted before %s", FAILOVER_BUDGET_SECONDS, name)
+            errors.append(f"{name}: budget exhausted")
+            break
+
+        prev_timeout = getattr(_budget_tls, "timeout", None)
+        _budget_tls.timeout = remaining
         try:
             result = caller(prompt_input, system_prompt)
             log.info("[LLM] Succeeded via %s", name)
@@ -599,6 +658,12 @@ def route_command(
                     _failover_callback(name, providers[index + 1][0])
                 except Exception:
                     pass
+        finally:
+            if prev_timeout is None:
+                if hasattr(_budget_tls, "timeout"):
+                    delattr(_budget_tls, "timeout")
+            else:
+                _budget_tls.timeout = prev_timeout
 
     log.error("[ERROR] All LLM providers failed: %s", " | ".join(errors))
     return {
