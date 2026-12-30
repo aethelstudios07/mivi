@@ -256,5 +256,105 @@ class UntrustedTitleAndMemoryIsolationTests(unittest.TestCase):
         self.assertTrue(main.should_speak_reply(from_text=False, untrusted=True))
 
 
+class AuthenticatedBridgePairingTests(unittest.TestCase):
+    def test_mutual_hmac_pairing_helpers_and_reject_unauth_and_race(self) -> None:
+        import json
+        import tempfile
+        import chrome_bridge
+
+        self.assertTrue(hasattr(chrome_bridge, "load_or_create_bridge_secret"))
+        self.assertTrue(hasattr(chrome_bridge, "compute_client_proof"))
+        self.assertTrue(hasattr(chrome_bridge, "compute_server_proof"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            secret_path = Path(tmp) / "bridge_secret.json"
+            s1 = chrome_bridge.load_or_create_bridge_secret(secret_path)
+            self.assertGreaterEqual(len(s1), 32)
+            # Persists identically across calls.
+            self.assertEqual(chrome_bridge.load_or_create_bridge_secret(secret_path), s1)
+
+            c_proof = chrome_bridge.compute_client_proof(s1, "srv1", "cli1")
+            s_proof = chrome_bridge.compute_server_proof(s1, "cli1", "srv1")
+            self.assertNotEqual(c_proof, s_proof)
+            self.assertNotIn(s1, c_proof)
+            self.assertNotIn(s1, s_proof)
+            self.assertFalse(chrome_bridge.verify_client_proof("wrong", "srv1", "cli1", c_proof))
+            self.assertTrue(chrome_bridge.verify_client_proof(s1, "srv1", "cli1", c_proof))
+
+        # Check manifest storage permission and options page exist.
+        manifest = json.loads((ROOT / "chrome_extension" / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIn("storage", manifest.get("permissions") or [])
+        self.assertEqual(manifest.get("options_page"), "options.html")
+        self.assertTrue((ROOT / "chrome_extension" / "options.html").is_file())
+        self.assertTrue((ROOT / "chrome_extension" / "options.js").is_file())
+
+    def test_stale_socket_close_does_not_drop_newer_authenticated_client(self) -> None:
+        import asyncio
+        import json
+        import tempfile
+        import chrome_bridge
+
+        class _FakeWs:
+            def __init__(self, incoming):
+                self._incoming = list(incoming)
+                self.sent = []
+                self.closed_code = None
+
+            async def send(self, data):
+                self.sent.append(json.loads(data))
+
+            async def recv(self):
+                if not self._incoming:
+                    raise RuntimeError("eof")
+                val = self._incoming.pop(0)
+                if callable(val):
+                    return val(self)
+                return json.dumps(val)
+
+            async def close(self, code=1000, reason=""):
+                self.closed_code = code
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if not self._incoming:
+                    raise StopAsyncIteration
+                return json.dumps(self._incoming.pop(0))
+
+        async def scenario():
+            with tempfile.TemporaryDirectory() as tmp:
+                secret = chrome_bridge.load_or_create_bridge_secret(Path(tmp) / "s.json")
+                srv = chrome_bridge.ChromeBridgeServer(secret_path=Path(tmp) / "s.json")
+
+                # Unauthenticated client MUST be rejected and closed.
+                bad_ws = _FakeWs([{"type": "auth_response", "client_nonce": "abc", "client_proof": "bad"}])
+                await srv._handle_client(bad_ws)
+                self.assertEqual(bad_ws.closed_code, 4001)
+                self.assertFalse(srv.is_connected())
+
+                # Mutual auth succeeds and stale close must NOT wipe newer client.
+                def make_auth_reply(ws):
+                    s_nonce = ws.sent[0]["server_nonce"]
+                    c_nonce = "cli_nonce_1"
+                    proof = chrome_bridge.compute_client_proof(secret, s_nonce, c_nonce)
+                    return json.dumps({"type": "auth_response", "client_nonce": c_nonce, "client_proof": proof})
+
+                ws1 = _FakeWs([make_auth_reply])
+                ws2 = _FakeWs([make_auth_reply])
+                await srv._handle_client(ws1)
+                # Verify server returned auth_ok with valid server_proof.
+                self.assertEqual(ws1.sent[1]["type"], "auth_ok")
+                expected_sp = chrome_bridge.compute_server_proof(secret, "cli_nonce_1", ws1.sent[0]["server_nonce"])
+                self.assertEqual(ws1.sent[1]["server_proof"], expected_sp)
+                # Race check: force ws2 active while old ws1 disconnects.
+                srv._client = ws2
+                srv._client_conn_id = 99
+                srv._release_client(ws1, 1)
+                self.assertIs(srv._client, ws2)
+
+        asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     unittest.main()

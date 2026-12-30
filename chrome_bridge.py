@@ -7,10 +7,14 @@ connections only from chrome-extension:// origins (or originless local clients).
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import re
+import secrets
 import threading
 import uuid
+from pathlib import Path
 from typing import Any
 
 import config as _cfg
@@ -19,19 +23,76 @@ from logger_setup import get_logger
 log = get_logger("chrome_bridge")
 
 _ALLOWED_ORIGINS = [None, re.compile(r"^chrome-extension://[a-z]{16,40}$")]
+AUTH_TIMEOUT_SECONDS = 5.0
+AUTH_CLOSE_CODE = 4001
+
+
+def get_pairing_secret_path() -> Path:
+    """Return the gitignored local path storing the Chrome bridge pairing secret."""
+    return Path(_cfg.NOTES_DIR) / "bridge_secret.json"
+
+
+def load_or_create_bridge_secret(path: Path | None = None) -> str:
+    """Load an existing local pairing secret or generate a fresh 256-bit random hex secret."""
+    target = Path(path) if path is not None else get_pairing_secret_path()
+    if target.is_file():
+        try:
+            payload = json.loads(target.read_text(encoding="utf-8"))
+            secret = str((payload or {}).get("secret") or "").strip()
+            if len(secret) >= 32:
+                return secret
+        except Exception:
+            pass
+    secret = secrets.token_hex(32)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps({"secret": secret}, indent=2) + "\n", encoding="utf-8")
+    try:
+        target.chmod(0o600)
+    except OSError:
+        pass
+    log.info("[TOOL] Generated local Chrome bridge pairing secret at %s", target.name)
+    return secret
+
+
+def compute_client_proof(secret: str, server_nonce: str, client_nonce: str) -> str:
+    """Compute HMAC-SHA256 hex proof for client -> server authentication."""
+    msg = f"client:{server_nonce}:{client_nonce}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def compute_server_proof(secret: str, client_nonce: str, server_nonce: str) -> str:
+    """Compute HMAC-SHA256 hex proof for server -> client authentication."""
+    msg = f"server:{client_nonce}:{server_nonce}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def verify_client_proof(secret: str, server_nonce: str, client_nonce: str, proof: str) -> bool:
+    """Constant-time verification of client HMAC proof."""
+    if not secret or not server_nonce or not client_nonce or not proof:
+        return False
+    expected = compute_client_proof(secret, server_nonce, client_nonce)
+    return hmac.compare_digest(expected, str(proof).strip().lower())
 
 
 class ChromeBridgeServer:
     """Thread-safe background asyncio WebSocket server talking to chrome_extension/."""
 
-    def __init__(self, host: str = "127.0.0.1", port: int | None = None) -> None:
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int | None = None,
+        secret_path: Path | None = None,
+    ) -> None:
         self._host = host
         self._port = int(port if port is not None else _cfg.BROWSER_BRIDGE_PORT)
+        self._secret_path = Path(secret_path) if secret_path is not None else None
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop_event: asyncio.Event | None = None
         self._started = threading.Event()
         self._client = None
+        self._client_conn_id = 0
+        self._next_conn_id = 0
         self._pending: dict[str, asyncio.Future[Any]] = {}
         self._lock = threading.Lock()
         self._last_error = ""
@@ -118,10 +179,64 @@ class ChromeBridgeServer:
             log.warning("[ERROR] Chrome bridge port %d unavailable: %s", self._port, exc)
             self._started.set()
 
-    async def _handle_client(self, ws) -> None:
+    def _release_client(self, ws, conn_id: int) -> None:
+        """Clear active socket only if it still owns the active connection slot."""
         with self._lock:
+            if self._client is ws and self._client_conn_id == conn_id:
+                self._client = None
+                self._client_conn_id = 0
+                for req_id, fut in list(self._pending.items()):
+                    if not fut.done():
+                        fut.set_exception(RuntimeError("Chrome extension disconnected."))
+                    self._pending.pop(req_id, None)
+                released = True
+            else:
+                released = False
+        if released:
+            log.info("[TOOL] Chrome extension disconnected.")
+
+    async def _authenticate_client(self, ws) -> bool:
+        """Perform mutual HMAC-SHA256 challenge-response handshake before accepting RPCs."""
+        secret = load_or_create_bridge_secret(self._secret_path)
+        server_nonce = secrets.token_hex(16)
+        await ws.send(json.dumps({"type": "auth_challenge", "server_nonce": server_nonce}))
+        try:
+            raw = await asyncio.wait_for(ws.recv(), timeout=AUTH_TIMEOUT_SECONDS)
+            msg = json.loads(raw)
+        except Exception:
+            await ws.send(json.dumps({"type": "auth_failed", "reason": "Authentication timeout or invalid payload."}))
+            await ws.close(code=AUTH_CLOSE_CODE, reason="Unauthorized")
+            return False
+        if not isinstance(msg, dict) or msg.get("type") != "auth_response":
+            await ws.send(json.dumps({"type": "auth_failed", "reason": "Expected auth_response."}))
+            await ws.close(code=AUTH_CLOSE_CODE, reason="Unauthorized")
+            return False
+        client_nonce = str(msg.get("client_nonce") or "").strip()
+        client_proof = str(msg.get("client_proof") or "").strip().lower()
+        if not client_nonce or not verify_client_proof(secret, server_nonce, client_nonce, client_proof):
+            log.warning("[TOOL] Rejected unauthenticated Chrome bridge client.")
+            await ws.send(json.dumps({"type": "auth_failed", "reason": "Invalid pairing proof."}))
+            await ws.close(code=AUTH_CLOSE_CODE, reason="Unauthorized")
+            return False
+        server_proof = compute_server_proof(secret, client_nonce, server_nonce)
+        await ws.send(json.dumps({"type": "auth_ok", "server_proof": server_proof}))
+        return True
+
+    async def _handle_client(self, ws) -> None:
+        if not await self._authenticate_client(ws):
+            return
+        with self._lock:
+            self._next_conn_id += 1
+            conn_id = self._next_conn_id
+            old_client = self._client
             self._client = ws
-        log.info("[TOOL] Chrome extension connected.")
+            self._client_conn_id = conn_id
+        if old_client is not None and old_client is not ws:
+            try:
+                await old_client.close(code=1000, reason="Replaced by newer connection")
+            except Exception:
+                pass
+        log.info("[TOOL] Chrome extension authenticated and connected (conn=%d).", conn_id)
         try:
             async for raw in ws:
                 try:
@@ -141,14 +256,7 @@ class ChromeBridgeServer:
                     else:
                         fut.set_exception(RuntimeError(str(msg.get("error") or "Bridge error")))
         finally:
-            with self._lock:
-                if self._client is ws:
-                    self._client = None
-                for req_id, fut in list(self._pending.items()):
-                    if not fut.done():
-                        fut.set_exception(RuntimeError("Chrome extension disconnected."))
-                    self._pending.pop(req_id, None)
-            log.info("[TOOL] Chrome extension disconnected.")
+            self._release_client(ws, conn_id)
 
     async def _send_rpc(self, method: str, params: dict[str, Any], timeout: float) -> Any:
         with self._lock:

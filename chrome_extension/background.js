@@ -2,11 +2,64 @@
 
 const BRIDGE_URL = "ws://127.0.0.1:17373";
 const KEEPALIVE_ALARM = "mivi-bridge-keepalive";
+const SECRET_STORAGE_KEY = "mivi_bridge_secret";
 const MAX_RETRY_MS = 15000;
 
 let socket = null;
+let activeSocketId = 0;
+let authenticated = false;
 let retryDelayMs = 1500;
 let reconnectTimer = null;
+
+function bytesToHex(buffer) {
+  return Array.from(new Uint8Array(buffer))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function randomHex(byteCount) {
+  const bytes = new Uint8Array(byteCount);
+  crypto.getRandomValues(bytes);
+  return bytesToHex(bytes);
+}
+
+function timingSafeEqualHex(a, b) {
+  const left = String(a || "").toLowerCase();
+  const right = String(b || "").toLowerCase();
+  if (!left || left.length !== right.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < left.length; i += 1) {
+    diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function hmacSha256Hex(secret, message) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(message));
+  return bytesToHex(sig);
+}
+
+function loadStoredSecret() {
+  return new Promise((resolve) => {
+    if (!chrome.storage || !chrome.storage.local) {
+      resolve("");
+      return;
+    }
+    chrome.storage.local.get([SECRET_STORAGE_KEY], (items) => {
+      resolve(String((items && items[SECRET_STORAGE_KEY]) || "").trim());
+    });
+  });
+}
 
 function isHttpUrl(url) {
   try {
@@ -17,9 +70,9 @@ function isHttpUrl(url) {
   }
 }
 
-function sendJson(payload) {
-  if (socket && socket.readyState === WebSocket.OPEN) {
-    socket.send(JSON.stringify(payload));
+function sendJson(ws, payload) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
   }
 }
 
@@ -43,52 +96,157 @@ function scheduleReconnect() {
   }, delay);
 }
 
-function connect() {
-  if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+async function connect(forceReconnect = false) {
+  if (
+    !forceReconnect &&
+    socket &&
+    (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)
+  ) {
     return;
   }
+  const secret = await loadStoredSecret();
+  if (!secret || secret.length < 32) {
+    return;
+  }
+  if (forceReconnect && socket) {
+    const stale = socket;
+    activeSocketId += 1;
+    socket = null;
+    authenticated = false;
+    try {
+      stale.close();
+    } catch {
+      // Ignore close errors.
+    }
+  }
+
+  let ws;
   try {
-    socket = new WebSocket(BRIDGE_URL);
+    ws = new WebSocket(BRIDGE_URL);
   } catch {
     scheduleReconnect();
     return;
   }
+  const myId = (activeSocketId += 1);
+  let myAuth = false;
+  let pendingClientNonce = "";
+  let pendingServerNonce = "";
+  socket = ws;
+  authenticated = false;
 
-  socket.onopen = () => {
+  ws.onopen = () => {
+    if (myId !== activeSocketId) {
+      return;
+    }
     retryDelayMs = 1500;
-    sendJson({ type: "hello", client: "mivi-chrome-bridge", version: "1.0.0" });
   };
 
-  socket.onmessage = async (event) => {
+  ws.onmessage = async (event) => {
+    if (myId !== activeSocketId) {
+      return;
+    }
     let msg;
     try {
       msg = JSON.parse(event.data);
     } catch {
       return;
     }
-    if (!msg || typeof msg.id === "undefined" || !msg.method) {
+    if (!msg || typeof msg !== "object") {
+      return;
+    }
+    if (!myAuth) {
+      if (msg.type === "auth_challenge" && msg.server_nonce) {
+        pendingServerNonce = String(msg.server_nonce);
+        pendingClientNonce = randomHex(16);
+        try {
+          const clientProof = await hmacSha256Hex(
+            secret,
+            `client:${pendingServerNonce}:${pendingClientNonce}`
+          );
+          if (myId !== activeSocketId) {
+            return;
+          }
+          sendJson(ws, {
+            type: "auth_response",
+            client_nonce: pendingClientNonce,
+            client_proof: clientProof,
+          });
+        } catch {
+          try {
+            ws.close();
+          } catch {
+            // Ignore.
+          }
+        }
+        return;
+      }
+      if (msg.type === "auth_ok" && msg.server_proof && pendingClientNonce && pendingServerNonce) {
+        try {
+          const expectedServerProof = await hmacSha256Hex(
+            secret,
+            `server:${pendingClientNonce}:${pendingServerNonce}`
+          );
+          if (myId !== activeSocketId) {
+            return;
+          }
+          if (!timingSafeEqualHex(expectedServerProof, msg.server_proof)) {
+            ws.close();
+            return;
+          }
+          myAuth = true;
+          authenticated = true;
+        } catch {
+          try {
+            ws.close();
+          } catch {
+            // Ignore.
+          }
+        }
+        return;
+      }
+      if (msg.type === "auth_failed") {
+        try {
+          ws.close();
+        } catch {
+          // Ignore.
+        }
+      }
+      return;
+    }
+    if (typeof msg.id === "undefined" || !msg.method) {
       return;
     }
     try {
       const result = await handleRpc(msg.method, msg.params || {});
-      sendJson({ id: msg.id, ok: true, result });
+      if (myId === activeSocketId) {
+        sendJson(ws, { id: msg.id, ok: true, result });
+      }
     } catch (err) {
-      sendJson({
-        id: msg.id,
-        ok: false,
-        error: err && err.message ? err.message : String(err),
-      });
+      if (myId === activeSocketId) {
+        sendJson(ws, {
+          id: msg.id,
+          ok: false,
+          error: err && err.message ? err.message : String(err),
+        });
+      }
     }
   };
 
-  socket.onclose = () => {
+  ws.onclose = () => {
+    if (myId !== activeSocketId) {
+      return;
+    }
     socket = null;
+    authenticated = false;
     scheduleReconnect();
   };
 
-  socket.onerror = () => {
+  ws.onerror = () => {
+    if (myId !== activeSocketId) {
+      return;
+    }
     try {
-      socket.close();
+      ws.close();
     } catch {
       // Ignore close errors.
     }
@@ -387,6 +545,18 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     connect();
   }
 });
+
+if (chrome.runtime.onMessage && chrome.runtime.onMessage.addListener) {
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message && message.type === "mivi_secret_updated") {
+      retryDelayMs = 1500;
+      connect(true);
+      sendResponse({ ok: true, connected: Boolean(authenticated) });
+      return true;
+    }
+    return false;
+  });
+}
 
 ensureAlarm();
 connect();

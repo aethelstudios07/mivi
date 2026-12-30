@@ -7,8 +7,10 @@
     "tabs",
     "scripting",
     "activeTab",
-    "alarms"
+    "alarms",
+    "storage"
   ],
+  "options_page": "options.html",
   "host_permissions": [
     "http://*/*",
     "https://*/*"
