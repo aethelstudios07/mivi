@@ -8,13 +8,21 @@ import io
 import os
 import queue
 import re
+import sys
 import tempfile
 import threading
 import time
+import types
 from collections import deque
 import math
 from pathlib import Path
 from typing import Callable
+
+# Stub optional verifier training helper before openWakeWord is imported so sklearn (~130-145 MB) isn't loaded.
+if "openwakeword.custom_verifier_model" not in sys.modules:
+    _oww_verifier_stub = types.ModuleType("openwakeword.custom_verifier_model")
+    _oww_verifier_stub.train_custom_verifier = None
+    sys.modules["openwakeword.custom_verifier_model"] = _oww_verifier_stub
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 

@@ -427,5 +427,33 @@ class LlmClientReuseAndBudgetTests(unittest.TestCase):
         self.assertIn("unavailable", res["reply"].lower())
 
 
+class OpenWakeWordStubTests(unittest.TestCase):
+    def test_importing_audio_io_stubs_custom_verifier_and_avoids_sklearn(self) -> None:
+        import subprocess
+
+        code = (
+            "import sys; "
+            "sys.path.insert(0, r'" + str(ROOT) + "'); "
+            "import audio_io; "
+            "mod = sys.modules.get('openwakeword.custom_verifier_model'); "
+            "assert mod is not None, 'stub module not registered'; "
+            "assert getattr(mod, 'train_custom_verifier', 'missing') is None, 'train_custom_verifier not None'; "
+            "from openwakeword import Model; "
+            "assert Model is not None; "
+            "assert 'sklearn' not in sys.modules, 'sklearn should not be imported'; "
+            "print('OWW_STUB_OK')"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(ROOT),
+            env={**os.environ, "MIVI_TESTING": "1"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("OWW_STUB_OK", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
