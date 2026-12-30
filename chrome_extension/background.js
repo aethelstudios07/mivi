@@ -111,13 +111,13 @@ async function resolveTab(params) {
   if (typeof params.id === "number") {
     const exact = tabs.find((t) => t.id === params.id);
     if (!exact) {
-      throw new Error(`Tab id ${params.id} not found.`);
+      return { ok: false, reason: `Tab id ${params.id} not found.` };
     }
-    return exact;
+    return { ok: true, tab: exact };
   }
   const needle = String(params.target || params.title || "").trim().toLowerCase();
   if (!needle) {
-    throw new Error("Missing tab id or title/URL target.");
+    return { ok: false, reason: "Missing tab id or title/URL target." };
   }
   const matches = tabs.filter(
     (t) =>
@@ -125,26 +125,20 @@ async function resolveTab(params) {
       (t.url && t.url.toLowerCase().includes(needle))
   );
   if (matches.length === 1) {
-    return matches[0];
+    return { ok: true, tab: matches[0] };
   }
   if (matches.length === 0) {
-    throw new Error(`No Chrome tab matching '${needle}'.`);
+    return { ok: false, reason: `No Chrome tab matching '${needle}'.` };
   }
-  const activeMatch = matches.find((t) => t.active);
-  if (activeMatch) {
-    return activeMatch;
-  }
-  // Prefer shortest title match as mild disambiguation before failing.
-  const exactTitle = matches.filter((t) => t.title.toLowerCase() === needle);
-  if (exactTitle.length === 1) {
-    return exactTitle[0];
-  }
-  throw new Error(
-    `Multiple Chrome tabs match '${needle}': ${matches
-      .slice(0, 3)
-      .map((t) => t.title)
-      .join(", ")}`
-  );
+  const listed = matches
+    .slice(0, 5)
+    .map((t) => t.title || t.url || `tab ${t.id}`)
+    .join(", ");
+  return {
+    ok: false,
+    reason: `Multiple Chrome tabs match '${needle}': ${listed}`,
+    matches: matches.slice(0, 5).map((t) => ({ id: t.id, title: t.title, url: t.url })),
+  };
 }
 
 async function sendToTab(tabId, message) {
@@ -172,23 +166,31 @@ async function handleRpc(method, params) {
     return await listTabs();
   }
   if (method === "switch_tab") {
-    const tab = await resolveTab(params);
+    const resolved = await resolveTab(params);
+    if (!resolved.ok) {
+      return resolved;
+    }
+    const tab = resolved.tab;
     await chrome.tabs.update(tab.id, { active: true });
     if (typeof tab.windowId === "number") {
       await chrome.windows.update(tab.windowId, { focused: true });
     }
     const after = await chrome.tabs.get(tab.id);
     if (!after || !after.active) {
-      throw new Error(`Could not verify tab switch to '${tab.title}'.`);
+      return { ok: false, reason: `Could not verify tab switch to '${tab.title}'.` };
     }
     return { id: after.id, title: after.title || tab.title, url: after.url || tab.url, verified: true };
   }
   if (method === "close_tab") {
-    const tab = await resolveTab(params);
+    const resolved = await resolveTab(params);
+    if (!resolved.ok) {
+      return resolved;
+    }
+    const tab = resolved.tab;
     await chrome.tabs.remove(tab.id);
     const remaining = await chrome.tabs.query({});
     if (remaining.some((t) => t.id === tab.id)) {
-      throw new Error(`Tab '${tab.title}' remained open after close request.`);
+      return { ok: false, reason: `Tab '${tab.title}' remained open after close request.` };
     }
     return { id: tab.id, title: tab.title, url: tab.url, verified: true };
   }
@@ -233,14 +235,15 @@ async function handleRpc(method, params) {
     if (params.id) {
       tab = { id: params.id };
     } else {
-      try {
-        tab = await resolveTab({ target: "youtube.com" });
-        await chrome.tabs.update(tab.id, { active: true });
-        if (typeof tab.windowId === "number") {
-          await chrome.windows.update(tab.windowId, { focused: true });
-        }
-      } catch {
-        tab = await getActiveTab();
+      const target = String(params.target || "youtube.com").trim();
+      const resolved = await resolveTab({ target });
+      if (!resolved.ok) {
+        return resolved;
+      }
+      tab = resolved.tab;
+      await chrome.tabs.update(tab.id, { active: true });
+      if (typeof tab.windowId === "number") {
+        await chrome.windows.update(tab.windowId, { focused: true });
       }
     }
     const res = await sendToTab(tab.id, {
@@ -248,7 +251,7 @@ async function handleRpc(method, params) {
       index: Number(params.index),
     });
     if (!res || !res.ok || !res.verified) {
-      throw new Error((res && (res.reason || res.error)) || "YouTube playback could not be verified.");
+      return { ok: false, verified: false, reason: (res && (res.reason || res.error)) || "YouTube playback could not be verified." };
     }
     return res;
   }
@@ -289,14 +292,25 @@ async function handleRpc(method, params) {
     return res;
   }
   if (method === "click_dom_target") {
-    const tab = params.id ? { id: params.id } : await getActiveTab();
+    let tab;
+    if (params.id) {
+      tab = { id: params.id };
+    } else if (params.tab_target) {
+      const resolved = await resolveTab({ target: params.tab_target });
+      if (!resolved.ok) {
+        return resolved;
+      }
+      tab = resolved.tab;
+    } else {
+      tab = await getActiveTab();
+    }
     const res = await sendToTab(tab.id, {
       action: "click_dom_target",
       target: params.target || null,
       index: params.index ?? null,
     });
     if (!res || !res.ok) {
-      throw new Error((res && res.error) || "DOM target not found.");
+      return { ok: false, reason: (res && (res.reason || res.error)) || "DOM target not found." };
     }
     return res;
   }
@@ -305,16 +319,16 @@ async function handleRpc(method, params) {
     if (params.id) {
       tab = { id: params.id };
     } else if (params.target) {
-      try {
-        tab = await resolveTab({ target: params.target });
-        await chrome.tabs.update(tab.id, { active: true });
-        if (typeof tab.windowId === "number") {
-          await chrome.windows.update(tab.windowId, { focused: true });
-        }
-        await new Promise((r) => setTimeout(r, 150));
-      } catch {
-        tab = await getActiveTab();
+      const resolved = await resolveTab({ target: params.target });
+      if (!resolved.ok) {
+        return resolved;
       }
+      tab = resolved.tab;
+      await chrome.tabs.update(tab.id, { active: true });
+      if (typeof tab.windowId === "number") {
+        await chrome.windows.update(tab.windowId, { focused: true });
+      }
+      await new Promise((r) => setTimeout(r, 150));
     } else {
       tab = await getActiveTab();
     }
@@ -329,18 +343,29 @@ async function handleRpc(method, params) {
           };
     const res = await sendToTab(tab.id, payload);
     if (!res || !res.ok) {
-      throw new Error((res && res.error) || "Could not interact with page input box.");
+      return { ok: false, reason: (res && (res.reason || res.error)) || "Could not interact with page input box." };
     }
     return res;
   }
   if (method === "get_page_summary_text") {
-    const tab = params.id ? { id: params.id } : await getActiveTab();
+    let tab;
+    if (params.id) {
+      tab = { id: params.id };
+    } else if (params.target) {
+      const resolved = await resolveTab({ target: params.target });
+      if (!resolved.ok) {
+        return resolved;
+      }
+      tab = resolved.tab;
+    } else {
+      tab = await getActiveTab();
+    }
     const res = await sendToTab(tab.id, {
       action: "get_page_summary_text",
       maxChars: Number(params.max_chars || 4000),
     });
     if (!res || !res.ok) {
-      throw new Error((res && res.error) || "Couldn't read page text.");
+      return { ok: false, reason: (res && (res.reason || res.error)) || "Couldn't read page text." };
     }
     return res;
   }

@@ -183,6 +183,8 @@ class ChromeBridgeServer:
                 loop,
             )
             result = future.result(timeout=timeout + 0.5)
+            if isinstance(result, dict) and result.get("ok") is False:
+                return False, str(result.get("reason") or result.get("error") or "Chrome bridge action failed.")
             return True, result
         except Exception as exc:
             return False, str(exc) or type(exc).__name__

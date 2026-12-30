@@ -159,5 +159,56 @@ class ExpandedConfirmationsTests(unittest.TestCase):
             )
 
 
+class StrictNamedTabMatchingTests(unittest.TestCase):
+    def test_background_js_rejects_zero_and_ambiguous_named_tabs_without_active_fallback(self) -> None:
+        import shutil
+        import subprocess
+
+        bg_src = (ROOT / "chrome_extension" / "background.js").read_text(encoding="utf-8")
+        self.assertNotIn("if (activeMatch) {\n    return activeMatch;\n  }", bg_src)
+        self.assertNotIn("catch {\n        tab = await getActiveTab();\n      }", bg_src)
+
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node required for offline background.js unit check")
+        script = r"""
+const fs = require('fs');
+const src = fs.readFileSync('chrome_extension/background.js', 'utf8');
+const fakeTabs = [
+  { id: 1, title: 'GitHub - repo A', url: 'https://github.com/a', active: true, windowId: 10 },
+  { id: 2, title: 'GitHub - repo B', url: 'https://github.com/b', active: false, windowId: 10 },
+  { id: 3, title: 'Docs', url: 'https://example.com', active: false, windowId: 10 },
+];
+global.chrome = {
+  tabs: {
+    query: async () => fakeTabs,
+    get: async (id) => fakeTabs.find(t => t.id === id),
+    update: async () => {},
+    remove: async () => {},
+    sendMessage: async () => ({ ok: true, verified: true }),
+  },
+  windows: { update: async () => {}, getAll: async () => [] },
+  scripting: { executeScript: async () => {} },
+  runtime: { onInstalled: { addListener() {} }, onStartup: { addListener() {} } },
+  alarms: { get: (_n, cb) => cb(true), create: () => {}, onAlarm: { addListener() {} } },
+  storage: { local: { get: (_k, cb) => cb({}), set: (_v, cb) => cb && cb() } },
+};
+global.WebSocket = class { static OPEN = 1; static CONNECTING = 0; constructor() { this.readyState = 3; } close() {} };
+global.setTimeout = () => 0;
+eval(src + '\nglobalThis.__handleRpc = handleRpc;\n');
+(async () => {
+  const zero = await globalThis.__handleRpc('switch_tab', { target: 'nonexistent' });
+  const ambig = await globalThis.__handleRpc('close_tab', { target: 'github' });
+  const targetedType = await globalThis.__handleRpc('type_in_page', { target: 'nonexistent', text: 'hi' });
+  if (zero.ok !== false || !String(zero.reason || '').toLowerCase().includes('no')) process.exit(2);
+  if (ambig.ok !== false || !String(ambig.reason || '').includes('repo A') || !String(ambig.reason || '').includes('repo B')) process.exit(3);
+  if (targetedType.ok !== false || !String(targetedType.reason || '').toLowerCase().includes('no')) process.exit(4);
+  console.log('STRICT_TABS_OK');
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        proc = subprocess.run([node, "-e", script], cwd=str(ROOT), capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("STRICT_TABS_OK", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
