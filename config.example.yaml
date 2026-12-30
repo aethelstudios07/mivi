@@ -120,6 +120,9 @@ capture:
   prefer_hardware_encoder: true
   auto_dnd_on_record: false
 
+safety:
+  confirm_terminal_enter: true
+
 plugins:
   core_os: true
   browser: true

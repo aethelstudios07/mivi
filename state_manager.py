@@ -135,6 +135,13 @@ def build_action_summary(tool: str, args: dict[str, Any]) -> str:
             "shutdown": "shut down this computer",
         }
         return labels.get(act, f"run {act}")
-    if tool == "look_and_click":
+    if tool in {"look_and_click", "click_dom_target", "uia_click"}:
         return f"click '{a.get('target', 'target')}' on screen"
+    if tool == "press_key":
+        return f"press hotkey '{a.get('key', '')}'"
+    if tool == "open_file":
+        return f"open executable/script '{a.get('path', '')}'"
+    if tool == "type_text":
+        preview = str(a.get("text") or "")[:40]
+        return f"run '{preview}' with Enter"
     return f"run {tool}"

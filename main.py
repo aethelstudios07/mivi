@@ -1739,7 +1739,7 @@ class MiviController:
                 self._pill.state_changed.emit("error", transcript, reason)
                 continue
             needs_confirm, confirm_reason = self._requires_pending_confirmation(
-                tool_name, tool_args, turn_saw_untrusted
+                tool_name, tool_args, turn_saw_untrusted, active_window=active_window
             )
             if needs_confirm:
                 self._arm_pending_action(

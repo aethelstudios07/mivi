@@ -54,5 +54,110 @@ class SafetyModuleExtractionTests(unittest.TestCase):
         )
 
 
+class ExpandedConfirmationsTests(unittest.TestCase):
+    def test_dangerous_hotkeys_require_confirmation_normal_shortcuts_do_not(self) -> None:
+        import safety
+
+        for combo in ("win+r", "Win+X", "windows+r", "shift+delete", "Shift+Del"):
+            with self.subTest(combo=combo):
+                self.assertEqual(
+                    safety.requires_pending_confirmation("press_key", {"key": combo}, False),
+                    (True, "dangerous_hotkey"),
+                )
+        for safe_combo in ("ctrl+c", "ctrl+v", "ctrl+z", "enter", "alt+tab"):
+            with self.subTest(safe_combo=safe_combo):
+                self.assertEqual(
+                    safety.requires_pending_confirmation("press_key", {"key": safe_combo}, False),
+                    (False, ""),
+                )
+
+    def test_open_file_executables_and_scripts_require_confirmation(self) -> None:
+        import safety
+
+        for ext in (".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".msi", ".lnk", ".reg", ".scr", ".hta", ".jar"):
+            with self.subTest(ext=ext):
+                self.assertEqual(
+                    safety.requires_pending_confirmation("open_file", {"path": f"C:/Downloads/item{ext}"}, False),
+                    (True, "executable_file"),
+                )
+        for safe_ext in (".txt", ".pdf", ".md", ".png", ".docx", ".xlsx"):
+            with self.subTest(safe_ext=safe_ext):
+                self.assertEqual(
+                    safety.requires_pending_confirmation("open_file", {"path": f"C:/Downloads/doc{safe_ext}"}, False),
+                    (False, ""),
+                )
+
+    def test_risky_browser_clicks_require_confirmation(self) -> None:
+        import safety
+
+        self.assertEqual(
+            safety.requires_pending_confirmation("click_dom_target", {"target": "Delete repository"}, False),
+            (True, "risky_click"),
+        )
+        self.assertEqual(
+            safety.requires_pending_confirmation("click_dom_target", {"target": "Open Settings"}, False),
+            (False, ""),
+        )
+        self.assertEqual(
+            safety.requires_pending_confirmation("click_dom_target", {"target": "Open Settings"}, True),
+            (True, "untrusted_content"),
+        )
+
+    def test_terminal_and_run_dialog_enter_confirmation_toggleable(self) -> None:
+        import config
+        import safety
+
+        self.assertTrue(hasattr(config, "SAFETY_CONFIRM_TERMINAL_ENTER"))
+        self.assertTrue(config.SAFETY_CONFIRM_TERMINAL_ENTER)
+        for win in (
+            {"process": "WindowsTerminal.exe", "title": "PowerShell"},
+            {"process": "powershell.exe", "title": "Windows PowerShell"},
+            {"process": "pwsh.exe", "title": "pwsh"},
+            {"process": "cmd.exe", "title": "Command Prompt"},
+            {"process": "explorer.exe", "title": "Run"},
+            {"process": "Code.exe", "title": "Mivi - Terminal"},
+        ):
+            with self.subTest(win=win):
+                self.assertEqual(
+                    safety.requires_pending_confirmation(
+                        "type_text",
+                        {"text": "rm -rf build", "press_enter": True},
+                        False,
+                        active_window=win,
+                    ),
+                    (True, "terminal_enter"),
+                )
+        # Ordinary typing without Enter or in non-terminal window never prompts.
+        self.assertEqual(
+            safety.requires_pending_confirmation(
+                "type_text",
+                {"text": "hello", "press_enter": False},
+                False,
+                active_window={"process": "WindowsTerminal.exe", "title": "PowerShell"},
+            ),
+            (False, ""),
+        )
+        self.assertEqual(
+            safety.requires_pending_confirmation(
+                "type_text",
+                {"text": "hello", "press_enter": True},
+                False,
+                active_window={"process": "notepad.exe", "title": "notes.txt - Notepad"},
+            ),
+            (False, ""),
+        )
+        # Toggle off in config disables terminal-Enter prompt.
+        with patch.object(config, "SAFETY_CONFIRM_TERMINAL_ENTER", False):
+            self.assertEqual(
+                safety.requires_pending_confirmation(
+                    "type_text",
+                    {"text": "echo hi", "press_enter": True},
+                    False,
+                    active_window={"process": "powershell.exe", "title": "PowerShell"},
+                ),
+                (False, ""),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
