@@ -7,9 +7,10 @@ strictly on the main Qt GUI thread via Qt signals.
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import threading
-from typing import Any
+from typing import Any, Callable
 
 from PyQt6.QtCore import QObject, QRect, QRectF, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
@@ -24,17 +25,26 @@ DEFAULT_WALK_TIMEOUT_SECONDS = 1.5
 MIN_BADGE_W = 24.0
 MIN_BADGE_H = 20.0
 EDGE_PAD = 4.0
+MIN_BADGE_SEPARATION_PX = 18.0
 
 _state_lock = threading.Lock()
 _overlay_visible = False
+_overlay_mode = ""
 _overlay_hwnd = 0
+_overlay_tab_id: int | None = None
 _overlay_entries: dict[int, dict[str, Any]] = {}
 
 
 def is_overlay_visible() -> bool:
-    """Thread-safe visibility check (safe to call from fast_router / worker threads)."""
+    """Thread-safe visibility check covering both native PyQt6 and Chrome DOM overlays."""
     with _state_lock:
         return _overlay_visible
+
+
+def get_overlay_mode() -> str:
+    """Return 'native', 'dom', or '' when hidden."""
+    with _state_lock:
+        return _overlay_mode if _overlay_visible else ""
 
 
 def get_overlay_entry(index: int) -> dict[str, Any] | None:
@@ -46,17 +56,29 @@ def get_overlay_entry(index: int) -> dict[str, Any] | None:
         return dict(entry) if entry is not None else None
 
 
-def _set_overlay_state(visible: bool, hwnd: int = 0, entries: list[dict[str, Any]] | None = None) -> None:
-    global _overlay_visible, _overlay_hwnd
+def _set_overlay_state(
+    visible: bool,
+    hwnd: int = 0,
+    entries: list[dict[str, Any]] | None = None,
+    *,
+    mode: str = "native",
+    tab_id: int | None = None,
+) -> tuple[str, int | None]:
+    """Update shared overlay state and return previous (mode, tab_id)."""
+    global _overlay_visible, _overlay_mode, _overlay_hwnd, _overlay_tab_id
     with _state_lock:
+        prev = (_overlay_mode if _overlay_visible else "", _overlay_tab_id)
         _overlay_visible = bool(visible)
+        _overlay_mode = str(mode or "native") if visible else ""
         _overlay_hwnd = int(hwnd or 0) if visible else 0
+        _overlay_tab_id = int(tab_id) if (visible and tab_id is not None) else None
         _overlay_entries.clear()
         if visible and entries:
             for item in entries:
                 idx = int(item.get("index") or 0)
                 if idx > 0:
                     _overlay_entries[idx] = dict(item)
+        return prev
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -201,15 +223,20 @@ def compute_overlay_layout(
     gx, gy, gw, gh = overlay_geom
 
     entries: list[dict[str, Any]] = []
+    placed_points: list[tuple[float, float]] = []
     for raw, (left, top, right, bottom) in valid_raw:
         lx, ly = physical_to_logical_point(left, top, mon_list)
         lrx, lry = physical_to_logical_point(right, bottom, mon_list)
-        idx = len(entries) + 1
-        est_bw = max(MIN_BADGE_W, 12.0 + 7.5 * len(str(idx)))
+        next_idx = len(entries) + 1
+        est_bw = max(MIN_BADGE_W, 12.0 + 7.5 * len(str(next_idx)))
         local_x = _clamp(lx - gx, EDGE_PAD, gw - est_bw - EDGE_PAD)
         local_y = _clamp(ly - gy, EDGE_PAD, gh - MIN_BADGE_H - EDGE_PAD)
+        # Final 18px spatial collision filter so two badges never stack on top of each other.
+        if any(math.hypot(local_x - px, local_y - py) < MIN_BADGE_SEPARATION_PX for px, py in placed_points):
+            continue
+        placed_points.append((local_x, local_y))
         entries.append({
-            "index": idx,
+            "index": next_idx,
             "name": str(raw.get("name") or "").strip(),
             "automation_id": str(raw.get("automation_id") or "").strip(),
             "control_type": str(raw.get("control_type") or "").strip(),
@@ -362,6 +389,7 @@ class NumberOverlayWidget(QWidget):
         w = float(max(1, self.width()))
         h = float(max(1, self.height()))
 
+        drawn_points: list[tuple[float, float]] = []
         for entry in self._entries:
             label = str(entry["index"])
             tw = fm.horizontalAdvance(label)
@@ -370,6 +398,9 @@ class NumberOverlayWidget(QWidget):
             raw_x, raw_y = entry["local_pos"]
             bx = _clamp(raw_x, EDGE_PAD, w - bw - EDGE_PAD)
             by = _clamp(raw_y, EDGE_PAD, h - bh - EDGE_PAD)
+            if any(math.hypot(bx - px, by - py) < MIN_BADGE_SEPARATION_PX for px, py in drawn_points):
+                continue
+            drawn_points.append((bx, by))
             rect = QRectF(bx, by, bw, bh)
             painter.setBrush(QColor(13, 14, 18, 235))  # #0D0E12 @ 235 alpha
             painter.setPen(QPen(QColor("#F5F7FA"), 1.5))
@@ -383,18 +414,39 @@ class NumberOverlayController(QObject):
     """Thread-safe signal bridge ensuring all overlay Qt calls stay on the GUI thread."""
 
     show_requested = pyqtSignal(int, object)
+    watch_dom_requested = pyqtSignal(int)
     hide_requested = pyqtSignal()
 
-    def __init__(self, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        parent: QObject | None = None,
+        dom_hide_callback: Callable[[int | None], None] | None = None,
+    ) -> None:
         super().__init__(parent)
         self._widget: NumberOverlayWidget | None = None
+        self._dom_hide_callback = dom_hide_callback
         self._target_hwnd = 0
         self._target_rect: tuple[int, int, int, int] | None = None
         self._watch_timer = QTimer(self)
         self._watch_timer.setInterval(120)
         self._watch_timer.timeout.connect(self._check_window_and_escape)
         self.show_requested.connect(self._show_on_gui)
+        self.watch_dom_requested.connect(self._watch_dom_on_gui)
         self.hide_requested.connect(self._hide_on_gui)
+
+    def set_dom_hide_callback(self, callback: Callable[[int | None], None] | None) -> None:
+        self._dom_hide_callback = callback
+
+    def _dispatch_dom_hide(self, tab_id: int | None) -> None:
+        cb = self._dom_hide_callback
+        if cb is None:
+            return
+        threading.Thread(
+            target=cb,
+            args=(tab_id,),
+            name="MiviHideDomNumbers",
+            daemon=True,
+        ).start()
 
     def _snapshot_window_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
         if os.name != "nt" or not hwnd:
@@ -408,7 +460,7 @@ class NumberOverlayController(QObject):
             return None
 
     def request_show(self, hwnd: int, elements: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Thread-safe entry point callable from voice worker threads."""
+        """Thread-safe entry point for the native PyQt6 UIA overlay."""
         win_rect = self._snapshot_window_rect(int(hwnd or 0))
         geom, dpr, entries, _qt_screen = compute_overlay_layout(
             elements, target_window_rect=win_rect, limit=DEFAULT_OVERLAY_LIMIT
@@ -416,20 +468,63 @@ class NumberOverlayController(QObject):
         if not entries:
             self.request_hide()
             return []
-        _set_overlay_state(True, hwnd=hwnd, entries=entries)
+        prev_mode, prev_tab_id = _set_overlay_state(True, hwnd=hwnd, entries=entries, mode="native")
+        if prev_mode == "dom":
+            self._dispatch_dom_hide(prev_tab_id)
         self.show_requested.emit(int(hwnd or 0), {"entries": entries, "geom": geom, "dpr": dpr})
         return entries
 
-    def request_hide(self) -> None:
-        """Thread-safe hide entry point callable from any thread."""
-        _set_overlay_state(False)
+    def set_dom_overlay(
+        self,
+        hwnd: int,
+        items: list[dict[str, Any]],
+        tab_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Track an active Chrome DOM overlay so fast_router and Escape/focus watchers stay in sync."""
+        normalized: list[dict[str, Any]] = []
+        for raw in items or []:
+            idx = int(raw.get("index") or 0)
+            if idx <= 0:
+                continue
+            label = str(raw.get("label") or raw.get("name") or raw.get("tag") or f"element {idx}").strip()
+            normalized.append({
+                "index": idx,
+                "name": label,
+                "label": label,
+                "tag": str(raw.get("tag") or "").strip(),
+                "href": str(raw.get("href") or "").strip(),
+                "tab_id": int(tab_id) if tab_id is not None else None,
+            })
+        if not normalized:
+            self.request_hide()
+            return []
+        _set_overlay_state(True, hwnd=hwnd, entries=normalized, mode="dom", tab_id=tab_id)
+        self.watch_dom_requested.emit(int(hwnd or 0))
+        return normalized
+
+    def request_hide(self, *, send_dom_hide: bool = True) -> None:
+        """Thread-safe hide entry point clearing native and/or Chrome DOM overlays."""
+        prev_mode, prev_tab_id = _set_overlay_state(False)
+        if send_dom_hide and prev_mode == "dom":
+            self._dispatch_dom_hide(prev_tab_id)
         self.hide_requested.emit()
 
     def get_entry(self, index: int) -> dict[str, Any] | None:
         return get_overlay_entry(index)
 
+    def get_mode(self) -> str:
+        return get_overlay_mode()
+
     def is_visible(self) -> bool:
         return is_overlay_visible()
+
+    @pyqtSlot(int)
+    def _watch_dom_on_gui(self, hwnd: int) -> None:
+        if self._widget is not None:
+            self._widget.hide()
+        self._target_hwnd = int(hwnd or 0)
+        self._target_rect = self._snapshot_window_rect(self._target_hwnd)
+        self._watch_timer.start()
 
     @pyqtSlot(int, object)
     def _show_on_gui(self, hwnd: int, payload: object) -> None:
@@ -483,7 +578,9 @@ class NumberOverlayController(QObject):
         self._watch_timer.stop()
         self._target_hwnd = 0
         self._target_rect = None
-        _set_overlay_state(False)
+        prev_mode, prev_tab_id = _set_overlay_state(False)
+        if prev_mode == "dom":
+            self._dispatch_dom_hide(prev_tab_id)
         if self._widget is not None:
             self._widget.hide()
 

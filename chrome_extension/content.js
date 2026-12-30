@@ -797,9 +797,216 @@
     return { ok: true, label: elementLabel(best) };
   }
 
+  const OVERLAY_ROOT_ID = "mivi-number-overlay-root";
+  const NUMBER_SELECTOR = [
+    "a[href]",
+    "button",
+    'input:not([type="hidden"])',
+    "textarea",
+    "select",
+    '[role="button"]',
+    '[role="link"]',
+    '[role="tab"]',
+    '[role="menuitem"]',
+    '[contenteditable="true"]',
+  ].join(", ");
+  const numberedElements = new Map();
+  let overlayCleanup = null;
+
+  function hideDomNumbers() {
+    if (typeof overlayCleanup === "function") {
+      try {
+        overlayCleanup();
+      } catch {
+        // Ignore cleanup errors.
+      }
+      overlayCleanup = null;
+    }
+    const existing = document.getElementById(OVERLAY_ROOT_ID);
+    if (existing && existing.parentNode) {
+      existing.parentNode.removeChild(existing);
+    }
+    numberedElements.clear();
+    return { ok: true, hidden: true };
+  }
+
+  function isElementCovered(el, rect, vw, vh) {
+    if (typeof document.elementFromPoint !== "function") {
+      return false;
+    }
+    const cx = Math.max(0, Math.min(vw - 1, rect.left + rect.width / 2));
+    const cy = Math.max(0, Math.min(vh - 1, rect.top + rect.height / 2));
+    const hit = document.elementFromPoint(cx, cy);
+    if (!hit) {
+      return false;
+    }
+    return !(hit === el || (el.contains && el.contains(hit)) || (hit.contains && hit.contains(el)));
+  }
+
+  function showDomNumbers(limit) {
+    hideDomNumbers();
+    const maxItems = Math.max(1, Math.min(80, Number(limit || 40)));
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+    const nodes = Array.from(document.querySelectorAll(NUMBER_SELECTOR));
+    const candidates = [];
+
+    for (const el of nodes) {
+      if (!el || el.id === OVERLAY_ROOT_ID) continue;
+      if (el.closest && el.closest(`#${OVERLAY_ROOT_ID}`)) continue;
+      if (el.disabled || (el.getAttribute && el.getAttribute("aria-disabled") === "true")) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 6 || rect.height < 6) continue;
+      if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= vh || rect.left >= vw) continue;
+      if (!isVisible(el)) continue;
+      const style = window.getComputedStyle(el);
+      if (style.pointerEvents === "none") continue;
+      if (isElementCovered(el, rect, vw, vh)) continue;
+
+      const label = elementLabel(el).slice(0, 120);
+      const bx = Math.max(4, Math.min(vw - 28, Math.round(rect.left)));
+      const by = Math.max(4, Math.min(vh - 24, Math.round(rect.top)));
+      candidates.push({
+        el,
+        bx,
+        by,
+        top: rect.top,
+        left: rect.left,
+        label: label || String(el.tagName || "").toLowerCase(),
+        tag: String(el.tagName || "").toLowerCase(),
+        href: el.href ? String(el.href).slice(0, 240) : "",
+      });
+    }
+
+    // Visual reading order: row-bucketed top (12px tolerance), then left ascending.
+    candidates.sort((a, b) => a.top - b.top);
+    const rows = [];
+    for (const cand of candidates) {
+      const lastRow = rows[rows.length - 1];
+      if (lastRow && Math.abs(cand.top - lastRow.anchorTop) <= 12) {
+        lastRow.items.push(cand);
+      } else {
+        rows.push({ anchorTop: cand.top, items: [cand] });
+      }
+    }
+    const ordered = [];
+    for (const row of rows) {
+      row.items.sort((a, b) => a.left - b.left);
+      for (const item of row.items) {
+        ordered.push(item);
+      }
+    }
+
+    // Deduplicate overlapping badges within 18px.
+    const chosen = [];
+    for (const cand of ordered) {
+      if (chosen.length >= maxItems) break;
+      const collides = chosen.some(
+        (prev) => Math.hypot(cand.bx - prev.bx, cand.by - prev.by) < 18
+      );
+      if (collides) continue;
+      chosen.push(cand);
+    }
+
+    if (!chosen.length) {
+      return { ok: true, count: 0, items: [] };
+    }
+
+    const host = document.createElement("div");
+    host.id = OVERLAY_ROOT_ID;
+    host.style.cssText =
+      "position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483647;margin:0;padding:0;border:0;background:transparent;";
+    const shadow = host.attachShadow({ mode: "open" });
+
+    const items = [];
+    for (let i = 0; i < chosen.length; i += 1) {
+      const entry = chosen[i];
+      const index = i + 1;
+      numberedElements.set(index, entry.el);
+      const badge = document.createElement("div");
+      badge.textContent = String(index);
+      badge.style.cssText =
+        `position:fixed;left:${entry.bx}px;top:${entry.by}px;min-width:24px;height:20px;padding:0 5px;` +
+        "display:flex;align-items:center;justify-content:center;box-sizing:border-box;" +
+        "background:rgba(13,14,18,0.92);color:#FFFFFF;border:1.5px solid #F5F7FA;" +
+        "border-radius:6px;font:700 11px/1 'Segoe UI',system-ui,sans-serif;" +
+        "pointer-events:none;box-shadow:0 1px 4px rgba(0,0,0,0.45);";
+      shadow.appendChild(badge);
+      items.push({
+        index,
+        label: entry.label,
+        tag: entry.tag,
+        href: entry.href,
+      });
+    }
+    (document.documentElement || document.body).appendChild(host);
+
+    const onScrollOrResize = () => hideDomNumbers();
+    const onKeyDown = (ev) => {
+      if (ev && ev.key === "Escape") {
+        hideDomNumbers();
+      }
+    };
+    const onNav = () => hideDomNumbers();
+    window.addEventListener("scroll", onScrollOrResize, { passive: true, capture: true });
+    window.addEventListener("resize", onScrollOrResize, { passive: true });
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("pagehide", onNav);
+    window.addEventListener("hashchange", onNav);
+    window.addEventListener("popstate", onNav);
+    overlayCleanup = () => {
+      window.removeEventListener("scroll", onScrollOrResize, true);
+      window.removeEventListener("resize", onScrollOrResize);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("pagehide", onNav);
+      window.removeEventListener("hashchange", onNav);
+      window.removeEventListener("popstate", onNav);
+    };
+
+    return { ok: true, count: items.length, items };
+  }
+
+  function clickDomNumber(index) {
+    const idx = Number(index);
+    const el = numberedElements.get(idx);
+    hideDomNumbers();
+    if (!el || !el.isConnected) {
+      return { ok: false, verified: false, reason: `Number ${idx} is no longer available on this page.` };
+    }
+    if (!isVisible(el)) {
+      return { ok: false, verified: false, reason: `Element ${idx} is no longer visible.` };
+    }
+    const label = elementLabel(el).slice(0, 120);
+    const tag = String(el.tagName || "").toLowerCase();
+    el.scrollIntoView({ block: "center", inline: "center" });
+    if (tag === "input" || tag === "textarea" || tag === "select" || el.isContentEditable) {
+      el.focus();
+    }
+    el.click();
+    return {
+      ok: true,
+      verified: true,
+      index: idx,
+      label: label || tag,
+      tag,
+    };
+  }
+
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || !message.action) {
       return false;
+    }
+    if (message.action === "show_dom_numbers") {
+      sendResponse(showDomNumbers(message.limit || 40));
+      return true;
+    }
+    if (message.action === "click_dom_number") {
+      sendResponse(clickDomNumber(message.index));
+      return true;
+    }
+    if (message.action === "hide_dom_numbers") {
+      sendResponse(hideDomNumbers());
+      return true;
     }
     if (message.action === "focus_input") {
       sendResponse(focusInput(message.target || ""));

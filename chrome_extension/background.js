@@ -2,6 +2,7 @@
 
 const BRIDGE_URL = "ws://127.0.0.1:17373";
 const KEEPALIVE_ALARM = "mivi-bridge-keepalive";
+const HEARTBEAT_MS = 20000;
 const SECRET_STORAGE_KEY = "mivi_bridge_secret";
 const MAX_RETRY_MS = 15000;
 
@@ -10,6 +11,25 @@ let activeSocketId = 0;
 let authenticated = false;
 let retryDelayMs = 1500;
 let reconnectTimer = null;
+let heartbeatTimer = null;
+
+function stopHeartbeat() {
+  if (heartbeatTimer !== null) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+}
+
+function startHeartbeat(ws, myId) {
+  stopHeartbeat();
+  heartbeatTimer = setInterval(() => {
+    if (myId !== activeSocketId || !authenticated || !ws || ws.readyState !== WebSocket.OPEN) {
+      stopHeartbeat();
+      return;
+    }
+    sendJson(ws, { type: "ping" });
+  }, HEARTBEAT_MS);
+}
 
 function bytesToHex(buffer) {
   return Array.from(new Uint8Array(buffer))
@@ -113,6 +133,7 @@ async function connect(forceReconnect = false) {
     activeSocketId += 1;
     socket = null;
     authenticated = false;
+    stopHeartbeat();
     try {
       stale.close();
     } catch {
@@ -195,6 +216,7 @@ async function connect(forceReconnect = false) {
           }
           myAuth = true;
           authenticated = true;
+          startHeartbeat(ws, myId);
         } catch {
           try {
             ws.close();
@@ -211,6 +233,13 @@ async function connect(forceReconnect = false) {
           // Ignore.
         }
       }
+      return;
+    }
+    if (msg.type === "ping") {
+      sendJson(ws, { type: "pong" });
+      return;
+    }
+    if (msg.type === "pong") {
       return;
     }
     if (typeof msg.id === "undefined" || !msg.method) {
@@ -236,6 +265,7 @@ async function connect(forceReconnect = false) {
     if (myId !== activeSocketId) {
       return;
     }
+    stopHeartbeat();
     socket = null;
     authenticated = false;
     scheduleReconnect();
@@ -527,6 +557,66 @@ async function handleRpc(method, params) {
     }
     return res;
   }
+  if (method === "show_dom_numbers") {
+    let tab;
+    if (params.id) {
+      tab = await chrome.tabs.get(params.id);
+    } else {
+      tab = await getActiveTab();
+    }
+    if (!tab || !isHttpUrl(tab.url || "")) {
+      return { ok: false, reason: "Active Chrome tab is not an http(s) webpage." };
+    }
+    const res = await sendToTab(tab.id, {
+      action: "show_dom_numbers",
+      limit: Number(params.limit || 40),
+    });
+    if (!res || !res.ok) {
+      return { ok: false, reason: (res && (res.reason || res.error)) || "Could not number DOM elements." };
+    }
+    return { ...res, tabId: tab.id, url: tab.url || "" };
+  }
+  if (method === "click_dom_number") {
+    let tab;
+    if (params.id) {
+      tab = { id: params.id };
+    } else {
+      tab = await getActiveTab();
+    }
+    const res = await sendToTab(tab.id, {
+      action: "click_dom_number",
+      index: Number(params.index),
+    });
+    if (!res || !res.ok) {
+      return { ok: false, verified: false, reason: (res && (res.reason || res.error)) || "DOM number not found." };
+    }
+    return res;
+  }
+  if (method === "hide_dom_numbers") {
+    let tab;
+    if (params.id) {
+      try {
+        tab = await chrome.tabs.get(params.id);
+      } catch {
+        return { ok: true, hidden: true };
+      }
+    } else {
+      try {
+        tab = await getActiveTab();
+      } catch {
+        return { ok: true, hidden: true };
+      }
+    }
+    if (!tab || !isHttpUrl(tab.url || "")) {
+      return { ok: true, hidden: true };
+    }
+    try {
+      const res = await sendToTab(tab.id, { action: "hide_dom_numbers" });
+      return res || { ok: true, hidden: true };
+    } catch {
+      return { ok: true, hidden: true };
+    }
+  }
   throw new Error(`Unsupported method: ${method}`);
 }
 
@@ -542,7 +632,11 @@ chrome.runtime.onStartup.addListener(() => {
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === KEEPALIVE_ALARM) {
-    connect();
+    if (socket && socket.readyState === WebSocket.OPEN && authenticated) {
+      sendJson(socket, { type: "ping" });
+    } else {
+      connect();
+    }
   }
 });
 

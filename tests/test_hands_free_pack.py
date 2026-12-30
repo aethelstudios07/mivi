@@ -563,5 +563,165 @@ class FollowUpListeningTests(unittest.TestCase):
         fake_am.set_mode.assert_called_with(main.AudioMode.IDLE_WAKE)
 
 
+class DomNumberingAndBridgeFixesTests(unittest.TestCase):
+    def test_uia_bfs_finds_shallow_buttons_and_dedupes_overlapping_rects(self) -> None:
+        import uia_tools
+
+        class _Node:
+            def __init__(self, name: str, ctype: str, rect: tuple[int, int, int, int], children=None, auto_id: str = "", offscreen: bool = False, enabled: bool = True) -> None:
+                self.Name = name
+                self.ControlTypeName = ctype
+                self.AutomationId = auto_id
+                self.IsOffscreen = offscreen
+                self.IsEnabled = enabled
+                self.BoundingRectangle = Mock(left=rect[0], top=rect[1], right=rect[2], bottom=rect[3])
+                self._children = children or []
+
+            def GetChildren(self):
+                return self._children
+
+        # Build a deep distracting chain (depth 1..5) alongside a shallow sibling visible button.
+        deep_leaf = _Node("Deep", "ButtonControl", (100, 500, 180, 530))
+        deep_chain = _Node("Wrap4", "PaneControl", (0, 0, 1920, 1080), [deep_leaf])
+        deep_chain = _Node("Wrap3", "PaneControl", (0, 0, 1920, 1080), [deep_chain])
+        deep_chain = _Node("Wrap2", "PaneControl", (0, 0, 1920, 1080), [deep_chain])
+        shallow_btn = _Node("Save", "ButtonControl", (200, 200, 280, 230))
+        # Overlapping Chrome Maximize/Restore pair at (1828, 4).
+        max_btn = _Node("Maximize", "ButtonControl", (1828, 4, 1874, 34), auto_id="Maximize")
+        restore_btn = _Node("Restore", "ButtonControl", (1828, 4, 1874, 34), auto_id="Restore")
+        root = _Node("Chrome", "WindowControl", (0, 0, 1920, 1080), [deep_chain, max_btn, restore_btn, shallow_btn])
+
+        fake_auto = Mock()
+        fake_auto.ControlFromHandle.return_value = root
+        cm = Mock()
+        cm.__enter__ = Mock(return_value=None)
+        cm.__exit__ = Mock(return_value=False)
+        fake_auto.UIAutomationInitializerInThread.return_value = cm
+
+        with patch("os.name", "nt"), patch.dict(sys.modules, {"uiautomation": fake_auto}):
+            items = uia_tools.uia_list_elements(max_depth=5, limit=10, hwnd=555, timeout_seconds=1.5)
+
+        names = [i["name"] for i in items]
+        self.assertIn("Save", names)
+        # Client control 'Save' prioritized ahead of titlebar chrome.
+        self.assertEqual(names[0], "Save")
+        # Duplicate overlapping Maximize/Restore at (1828, 4) collapsed to ONE badge.
+        top_right = [i for i in items if i["rect"][0] == 1828 and i["rect"][1] == 4]
+        self.assertEqual(len(top_right), 1)
+
+    def test_chrome_https_uses_dom_numbers_and_enforces_safety_gate_on_risky_label(self) -> None:
+        import chrome_bridge
+        import number_overlay
+
+        ctrl = _make_controller()
+        number_overlay._set_overlay_state(False)
+        dom_items = [
+            {"index": 1, "label": "Delete chat", "tag": "button", "href": ""},
+            {"index": 2, "label": "New chat", "tag": "button", "href": ""},
+        ]
+        with patch.dict(config.FEATURES, {"show_numbers": True}), \
+             patch.object(chrome_bridge, "is_connected", return_value=True), \
+             patch.object(chrome_bridge, "show_dom_numbers", return_value=(True, {"ok": True, "count": 2, "tabId": 9, "items": dom_items})) as show_dom, \
+             patch("uia_tools.uia_list_elements") as uia_walk:
+            ctrl._handle_number_overlay_command(
+                "show_numbers", {}, transcript="show numbers",
+                session_id=ctrl._session_id, cancel_event=ctrl._active_cancel,
+                active_window={"hwnd": 321, "process": "chrome.exe", "title": "Chat"},
+                turn_saw_untrusted=False, from_text=True,
+            )
+        show_dom.assert_called_once()
+        uia_walk.assert_not_called()
+        self.assertTrue(number_overlay.is_overlay_visible())
+        self.assertEqual(number_overlay.get_overlay_mode(), "dom")
+
+        # Risky DOM badge MUST hide overlay, arm PendingAction, and NEVER call click_dom_number!
+        with patch.dict(config.FEATURES, {"show_numbers": True}), \
+             patch.object(chrome_bridge, "is_connected", return_value=True), \
+             patch.object(chrome_bridge, "hide_dom_numbers") as hide_dom, \
+             patch.object(chrome_bridge, "click_dom_number") as click_dom, \
+             patch.object(ctrl, "_arm_pending_action") as arm_mock:
+            ctrl._handle_number_overlay_command(
+                "click_number", {"index": 1}, transcript="click 1",
+                session_id=ctrl._session_id, cancel_event=ctrl._active_cancel,
+                active_window={"hwnd": 321, "process": "chrome.exe", "title": "Chat"},
+                turn_saw_untrusted=False, from_text=True,
+            )
+        click_dom.assert_not_called()
+        arm_mock.assert_called_once()
+        self.assertEqual(arm_mock.call_args.args[0], "click_dom_target")
+        self.assertFalse(number_overlay.is_overlay_visible())
+
+        # Safe DOM badge calls click_dom_number directly.
+        ctrl._number_overlay.set_dom_overlay(321, dom_items, tab_id=9)
+        with patch.dict(config.FEATURES, {"show_numbers": True}), \
+             patch.object(chrome_bridge, "click_dom_number", return_value=(True, {"ok": True, "verified": True})) as click_dom:
+            ctrl._handle_number_overlay_command(
+                "click_number", {"index": 2}, transcript="click 2",
+                session_id=ctrl._session_id, cancel_event=ctrl._active_cancel,
+                active_window={"hwnd": 321, "process": "chrome.exe", "title": "Chat"},
+                turn_saw_untrusted=False, from_text=True,
+            )
+        click_dom.assert_called_once_with(2, tab_id=9)
+        self.assertFalse(number_overlay.is_overlay_visible())
+        del hide_dom
+
+    def test_chrome_bridge_heartbeat_and_timeout_leave_no_hung_futures(self) -> None:
+        import asyncio
+        import json
+        import tempfile
+        import chrome_bridge
+
+        class _FakeWs:
+            def __init__(self, incoming):
+                self._incoming = list(incoming)
+                self.sent = []
+                self.state = type("S", (), {"name": "OPEN"})()
+
+            async def send(self, data):
+                self.sent.append(json.loads(data))
+
+            async def recv(self):
+                val = self._incoming.pop(0)
+                return val(self) if callable(val) else json.dumps(val)
+
+            async def close(self, code=1000, reason=""):
+                self.state = type("S", (), {"name": "CLOSED"})()
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if not self._incoming:
+                    raise StopAsyncIteration
+                val = self._incoming.pop(0)
+                return val(self) if callable(val) else json.dumps(val)
+
+        async def scenario():
+            with tempfile.TemporaryDirectory() as tmp:
+                sp = Path(tmp) / "s.json"
+                secret = chrome_bridge.load_or_create_bridge_secret(sp)
+                srv = chrome_bridge.ChromeBridgeServer(secret_path=sp)
+
+                def auth_reply(ws):
+                    s_nonce = ws.sent[0]["server_nonce"]
+                    proof = chrome_bridge.compute_client_proof(secret, s_nonce, "cli1")
+                    return json.dumps({"type": "auth_response", "client_nonce": "cli1", "client_proof": proof})
+
+                ws = _FakeWs([auth_reply, {"type": "ping"}])
+                await srv._handle_client(ws)
+                # Server must reply {"type": "pong"} to client ping.
+                self.assertIn({"type": "pong"}, ws.sent)
+
+                # Timeout cleans up pending dict completely (no hung futures).
+                silent_ws = _FakeWs([])
+                srv._client = silent_ws
+                srv._client_conn_id = 5
+                with self.assertRaises(asyncio.TimeoutError):
+                    await srv._send_rpc("list_tabs", {}, timeout=0.05)
+                self.assertEqual(srv._pending, {})
+
+        asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     unittest.main()

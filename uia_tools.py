@@ -7,9 +7,11 @@ respecting Per-Monitor DPI awareness configured by ``main.py``.
 from __future__ import annotations
 
 import difflib
+import math
 import os
 import re
 import time
+from collections import deque
 from typing import Any
 
 import pyautogui
@@ -22,14 +24,17 @@ log = get_logger("uia")
 
 INTERACTIVE_CONTROL_TYPES: tuple[str, ...] = (
     "ButtonControl",
-    "EditControl",
+    "HyperlinkControl",
     "TabItemControl",
     "MenuItemControl",
-    "ListItemControl",
-    "HyperlinkControl",
+    "EditControl",
+    "ComboBoxControl",
     "CheckBoxControl",
+    "ListItemControl",
+    "TreeItemControl",
 )
 _INTERACTIVE_SET = frozenset(INTERACTIVE_CONTROL_TYPES)
+_TITLEBAR_AUTO_IDS = frozenset({"Minimize", "Maximize", "Restore", "Close", "SystemMenuBar"})
 
 RISKY_TARGET_RE = _safety.RISKY_TARGET_RE
 SENSITIVE_FIELD_RE = re.compile(
@@ -101,14 +106,41 @@ def _rect_to_list(rect: Any) -> list[int] | None:
     return [left, top, right, bottom]
 
 
+def _is_duplicate_rect(rect: list[int], existing_rects: list[list[int]], min_dist_px: float) -> bool:
+    if min_dist_px <= 0.0:
+        return False
+    cx = (rect[0] + rect[2]) / 2.0
+    cy = (rect[1] + rect[3]) / 2.0
+    for other in existing_rects:
+        if math.hypot(rect[0] - other[0], rect[1] - other[1]) < min_dist_px:
+            return True
+        ocx = (other[0] + other[2]) / 2.0
+        ocy = (other[1] + other[3]) / 2.0
+        if math.hypot(cx - ocx, cy - ocy) < min_dist_px:
+            return True
+    return False
+
+
+def _is_titlebar_chrome(rect: list[int], name: str, auto_id: str, win_top: int | None) -> bool:
+    if auto_id in _TITLEBAR_AUTO_IDS:
+        return True
+    if win_top is not None and rect[1] <= win_top + 42:
+        low_name = (name or "").strip().lower()
+        if low_name in {"minimize", "maximize", "restore", "close", "system"}:
+            return True
+    return False
+
+
 def _walk_controls(
     hwnd: int,
     max_depth: int = 5,
     limit: int = 60,
     allowed_types: frozenset[str] | None = None,
     timeout_seconds: float | None = None,
+    dedupe_px: float = 0.0,
+    prioritize_client: bool = False,
 ) -> list[tuple[dict[str, Any], Any]]:
-    """Inspect visible interactive controls beneath ``hwnd`` up to ``max_depth``."""
+    """Inspect visible interactive controls beneath ``hwnd`` via BFS up to ``max_depth``."""
     if os.name != "nt" or not hwnd:
         return []
     try:
@@ -117,7 +149,9 @@ def _walk_controls(
         return []
 
     wanted = allowed_types if allowed_types is not None else _INTERACTIVE_SET
-    results: list[tuple[dict[str, Any], Any]] = []
+    client_results: list[tuple[dict[str, Any], Any]] = []
+    chrome_results: list[tuple[dict[str, Any], Any]] = []
+    seen_rects: list[list[int]] = []
     max_d = max(1, min(10, int(max_depth)))
     max_items = max(1, min(250, int(limit)))
     deadline = (
@@ -130,27 +164,33 @@ def _walk_controls(
         root = auto.ControlFromHandle(hwnd)
         if root is None:
             return
-        stack: list[tuple[Any, int]] = [(root, 0)]
-        while stack and len(results) < max_items:
+        root_rect = _rect_to_list(getattr(root, "BoundingRectangle", None))
+        win_top = root_rect[1] if root_rect is not None else None
+        queue: deque[tuple[Any, int]] = deque([(root, 0)])
+        # Allow scanning slightly more nodes when prioritizing client controls over titlebar buttons.
+        while queue and (len(client_results) < max_items):
+            if not prioritize_client and (len(client_results) + len(chrome_results)) >= max_items:
+                break
             if deadline is not None and time.monotonic() >= deadline:
                 log.info(
-                    "[UIA] Walk hit timeout (%.2fs) on hwnd=%s after %d element(s)",
+                    "[UIA] BFS walk hit timeout (%.2fs) on hwnd=%s after %d client / %d chrome element(s)",
                     float(timeout_seconds or 0.0),
                     hwnd,
-                    len(results),
+                    len(client_results),
+                    len(chrome_results),
                 )
                 break
-            node, depth = stack.pop()
+            node, depth = queue.popleft()
             try:
                 ctype = str(node.ControlTypeName or "")
                 if depth > 0 and ctype in wanted:
-                    if not getattr(node, "IsOffscreen", False):
+                    if not getattr(node, "IsOffscreen", False) and getattr(node, "IsEnabled", True) is not False:
                         rect = _rect_to_list(getattr(node, "BoundingRectangle", None))
                         if rect is not None:
                             name = str(getattr(node, "Name", "") or "").strip()
                             auto_id = str(getattr(node, "AutomationId", "") or "").strip()
-                            if name or auto_id:
-                                results.append((
+                            if (name or auto_id) and not _is_duplicate_rect(rect, seen_rects, dedupe_px):
+                                item = (
                                     {
                                         "name": name,
                                         "automation_id": auto_id,
@@ -158,24 +198,30 @@ def _walk_controls(
                                         "rect": rect,
                                     },
                                     node,
-                                ))
+                                )
+                                seen_rects.append(rect)
+                                if prioritize_client and _is_titlebar_chrome(rect, name, auto_id, win_top):
+                                    chrome_results.append(item)
+                                else:
+                                    client_results.append(item)
             except Exception:
                 pass
-            if depth >= max_d or len(results) >= max_items:
+            if depth >= max_d:
                 continue
             try:
                 children = node.GetChildren() or []
             except Exception:
                 children = []
-            for child in reversed(children):
-                stack.append((child, depth + 1))
+            for child in children:
+                queue.append((child, depth + 1))
 
     try:
         with auto.UIAutomationInitializerInThread():
             _run()
     except Exception as exc:
         log.debug("[UIA] Walk failed on hwnd=%s: %s", hwnd, exc)
-    return results
+    combined = client_results + chrome_results
+    return combined[:max_items]
 
 
 def uia_list_elements(
@@ -183,8 +229,9 @@ def uia_list_elements(
     limit: int = 60,
     hwnd: int | None = None,
     timeout_seconds: float | None = None,
+    dedupe_px: float = 18.0,
 ) -> list[dict[str, Any]]:
-    """Return visible interactive controls in the last non-Mivi foreground window."""
+    """Return visible deduplicated interactive controls in the last non-Mivi foreground window."""
     target_hwnd = _get_target_hwnd(hwnd)
     if not target_hwnd:
         return []
@@ -193,6 +240,8 @@ def uia_list_elements(
         max_depth=max_depth,
         limit=limit,
         timeout_seconds=timeout_seconds,
+        dedupe_px=dedupe_px,
+        prioritize_client=True,
     )
     return [meta for meta, _ctrl in items]
 

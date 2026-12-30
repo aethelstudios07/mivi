@@ -250,7 +250,9 @@ class MiviController:
         )
         self._tts = TTSPlayer()
         self._pill = MiviPill(level_provider=self._current_level)
-        self._number_overlay = NumberOverlayController()
+        self._number_overlay = NumberOverlayController(
+            dom_hide_callback=self._hide_chrome_dom_numbers
+        )
         set_failover_callback(lambda _from, _to: self._pill.emotion_requested.emit("flicker", 650))
         self._wake = WakeWordListener(self._on_wake_detect, self._on_wake_complete, self._on_wake_error)
 
@@ -2131,6 +2133,16 @@ class MiviController:
                 if self._dictation is session:
                     self._dictation = None
 
+    @staticmethod
+    def _hide_chrome_dom_numbers(tab_id: int | None = None) -> None:
+        try:
+            import chrome_bridge
+
+            if chrome_bridge.is_connected():
+                chrome_bridge.hide_dom_numbers(tab_id=tab_id)
+        except Exception as exc:
+            log.debug("[OVERLAY] hide_dom_numbers failed: %s", exc)
+
     def _handle_number_overlay_command(
         self,
         tool_name: str,
@@ -2143,12 +2155,40 @@ class MiviController:
         turn_saw_untrusted: bool,
         from_text: bool,
     ) -> None:
-        """Handle show_numbers, hide_numbers, and click_number locally via Qt overlay signals."""
+        """Handle show_numbers, hide_numbers, and click_number via Chrome DOM or native Qt UIA overlay."""
         skip_tts = from_text and bool(_cfg.SILENT_TEXT_REPLIES)
+        hwnd = int((active_window or {}).get("hwnd") or 0)
+        proc = str((active_window or {}).get("process") or "").strip().lower()
+
         if tool_name == "show_numbers":
+            # Prefer real DOM numbering on Chrome http(s) webpages when the bridge is connected.
+            if proc == "chrome.exe":
+                try:
+                    import chrome_bridge
+
+                    if chrome_bridge.is_connected():
+                        ok, dom_res = chrome_bridge.show_dom_numbers(limit=DEFAULT_OVERLAY_LIMIT)
+                        if ok and isinstance(dom_res, dict) and dom_res.get("ok") and int(dom_res.get("count") or 0) > 0:
+                            tab_id = dom_res.get("tabId")
+                            entries = self._number_overlay.set_dom_overlay(
+                                hwnd,
+                                dom_res.get("items") or [],
+                                tab_id=int(tab_id) if isinstance(tab_id, int) else None,
+                            )
+                            log.info("[OVERLAY] Showing %d Chrome DOM badge(s) for hwnd=%s tab=%s", len(entries), hwnd, tab_id)
+                            msg = f"Showing {len(entries)} numbers."
+                            self._pill.state_changed.emit("speaking", transcript, msg)
+                            if not skip_tts and should_speak_reply(from_text=from_text, untrusted=False):
+                                self._speak_with_barge_in(msg, session_id, cancel_event, allow_barge_in=True)
+                            if not self._is_stale(session_id, cancel_event):
+                                self._pill.collapse_requested.emit(2400)
+                            return
+                        log.info("[OVERLAY] Chrome DOM numbering unavailable (%s); falling back to UIA.", dom_res)
+                except Exception as exc:
+                    log.info("[OVERLAY] Chrome DOM numbering error (%s); falling back to UIA.", exc)
+
             import uia_tools
 
-            hwnd = int((active_window or {}).get("hwnd") or 0)
             items = uia_tools.uia_list_elements(
                 max_depth=5,
                 limit=DEFAULT_OVERLAY_LIMIT,
@@ -2179,10 +2219,9 @@ class MiviController:
                 self._pill.collapse_requested.emit(1500)
             return
 
-        # click_number: check safety.py BEFORE clicking and always clear overlay.
-        import uia_tools
-
+        # click_number: ALWAYS check safety.py BEFORE clicking (for both DOM and native overlays).
         idx = int(tool_args.get("index") or 0)
+        mode = self._number_overlay.get_mode()
         entry = self._number_overlay.get_entry(idx)
         if entry is None:
             msg = f"Number {idx} is not on screen."
@@ -2194,17 +2233,18 @@ class MiviController:
                 self._pill.collapse_requested.emit(1800)
             return
 
-        label = str(entry.get("name") or entry.get("automation_id") or f"element {idx}").strip()
-        self._number_overlay.request_hide()
+        label = str(entry.get("name") or entry.get("label") or entry.get("automation_id") or f"element {idx}").strip()
+        safety_tool = "click_dom_target" if mode == "dom" else "uia_click"
         needs_confirm, confirm_reason = self._requires_pending_confirmation(
-            "uia_click",
+            safety_tool,
             {"target": label},
             turn_saw_untrusted,
             active_window=active_window,
         )
         if needs_confirm:
+            self._number_overlay.request_hide()
             self._arm_pending_action(
-                "uia_click",
+                safety_tool,
                 {"target": label},
                 confirm_reason,
                 transcript,
@@ -2214,6 +2254,32 @@ class MiviController:
             )
             return
 
+        if mode == "dom":
+            import chrome_bridge
+
+            tab_id = entry.get("tab_id")
+            self._number_overlay.request_hide(send_dom_hide=False)
+            ok, dom_res = chrome_bridge.click_dom_number(idx, tab_id=tab_id)
+            if ok and isinstance(dom_res, dict) and dom_res.get("ok"):
+                msg = f"Clicked {idx}."
+                self._pill.state_changed.emit("action", transcript, msg)
+            else:
+                reason = (
+                    str(dom_res.get("reason") or dom_res.get("error") or "DOM click failed.")
+                    if isinstance(dom_res, dict)
+                    else str(dom_res or "DOM click failed.")
+                )
+                msg = reason
+                self._pill.state_changed.emit("error", transcript, msg)
+            if not skip_tts and should_speak_reply(from_text=from_text, untrusted=False):
+                self._speak_with_barge_in(msg, session_id, cancel_event, allow_barge_in=True)
+            if not self._is_stale(session_id, cancel_event):
+                self._pill.collapse_requested.emit(1800)
+            return
+
+        import uia_tools
+
+        self._number_overlay.request_hide()
         rect = entry.get("rect")
         if rect:
             uia_tools._click_rect_center(rect)

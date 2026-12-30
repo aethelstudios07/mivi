@@ -245,6 +245,15 @@ class ChromeBridgeServer:
                     continue
                 if not isinstance(msg, dict):
                     continue
+                msg_type = msg.get("type")
+                if msg_type == "ping":
+                    try:
+                        await ws.send(json.dumps({"type": "pong"}))
+                    except Exception:
+                        break
+                    continue
+                if msg_type == "pong":
+                    continue
                 req_id = msg.get("id")
                 if req_id is None:
                     continue
@@ -261,16 +270,50 @@ class ChromeBridgeServer:
     async def _send_rpc(self, method: str, params: dict[str, Any], timeout: float) -> Any:
         with self._lock:
             ws = self._client
+            conn_id = self._client_conn_id
         if ws is None:
             raise RuntimeError("Chrome extension bridge is not connected.")
+        ws_state = getattr(ws, "state", None)
+        ws_state_name = getattr(ws_state, "name", "")
+        if ws_state_name and ws_state_name.upper() != "OPEN":
+            self._release_client(ws, conn_id)
+            raise RuntimeError(f"Chrome extension socket not open (state={ws_state_name}).")
         req_id = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Any] = loop.create_future()
         with self._lock:
             self._pending[req_id] = fut
         try:
-            await ws.send(json.dumps({"id": req_id, "method": method, "params": params}))
+            try:
+                await ws.send(json.dumps({"id": req_id, "method": method, "params": params}))
+            except Exception as send_exc:
+                log.warning(
+                    "[TOOL] Chrome bridge RPC send failed | method=%s id=%s reason=%s",
+                    method,
+                    req_id[:8],
+                    send_exc or type(send_exc).__name__,
+                )
+                self._release_client(ws, conn_id)
+                raise
             return await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            log.warning(
+                "[TOOL] Chrome bridge RPC timeout | method=%s id=%s timeout=%.1fs conn=%d",
+                method,
+                req_id[:8],
+                float(timeout),
+                conn_id,
+            )
+            raise
+        except Exception as exc:
+            log.warning(
+                "[TOOL] Chrome bridge RPC failed | method=%s id=%s timeout=%.1fs reason=%s",
+                method,
+                req_id[:8],
+                float(timeout),
+                exc or type(exc).__name__,
+            )
+            raise
         finally:
             with self._lock:
                 self._pending.pop(req_id, None)
@@ -292,10 +335,13 @@ class ChromeBridgeServer:
             )
             result = future.result(timeout=timeout + 0.5)
             if isinstance(result, dict) and result.get("ok") is False:
-                return False, str(result.get("reason") or result.get("error") or "Chrome bridge action failed.")
+                reason = str(result.get("reason") or result.get("error") or "Chrome bridge action failed.")
+                log.info("[TOOL] Chrome bridge RPC returned ok=False | method=%s reason=%s", method, reason)
+                return False, reason
             return True, result
         except Exception as exc:
-            return False, str(exc) or type(exc).__name__
+            reason = str(exc) or type(exc).__name__
+            return False, reason
 
 
 _bridge_instance = ChromeBridgeServer()
@@ -413,3 +459,35 @@ def youtube_control(
     if tab_id is not None:
         params["id"] = int(tab_id)
     return _bridge_instance.call("youtube_control", params, timeout=timeout)
+
+
+def show_dom_numbers(
+    limit: int = 40,
+    tab_id: int | None = None,
+    timeout: float = 3.5,
+) -> tuple[bool, Any]:
+    params: dict[str, Any] = {"limit": max(1, min(80, int(limit)))}
+    if tab_id is not None:
+        params["id"] = int(tab_id)
+    return _bridge_instance.call("show_dom_numbers", params, timeout=timeout)
+
+
+def click_dom_number(
+    index: int,
+    tab_id: int | None = None,
+    timeout: float = 3.5,
+) -> tuple[bool, Any]:
+    params: dict[str, Any] = {"index": int(index)}
+    if tab_id is not None:
+        params["id"] = int(tab_id)
+    return _bridge_instance.call("click_dom_number", params, timeout=timeout)
+
+
+def hide_dom_numbers(
+    tab_id: int | None = None,
+    timeout: float = 2.0,
+) -> tuple[bool, Any]:
+    params: dict[str, Any] = {}
+    if tab_id is not None:
+        params["id"] = int(tab_id)
+    return _bridge_instance.call("hide_dom_numbers", params, timeout=timeout)
