@@ -164,6 +164,87 @@ class ShowNumbersOverlayTests(unittest.TestCase):
             (2120.0, 200.0),
         )
 
+    def test_overlay_local_layout_across_dpi_100_125_150_and_secondary_monitor(self) -> None:
+        import number_overlay
+
+        cases = [
+            (
+                "primary_100",
+                [{"phys_rect": (0, 0, 1920, 1080), "log_origin": (0.0, 0.0), "log_size": (1920.0, 1080.0), "dpr": 1.0}],
+                (0, 0, 1920, 1080),
+                [
+                    {"name": "TopLeft", "rect": [0, 0, 40, 30]},
+                    {"name": "Mid", "rect": [960, 540, 1040, 580]},
+                    {"name": "FarEdge", "rect": [1915, 1075, 1930, 1090]},
+                ],
+                1.0,
+            ),
+            (
+                "primary_125",
+                [{"phys_rect": (0, 0, 1920, 1080), "log_origin": (0.0, 0.0), "log_size": (1536.0, 864.0), "dpr": 1.25}],
+                (0, 0, 1920, 1080),
+                [
+                    {"name": "A", "rect": [250, 125, 375, 175]},
+                    {"name": "Edge", "rect": [1910, 1070, 1920, 1080]},
+                ],
+                1.25,
+            ),
+            (
+                "primary_150",
+                [{"phys_rect": (0, 0, 2880, 1800), "log_origin": (0.0, 0.0), "log_size": (1920.0, 1200.0), "dpr": 1.5}],
+                (0, 0, 2880, 1800),
+                [
+                    {"name": "A", "rect": [300, 150, 450, 210]},
+                    {"name": "Edge", "rect": [2870, 1790, 2880, 1800]},
+                ],
+                1.5,
+            ),
+            (
+                "secondary_nonzero_origin_125",
+                [
+                    {"phys_rect": (0, 0, 2880, 1800), "log_origin": (0.0, 0.0), "log_size": (1920.0, 1200.0), "dpr": 1.5},
+                    {"phys_rect": (2880, 300, 5440, 1740), "log_origin": (1920.0, 200.0), "log_size": (2048.0, 1152.0), "dpr": 1.25},
+                ],
+                (2900, 320, 4800, 1400),
+                [
+                    {"name": "SecA", "rect": [3130, 550, 3250, 600]},
+                    {"name": "SecEdge", "rect": [5430, 1730, 5440, 1740]},
+                ],
+                1.25,
+            ),
+        ]
+        for label, monitors, win_rect, elems, expected_dpr in cases:
+            with self.subTest(case=label):
+                geom, dpr, entries, _screen = number_overlay.compute_overlay_layout(
+                    elems, monitors=monitors, target_window_rect=win_rect
+                )
+                ox, oy, ow, oh = geom
+                self.assertAlmostEqual(dpr, expected_dpr)
+                self.assertGreater(ow, 0)
+                self.assertGreater(oh, 0)
+                self.assertEqual(len(entries), len(elems))
+                for e in entries:
+                    lx, ly = e["local_pos"]
+                    self.assertGreaterEqual(lx, 0.0)
+                    self.assertGreaterEqual(ly, 0.0)
+                    self.assertLess(lx, ow)
+                    self.assertLess(ly, oh)
+                if label == "secondary_nonzero_origin_125":
+                    self.assertEqual((ox, oy), (1920, 200))
+                    # (3130 - 2880) / 1.25 = 200, (550 - 300) / 1.25 = 200.
+                    self.assertEqual(entries[0]["local_pos"], (200.0, 200.0))
+
+    def test_click_through_exstyle_never_forces_ws_ex_layered(self) -> None:
+        import inspect
+        import number_overlay
+
+        src = inspect.getsource(number_overlay.apply_click_through_exstyle)
+        self.assertNotIn("0x00080000", src)
+        self.assertNotIn("cur | flags", src)
+        self.assertIn("WS_EX_TRANSPARENT", src)
+        self.assertIn("WS_EX_NOACTIVATE", src)
+        self.assertIn("WS_EX_TOOLWINDOW", src)
+
     def test_uia_walk_respects_timeout_and_limit(self) -> None:
         import uia_tools
 
