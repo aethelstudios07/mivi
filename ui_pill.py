@@ -28,6 +28,7 @@ from PyQt6.QtGui import (
     QColor,
     QCursor,
     QFont,
+    QFontDatabase,
     QFontMetrics,
     QIcon,
     QPainter,
@@ -39,10 +40,11 @@ from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
     QFrame,
-    QGridLayout,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListView,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
@@ -63,9 +65,14 @@ COMMAND_BAR_WIDTH = 420
 COMMAND_BAR_HEIGHT = 50
 SHADOW_MARGIN = 7
 SUBTITLE_WIDTH = 352
-DRAWER_WIDTH = 400
-DRAWER_HEIGHT = 188
+DRAWER_WIDTH = 392
+DRAWER_SHADOW_MARGIN = 12
+DRAWER_RADIUS = 18
+DRAWER_PAD = 18
+DRAWER_HEIGHT = 204
 DRAWER_GAP = 8
+DRAWER_ANIM_MS = 150
+DRAWER_SLIDE_PX = 6
 SINGLE_CLICK_DELAY_MS = 220
 ACTIVE_FPS_MS = 16
 IDLE_FPS_MS = 100
@@ -82,6 +89,37 @@ VALID_EMOTIONS = frozenset({
     "scared", "stressed", "flicker", "confused", "sleepy",
 })
 
+_UI_FONT_FAMILY: str | None = None
+
+
+def _resolve_ui_font_family() -> str:
+    global _UI_FONT_FAMILY
+    if _UI_FONT_FAMILY is None:
+        try:
+            families = set(QFontDatabase.families())
+        except Exception:
+            families = set()
+        for candidate in ("Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI"):
+            if candidate in families:
+                _UI_FONT_FAMILY = candidate
+                break
+        else:
+            _UI_FONT_FAMILY = "Segoe UI"
+    return _UI_FONT_FAMILY
+
+
+def _ui_font(
+    pixel_size: float,
+    weight: QFont.Weight = QFont.Weight.Normal,
+    letter_spacing: float = 0.0,
+) -> QFont:
+    font = QFont(_resolve_ui_font_family())
+    font.setPixelSize(max(8, round(pixel_size)))
+    font.setWeight(weight)
+    if letter_spacing:
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, letter_spacing)
+    return font
+
 
 def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(value, high))
@@ -91,58 +129,369 @@ def _lerp(current: float, target: float, amount: float) -> float:
     return current + (target - current) * amount
 
 
+def draw_vector_icon(painter: QPainter, name: str, rect: QRectF, color: QColor) -> None:
+    """Draw crisp antialiased 1.5px vector icons inside rect (no emojis or bitmaps)."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(color, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    cx = rect.center().x()
+    cy = rect.center().y()
+    s = min(rect.width(), rect.height())
+
+    if name == "mic":
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        # Mic capsule
+        mw = s * 0.34
+        mh = s * 0.48
+        painter.drawRoundedRect(QRectF(cx - mw / 2.0, cy - mh * 0.72, mw, mh), mw / 2.0, mw / 2.0)
+        # Cradle arc
+        arc_r = s * 0.30
+        arc_rect = QRectF(cx - arc_r, cy - arc_r * 0.9, arc_r * 2.0, arc_r * 1.95)
+        painter.drawArc(arc_rect, 180 * 16, 180 * 16)
+        # Stem + base
+        stem_top = cy + arc_r * 1.05
+        stem_bot = cy + s * 0.46
+        painter.drawLine(QPointF(cx, stem_top), QPointF(cx, stem_bot))
+        painter.drawLine(QPointF(cx - s * 0.18, stem_bot), QPointF(cx + s * 0.18, stem_bot))
+    elif name == "record_dot":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        r = s * 0.30
+        painter.drawEllipse(QPointF(cx, cy), r, r)
+    elif name == "stop_square":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        side = s * 0.54
+        painter.drawRoundedRect(QRectF(cx - side / 2.0, cy - side / 2.0, side, side), 2.0, 2.0)
+    elif name == "camera":
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        bw = s * 0.86
+        bh = s * 0.62
+        top = cy - bh * 0.44
+        painter.drawRoundedRect(QRectF(cx - bw / 2.0, top, bw, bh), 2.4, 2.4)
+        # Top notch
+        nw = bw * 0.34
+        notch = QPainterPath()
+        notch.moveTo(cx - nw * 0.65, top)
+        notch.lineTo(cx - nw * 0.35, top - s * 0.13)
+        notch.lineTo(cx + nw * 0.35, top - s * 0.13)
+        notch.lineTo(cx + nw * 0.65, top)
+        painter.drawPath(notch)
+        # Lens
+        lr = s * 0.17
+        painter.drawEllipse(QPointF(cx, top + bh / 2.0), lr, lr)
+    elif name == "notes":
+        painter.setPen(QPen(color, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        pw = s * 0.68
+        ph = s * 0.82
+        left = cx - pw / 2.0
+        top = cy - ph / 2.0
+        painter.drawRoundedRect(QRectF(left, top, pw, ph), 2.2, 2.2)
+        painter.drawLine(QPointF(left + pw * 0.24, cy - ph * 0.12), QPointF(left + pw * 0.76, cy - ph * 0.12))
+        painter.drawLine(QPointF(left + pw * 0.24, cy + ph * 0.16), QPointF(left + pw * 0.62, cy + ph * 0.16))
+    elif name == "chevron_down":
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        chev = QPainterPath()
+        chev.moveTo(cx - s * 0.30, cy - s * 0.12)
+        chev.lineTo(cx, cy + s * 0.18)
+        chev.lineTo(cx + s * 0.30, cy - s * 0.12)
+        painter.drawPath(chev)
+
+    painter.restore()
+
+
 class _ControlCard(QFrame):
+    """Matte obsidian dark-glass popover with custom multi-step painted drop shadow."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
     def mousePressEvent(self, event):  # noqa: N802
         event.accept()
 
     def mouseReleaseEvent(self, event):  # noqa: N802
         event.accept()
 
+    def paintEvent(self, event) -> None:  # noqa: N802
+        del event
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        m = float(DRAWER_SHADOW_MARGIN)
+        card_rect = QRectF(m, m - 2.0, self.width() - 2.0 * m, self.height() - 2.0 * m)
+        if card_rect.width() <= 0 or card_rect.height() <= 0:
+            p.end()
+            return
+
+        # Soft multi-step ambient drop shadow inside the transparent outer margin.
+        shadow_steps = (
+            (10.0, 5.0, 14),
+            (7.5, 4.0, 20),
+            (5.5, 3.0, 26),
+            (3.5, 2.0, 34),
+            (1.8, 1.0, 40),
+        )
+        p.setPen(Qt.PenStyle.NoPen)
+        for spread, dy, alpha in shadow_steps:
+            p.setBrush(QColor(0, 0, 0, alpha))
+            srect = card_rect.adjusted(-spread * 0.55, -spread * 0.25 + dy, spread * 0.55, spread * 0.65 + dy)
+            p.drawRoundedRect(srect, DRAWER_RADIUS + spread * 0.35, DRAWER_RADIUS + spread * 0.35)
+
+        # Matte obsidian glass surface (#0D0E12 @ 246 alpha)
+        path = QPainterPath()
+        path.addRoundedRect(card_rect, DRAWER_RADIUS, DRAWER_RADIUS)
+        p.fillPath(path, QColor(13, 14, 18, 246))
+
+        # Subtle 1px inner top-edge highlight (rgba(255,255,255,0.05))
+        p.save()
+        p.setClipPath(path)
+        p.setPen(QPen(QColor(255, 255, 255, 13), 1.0))
+        inset_rect = card_rect.adjusted(0.8, 0.8, -0.8, 0.0)
+        p.drawLine(
+            QPointF(inset_rect.left() + DRAWER_RADIUS * 0.8, inset_rect.top() + 0.5),
+            QPointF(inset_rect.right() - DRAWER_RADIUS * 0.8, inset_rect.top() + 0.5),
+        )
+        p.restore()
+
+        # Crisp 1px outer border (rgba(255,255,255,0.08))
+        p.setPen(QPen(QColor(255, 255, 255, 20), 1.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(card_rect.adjusted(0.5, 0.5, -0.5, -0.5), DRAWER_RADIUS, DRAWER_RADIUS)
+        p.end()
+
+
+class _IconPillButton(QPushButton):
+    """Crisp flat pill button with custom vector icon, hover/press states, and active modes."""
+
+    def __init__(
+        self,
+        text: str,
+        icon_name: str = "",
+        *,
+        variant: str = "quick",
+        height: int = 38,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(text, parent)
+        self._icon_name = icon_name
+        self._variant = variant
+        self._active = False
+        self._hovered = False
+        self._pressed = False
+        self._pulse_phase = 0.0
+        self.setFixedHeight(height)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._font = _ui_font(
+            12.5 if variant == "quick" else 13.0,
+            QFont.Weight.DemiBold if variant == "listen" else QFont.Weight.Medium,
+        )
+
+    def set_icon_name(self, name: str) -> None:
+        if self._icon_name != name:
+            self._icon_name = name
+            self.update()
+
+    def set_active(self, active: bool) -> None:
+        val = bool(active)
+        if self._active != val:
+            self._active = val
+            self.update()
+
+    def is_active(self) -> bool:
+        return self._active
+
+    def set_pulse_phase(self, phase: float) -> None:
+        self._pulse_phase = float(phase)
+        if self._active:
+            self.update()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self._pressed = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._pressed = False
+        self.update()
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        del event
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+
+        if self._variant == "listen":
+            radius = 11.0
+            if self._active:
+                bg = QColor(239, 68, 68, 48 if self._hovered else 38)
+                border = QColor(239, 68, 68, 140)
+                fg = QColor("#FCA5A5")
+            else:
+                if self._pressed:
+                    bg = QColor("#DCDFE4")
+                elif self._hovered:
+                    bg = QColor("#FFFFFF")
+                else:
+                    bg = QColor("#F3F4F6")
+                border = QColor(0, 0, 0, 0)
+                fg = QColor("#0B0C0F")
+        else:
+            radius = 10.0
+            if self._active:
+                bg = QColor(239, 68, 68, 46 if self._hovered else 36)
+                border = QColor(239, 68, 68, 115)
+                fg = QColor("#FCA5A5")
+            else:
+                if self._pressed:
+                    bg = QColor("#222630")
+                elif self._hovered:
+                    bg = QColor("#1C1F27")
+                else:
+                    bg = QColor("#14161B")
+                border = QColor(255, 255, 255, 38 if self._hovered else 18)
+                fg = QColor("#E5E7EB")
+
+        p.setBrush(bg)
+        p.setPen(QPen(border, 1.0) if border.alpha() > 0 else Qt.PenStyle.NoPen)
+        p.drawRoundedRect(rect, radius, radius)
+        p.setClipRect(rect.adjusted(2.0, 1.0, -2.0, -1.0))
+
+        label = self.text()
+        p.setFont(self._font)
+        fm = QFontMetrics(self._font)
+        text_w = fm.horizontalAdvance(label)
+        has_icon = bool(self._icon_name) or (self._variant == "listen" and self._active)
+        icon_s = 13.5
+        gap = 5.0 if has_icon and label else 0.0
+        total_w = (icon_s if has_icon else 0.0) + gap + text_w
+        start_x = max(8.0, (self.width() - total_w) / 2.0)
+        cy = self.height() / 2.0
+
+        if self._variant == "listen" and self._active:
+            alpha = int(155 + 100 * (0.5 + 0.5 * math.sin(self._pulse_phase)))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(248, 113, 113, alpha))
+            p.drawEllipse(QPointF(start_x + icon_s / 2.0, cy), 3.6, 3.6)
+        elif self._icon_name:
+            icon_color = QColor("#E5484D") if (self._icon_name == "record_dot" and not self._active) else fg
+            icon_rect = QRectF(start_x, cy - icon_s / 2.0, icon_s, icon_s)
+            draw_vector_icon(p, self._icon_name, icon_rect, icon_color)
+
+        p.setPen(fg)
+        text_x = start_x + (icon_s + gap if has_icon else 0.0)
+        p.drawText(
+            QRectF(text_x, 0.0, text_w + 2.0, self.height()),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            label,
+        )
+        p.end()
+
+
+class _LinkButton(QPushButton):
+    """Low-emphasis flat footer link button."""
+
+    def __init__(self, text: str, *, danger: bool = False, parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self._danger = danger
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFlat(True)
+        self.setFont(_ui_font(11.5, QFont.Weight.Normal))
+        hover_color = "#F87171" if danger else "#EAECEF"
+        self.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; color: #6E7380; padding: 2px 1px; }}"
+            f"QPushButton:hover {{ color: {hover_color}; }}"
+            f"QPushButton:pressed {{ color: {hover_color}; }}"
+        )
+
 
 class _DarkComboBox(QComboBox):
-    """Minimal flat combo box with a crisp painted chevron (no external icon assets)."""
+    """Recessed monochrome combo box with painted vector chevron and frameless dark popup."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(36)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFont(_ui_font(13.0, QFont.Weight.Normal))
+        popup_view = QListView(self)
+        popup_view.setMouseTracking(True)
+        popup_view.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        popup_view.setUniformItemSizes(True)
+        popup_view.setSpacing(1)
+        self.setView(popup_view)
+
+    def showPopup(self) -> None:  # noqa: N802
+        super().showPopup()
+        container = self.view().window()
+        if container is not None and container is not self.window():
+            container.setWindowFlags(
+                Qt.WindowType.Popup
+                | Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.NoDropShadowWindowHint
+            )
+            container.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            container.setStyleSheet(
+                "QFrame { background: #14161B; border: 1px solid rgba(255, 255, 255, 0.10);"
+                " border-radius: 10px; }"
+            )
+            container.show()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         super().paintEvent(event)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pen = QPen(
-            QColor(232, 232, 237, 155),
-            1.4,
-            Qt.PenStyle.SolidLine,
-            Qt.PenCapStyle.RoundCap,
-            Qt.PenJoinStyle.RoundJoin,
-        )
-        p.setPen(pen)
-        cx = self.width() - 12.0
-        cy = self.height() / 2.0
-        chev = QPainterPath()
-        chev.moveTo(cx - 3.5, cy - 1.5)
-        chev.lineTo(cx, cy + 2.0)
-        chev.lineTo(cx + 3.5, cy - 1.5)
-        p.drawPath(chev)
+        icon_rect = QRectF(self.width() - 22.0, (self.height() - 12.0) / 2.0, 12.0, 12.0)
+        draw_vector_icon(p, "chevron_down", icon_rect, QColor(236, 238, 242, 165))
         p.end()
 
 
-class _PillToggle(QWidget):
-    """Minimal Apple-inspired capsule switch with smooth thumb interpolation."""
+class MinimalToggleSwitch(QWidget):
+    """Animated 34x19 monochrome capsule switch (13px thumb, 130ms OutCubic)."""
 
     toggled = pyqtSignal(bool)
 
-    def __init__(self, label: str, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        label: str,
+        *,
+        show_active_dot: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._label = label
+        self._show_active_dot = show_active_dot
         self._checked = False
         self._pos = 0.0
-        self._font = QFont("Segoe UI", 9)
+        self._font = _ui_font(12.0, QFont.Weight.Medium)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        self.setFixedHeight(26)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(22)
         text_w = QFontMetrics(self._font).horizontalAdvance(label)
-        self.setFixedWidth(34 + 8 + text_w + 4)
+        extra_dot = 10 if show_active_dot else 0
+        self.setFixedWidth(34 + 6 + text_w + extra_dot + 2)
 
         self._anim = QVariantAnimation(self)
-        self._anim.setDuration(150)
+        self._anim.setDuration(130)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.valueChanged.connect(self._on_step)
 
@@ -187,44 +536,58 @@ class _PillToggle(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
-        tw, th = 32.0, 18.0
+        tw, th = 34.0, 19.0
         ty = (self.height() - th) / 2.0
         track = QRectF(0.5, ty, tw, th)
 
-        # Flat neutral track: muted translucent gray off, crisp soft light-gray on.
+        # OFF: #1E2028 + rgba(255,255,255,0.06) border | ON: #F2F3F5
         bg = QColor(
-            int(_lerp(255, 240, self._pos)),
-            int(_lerp(255, 240, self._pos)),
-            int(_lerp(255, 244, self._pos)),
-            int(_lerp(34, 228, self._pos)),
+            int(_lerp(0x1E, 0xF2, self._pos)),
+            int(_lerp(0x20, 0xF3, self._pos)),
+            int(_lerp(0x28, 0xF5, self._pos)),
+            255,
         )
-        p.setPen(QPen(QColor(255, 255, 255, int(_lerp(22, 40, self._pos))), 1))
+        border_alpha = int(_lerp(16, 0, self._pos))
+        p.setPen(QPen(QColor(255, 255, 255, border_alpha), 1.0) if border_alpha > 0 else Qt.PenStyle.NoPen)
         p.setBrush(bg)
         p.drawRoundedRect(track, th / 2.0, th / 2.0)
 
-        # Capsule thumb
-        kd = 12.0
-        kx = _lerp(3.5, tw - kd - 2.5, self._pos)
+        # 13px sliding thumb: OFF #6C727F | ON #0D0E12
+        kd = 13.0
+        kx = _lerp(3.0, tw - kd - 2.5, self._pos)
         ky = ty + (th - kd) / 2.0
         thumb = QColor(
-            int(_lerp(215, 16, self._pos)),
-            int(_lerp(215, 16, self._pos)),
-            int(_lerp(222, 20, self._pos)),
-            245,
+            int(_lerp(0x6C, 0x0D, self._pos)),
+            int(_lerp(0x72, 0x0E, self._pos)),
+            int(_lerp(0x7F, 0x12, self._pos)),
+            255,
         )
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(thumb)
         p.drawEllipse(QRectF(kx, ky, kd, kd))
 
-        # Label
+        # Label: OFF #7C8290 | ON #F3F4F6
+        tx = tw + 6.0
         p.setFont(self._font)
-        p.setPen(QColor(232, 232, 237) if self._checked else QColor(174, 174, 182))
+        fm = QFontMetrics(self._font)
+        p.setPen(QColor("#F3F4F6") if self._checked else QColor("#7C8290"))
         p.drawText(
-            QRectF(tw + 9.0, 0.0, self.width() - tw - 9.0, self.height()),
+            QRectF(tx, 0.0, fm.horizontalAdvance(self._label) + 2.0, self.height()),
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
             self._label,
         )
+
+        # Tiny 5px soft-emerald dot next to "Live" when active.
+        if self._show_active_dot and self._checked:
+            dot_x = tx + fm.horizontalAdvance(self._label) + 6.0
+            dot_y = self.height() / 2.0
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#34D399"))
+            p.drawEllipse(QPointF(dot_x, dot_y), 2.5, 2.5)
         p.end()
+
+
+_PillToggle = MinimalToggleSwitch
 
 
 def _create_tray_icon() -> QIcon:
@@ -272,6 +635,7 @@ class MiviPill(QWidget):
     reload_config_requested = pyqtSignal()
     recording_indicator_requested = pyqtSignal(bool, str)
     stop_recording_requested = pyqtSignal()
+    record_toggled = pyqtSignal()
 
     def __init__(self, level_provider: Callable[[], float] | None = None,
                  settings: QSettings | None = None) -> None:
@@ -341,7 +705,13 @@ class MiviPill(QWidget):
 
         self._rec_active = False
         self._rec_kind = "screen"
+        self._rec_started_at = 0.0
         self._last_rec_step = -1
+        self._pending_message = ""
+        self._rec_timer = QTimer(self)
+        self._rec_timer.setInterval(500)
+        self._rec_timer.timeout.connect(self._update_rec_timer)
+        self._drawer_opacity: QGraphicsOpacityEffect | None = None
 
         self._state = "idle"
         self._user_text = ""
@@ -464,27 +834,50 @@ class MiviPill(QWidget):
     @pyqtSlot(str, int)
     def _show_pending_confirm(self, message: str, expiry_ms: int = 15000) -> None:
         self._confirm_expiry_timer.stop()
-        self._set_drawer_open(False)
-        self._apply_state("confirm", "", message)
-        self._confirm_bar.show()
-        self._confirm_bar.raise_()
+        self._pending_message = (message or "").strip()
+        summary = self._pending_message if self._pending_message.lower().startswith("confirm:") else f"Confirm: {self._pending_message}"
+        if hasattr(self, "_drawer_confirm_label"):
+            self._drawer_confirm_label.setText(summary)
+        if hasattr(self, "_drawer_confirm_banner"):
+            self._drawer_confirm_banner.show()
+        if self._drawer_open:
+            self._resize_for_state()
+        else:
+            self._apply_state("confirm", "", self._pending_message)
+            self._confirm_bar.show()
+            self._confirm_bar.raise_()
         self._confirm_expiry_timer.start(max(1000, int(expiry_ms)))
 
     @pyqtSlot()
     def _clear_pending_confirm(self) -> None:
         self._confirm_expiry_timer.stop()
+        self._pending_message = ""
         self._confirm_bar.hide()
-        if self._state == "confirm":
+        if hasattr(self, "_drawer_confirm_banner"):
+            self._drawer_confirm_banner.hide()
+        if self._drawer_open:
+            self._resize_for_state()
+        elif self._state == "confirm":
             self._apply_state("idle", "", "")
 
     def _on_confirm_clicked(self) -> None:
         self._confirm_expiry_timer.stop()
+        self._pending_message = ""
         self._confirm_bar.hide()
+        if hasattr(self, "_drawer_confirm_banner"):
+            self._drawer_confirm_banner.hide()
+        if self._drawer_open:
+            self._resize_for_state()
         self.confirm_clicked.emit()
 
     def _on_cancel_clicked(self) -> None:
         self._confirm_expiry_timer.stop()
+        self._pending_message = ""
         self._confirm_bar.hide()
+        if hasattr(self, "_drawer_confirm_banner"):
+            self._drawer_confirm_banner.hide()
+        if self._drawer_open:
+            self._resize_for_state()
         self.cancel_clicked.emit()
 
     @pyqtSlot(object)
@@ -506,37 +899,59 @@ class MiviPill(QWidget):
         card.setObjectName("controlCard")
         card.setStyleSheet("""
             QFrame#controlCard {
-                background: rgba(14, 15, 18, 240);
-                border: 1px solid rgba(255, 255, 255, 0.09);
-                border-radius: 16px;
+                background: transparent;
+                border: none;
             }
-            QLabel {
-                color: rgba(232, 232, 237, 0.72);
-                font: 8.5pt "Segoe UI";
+            QFrame#pendingBanner {
+                background: #161512;
+                border: 1px solid rgba(245, 197, 66, 0.35);
+                border-radius: 12px;
+            }
+            QLabel#pendingLabel {
+                color: #F3E8C8;
                 background: transparent;
             }
+            QPushButton#bannerConfirm {
+                background: #F3F4F6;
+                color: #0B0C0F;
+                border: none;
+                border-radius: 8px;
+                padding: 4px 11px;
+            }
+            QPushButton#bannerConfirm:hover {
+                background: #FFFFFF;
+            }
+            QPushButton#bannerCancel {
+                background: transparent;
+                color: #A1A6B3;
+                border: 1px solid rgba(255, 255, 255, 0.08);
+                border-radius: 8px;
+                padding: 4px 10px;
+            }
+            QPushButton#bannerCancel:hover {
+                color: #EAECEF;
+                border-color: rgba(255, 255, 255, 0.16);
+            }
             QFrame#hairline {
-                background: rgba(255, 255, 255, 0.07);
+                background: rgba(255, 255, 255, 0.06);
                 border: none;
                 max-height: 1px;
                 min-height: 1px;
             }
             QComboBox {
-                color: #f0f0f5;
-                background: rgba(255, 255, 255, 0.05);
-                border: 1px solid rgba(255, 255, 255, 0.09);
-                border-radius: 8px;
-                padding: 3px 22px 3px 9px;
-                font: 8.5pt "Segoe UI";
-                min-height: 24px;
+                color: #ECEEF2;
+                background: #14161B;
+                border: 1px solid rgba(255, 255, 255, 0.07);
+                border-radius: 10px;
+                padding: 0px 26px 0px 12px;
             }
             QComboBox:hover {
-                background: rgba(255, 255, 255, 0.09);
-                border-color: rgba(255, 255, 255, 0.14);
+                background: #191C22;
+                border-color: rgba(255, 255, 255, 0.16);
             }
             QComboBox::drop-down {
                 border: none;
-                width: 20px;
+                width: 24px;
                 background: transparent;
             }
             QComboBox::down-arrow {
@@ -545,123 +960,203 @@ class MiviPill(QWidget):
                 height: 0px;
             }
             QComboBox QAbstractItemView {
-                color: #f5f5f7;
-                background: #141519;
+                color: #ECEEF2;
+                background: #14161B;
                 border: 1px solid rgba(255, 255, 255, 0.10);
-                selection-background-color: rgba(255, 255, 255, 0.12);
+                border-radius: 10px;
+                padding: 4px;
                 outline: 0;
+                selection-background-color: #22252E;
+                selection-color: #FFFFFF;
             }
-            QPushButton {
-                color: #e8e8ed;
-                background: rgba(255, 255, 255, 0.055);
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 8px;
-                padding: 0px 4px;
-                font: 8.5pt "Segoe UI";
+            QComboBox QAbstractItemView::item {
+                min-height: 32px;
+                padding-left: 10px;
+                padding-right: 10px;
+                border-radius: 6px;
             }
-            QPushButton:hover {
-                background: rgba(255, 255, 255, 0.115);
-                border-color: rgba(255, 255, 255, 0.14);
+            QComboBox QAbstractItemView::item:hover {
+                background: #22252E;
             }
-            QPushButton:pressed {
-                background: rgba(255, 255, 255, 0.16);
-            }
-            QPushButton#quitBtn:hover {
-                background: rgba(220, 76, 76, 0.22);
-                border-color: rgba(220, 76, 76, 0.36);
-                color: #ffd8d8;
+            QComboBox QAbstractItemView::item:selected {
+                background: #22252E;
+                color: #FFFFFF;
             }
         """)
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(10)
 
-        # Row 1: Compact capsule switches (Wake, Mute, Live)
+        layout = QVBoxLayout(card)
+        pad = DRAWER_SHADOW_MARGIN + DRAWER_PAD
+        layout.setContentsMargins(pad, pad - 2, pad, pad)
+        layout.setSpacing(0)
+
+        # Inline PendingAction Confirmation Banner (hidden when idle).
+        self._drawer_confirm_banner = QFrame(card)
+        self._drawer_confirm_banner.setObjectName("pendingBanner")
+        banner_layout = QHBoxLayout(self._drawer_confirm_banner)
+        banner_layout.setContentsMargins(12, 8, 8, 8)
+        banner_layout.setSpacing(8)
+        self._drawer_confirm_label = QLabel("", self._drawer_confirm_banner)
+        self._drawer_confirm_label.setObjectName("pendingLabel")
+        self._drawer_confirm_label.setFont(_ui_font(12.0, QFont.Weight.Medium))
+        self._drawer_confirm_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        banner_layout.addWidget(self._drawer_confirm_label, 1)
+
+        b_yes = QPushButton("Confirm", self._drawer_confirm_banner)
+        b_yes.setObjectName("bannerConfirm")
+        b_yes.setCursor(Qt.CursorShape.PointingHandCursor)
+        b_yes.setFont(_ui_font(11.5, QFont.Weight.DemiBold))
+        b_yes.clicked.connect(self._on_confirm_clicked)
+        banner_layout.addWidget(b_yes)
+
+        b_no = QPushButton("Cancel", self._drawer_confirm_banner)
+        b_no.setObjectName("bannerCancel")
+        b_no.setCursor(Qt.CursorShape.PointingHandCursor)
+        b_no.setFont(_ui_font(11.5, QFont.Weight.Normal))
+        b_no.clicked.connect(self._on_cancel_clicked)
+        banner_layout.addWidget(b_no)
+
+        self._drawer_confirm_banner.hide()
+        layout.addWidget(self._drawer_confirm_banner)
+
+        # Row 1: Primary Listen Pill + 3 Animated Monochrome Toggle Switches
+        self._banner_gap = QWidget(card)
+        self._banner_gap.setFixedHeight(12)
+        self._banner_gap.hide()
+        layout.addWidget(self._banner_gap)
+
+        row1 = QHBoxLayout()
+        row1.setContentsMargins(0, 0, 0, 0)
+        row1.setSpacing(8)
+        self._listen_btn = _IconPillButton("Listen", "mic", variant="listen", height=38, parent=card)
+        self._listen_btn.setFixedWidth(96)
+        self._listen_btn.clicked.connect(lambda checked=False: self._on_listen_btn_clicked())
+        row1.addWidget(self._listen_btn)
+        row1.addStretch(1)
+
         toggles = QHBoxLayout()
-        toggles.setSpacing(14)
-        self._drawer_wake = _PillToggle("Wake", card)
+        toggles.setContentsMargins(0, 0, 0, 0)
+        toggles.setSpacing(11)
+        self._drawer_wake = MinimalToggleSwitch("Wake", parent=card)
         self._drawer_wake.toggled.connect(self.wake_word_toggled.emit)
         toggles.addWidget(self._drawer_wake)
 
-        self._drawer_mute = _PillToggle("Mute", card)
+        self._drawer_mute = MinimalToggleSwitch("Mute", parent=card)
         self._drawer_mute.toggled.connect(self.mute_toggled.emit)
         toggles.addWidget(self._drawer_mute)
 
-        self._drawer_live = _PillToggle("Live", card)
+        self._drawer_live = MinimalToggleSwitch("Live", show_active_dot=True, parent=card)
         self._drawer_live.toggled.connect(self.live_mode_toggled.emit)
         toggles.addWidget(self._drawer_live)
-        toggles.addStretch()
-        layout.addLayout(toggles)
+        row1.addLayout(toggles)
+        layout.addLayout(row1)
+        layout.addSpacing(14)
 
-        # Row 2: Compact Voice & Provider selectors
+        # Row 2: 2-Column Recessed Dropdowns (VOICE & PROVIDER)
         selectors = QHBoxLayout()
-        selectors.setSpacing(10)
-        voice_col = QHBoxLayout()
-        voice_col.setSpacing(6)
-        voice_col.addWidget(QLabel("Voice", card))
-        self._drawer_voice = _DarkComboBox(card)
-        self._drawer_voice.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-        )
-        self._drawer_voice.addItems(["Edge TTS", "ElevenLabs"])
-        self._drawer_voice.currentIndexChanged.connect(lambda i: self.voice_engine_changed.emit(i == 1))
-        voice_col.addWidget(self._drawer_voice, 1)
-        selectors.addLayout(voice_col, 4)
+        selectors.setContentsMargins(0, 0, 0, 0)
+        selectors.setSpacing(12)
 
-        prov_col = QHBoxLayout()
-        prov_col.setSpacing(6)
-        prov_col.addWidget(QLabel("Provider", card))
-        self._drawer_provider = _DarkComboBox(card)
-        self._drawer_provider.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        def _make_combo_col(title: str, items: list[str], on_change) -> tuple[QVBoxLayout, _DarkComboBox]:
+            col = QVBoxLayout()
+            col.setContentsMargins(0, 0, 0, 0)
+            col.setSpacing(5)
+            lbl = QLabel(title, card)
+            lbl.setFont(_ui_font(10.0, QFont.Weight.DemiBold, letter_spacing=0.8))
+            lbl.setStyleSheet("color: #6E7380; background: transparent;")
+            col.addWidget(lbl)
+            combo = _DarkComboBox(card)
+            combo.addItems(items)
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            on_change(combo)
+            col.addWidget(combo)
+            return col, combo
+
+        voice_col, self._drawer_voice = _make_combo_col(
+            "VOICE",
+            ["Edge TTS", "ElevenLabs"],
+            lambda c: c.currentIndexChanged.connect(lambda i: self.voice_engine_changed.emit(i == 1)),
         )
-        self._drawer_provider.addItems(["Auto Failover", "Groq", "OpenRouter", "Gemini", "NVIDIA"])
-        self._drawer_provider.currentTextChanged.connect(self.provider_changed.emit)
-        prov_col.addWidget(self._drawer_provider, 1)
-        selectors.addLayout(prov_col, 5)
+        prov_col, self._drawer_provider = _make_combo_col(
+            "PROVIDER",
+            ["Auto Failover", "Groq", "OpenRouter", "Gemini", "NVIDIA"],
+            lambda c: c.currentTextChanged.connect(self.provider_changed.emit),
+        )
+        selectors.addLayout(voice_col, 1)
+        selectors.addLayout(prov_col, 1)
         layout.addLayout(selectors)
+        layout.addSpacing(12)
 
+        # Row 3: 3 Balanced Quick-Action Pills (Record, Screenshot, Notes)
+        quick_row = QHBoxLayout()
+        quick_row.setContentsMargins(0, 0, 0, 0)
+        quick_row.setSpacing(10)
+        self._record_btn = _IconPillButton("Record", "record_dot", variant="quick", height=38, parent=card)
+        self._record_btn.clicked.connect(lambda checked=False: self._on_record_btn_clicked())
+        self._screenshot_btn = _IconPillButton("Screenshot", "camera", variant="quick", height=38, parent=card)
+        self._screenshot_btn.clicked.connect(lambda checked=False: self._drawer_action(self.screenshot_requested.emit))
+        self._notes_btn = _IconPillButton("Notes", "notes", variant="quick", height=38, parent=card)
+        self._notes_btn.clicked.connect(lambda checked=False: self._open_notes_folder())
+
+        for btn in (self._record_btn, self._screenshot_btn, self._notes_btn):
+            btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            quick_row.addWidget(btn, 1)
+        layout.addLayout(quick_row)
+
+        # Footer: Subtle hairline divider (14px top, 12px bottom) & low-emphasis links
+        layout.addSpacing(14)
         hairline = QFrame(card)
         hairline.setObjectName("hairline")
         hairline.setFrameShape(QFrame.Shape.HLine)
         layout.addWidget(hairline)
+        layout.addSpacing(12)
 
-        self._stop_rec_btn = QPushButton("Stop Recording", card)
-        self._stop_rec_btn.setObjectName("quitBtn")
-        self._stop_rec_btn.setFixedHeight(26)
-        self._stop_rec_btn.clicked.connect(lambda checked=False: self._drawer_action(self.stop_recording_requested.emit))
-        self._stop_rec_btn.hide()
-        layout.addWidget(self._stop_rec_btn)
-
-        # Rows 3-4: Clean 2-row utility grid (consistent height and spacing)
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(6)
-        grid.setVerticalSpacing(6)
-        buttons = (
-            (0, 0, "Listen", lambda: self._drawer_action(self.listen_requested.emit)),
-            (0, 1, "Screenshot", lambda: self._drawer_action(self.screenshot_requested.emit)),
-            (0, 2, "Calibrate", lambda: self._drawer_action(self.calibrate_mic_requested.emit)),
-            (0, 3, "Notes", self._open_notes_folder),
-            (1, 0, "Logs", self._open_logs),
-            (1, 1, "Reload", lambda: self._drawer_action(self.reload_config_requested.emit)),
-            (1, 2, "Reset", lambda: self._drawer_action(self.reset_position)),
-            (1, 3, "Quit", lambda: self._drawer_action(self.quit_requested.emit)),
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 0, 0, 0)
+        footer.setSpacing(6)
+        links = (
+            ("Calibrate", lambda: self._drawer_action(self.calibrate_mic_requested.emit)),
+            ("Logs", self._open_logs),
+            ("Reload", lambda: self._drawer_action(self.reload_config_requested.emit)),
+            ("Reset", lambda: self._drawer_action(self.reset_position)),
         )
-        for r, c, label, callback in buttons:
-            btn = QPushButton(label, card)
-            btn.setFixedHeight(28)
-            btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-            if label == "Quit":
-                btn.setObjectName("quitBtn")
-            btn.clicked.connect(lambda checked=False, fn=callback: fn())
-            grid.addWidget(btn, r, c)
-        for c in range(4):
-            grid.setColumnStretch(c, 1)
-        layout.addLayout(grid)
+        for idx, (label, callback) in enumerate(links):
+            if idx > 0:
+                dot = QLabel("·", card)
+                dot.setFont(_ui_font(11.5, QFont.Weight.Normal))
+                dot.setStyleSheet("color: #3D414D; background: transparent;")
+                footer.addWidget(dot)
+            lnk = _LinkButton(label, parent=card)
+            lnk.clicked.connect(lambda checked=False, fn=callback: fn())
+            footer.addWidget(lnk)
+        footer.addStretch(1)
+        quit_lnk = _LinkButton("Quit", danger=True, parent=card)
+        quit_lnk.clicked.connect(lambda checked=False: self._drawer_action(self.quit_requested.emit))
+        footer.addWidget(quit_lnk)
+        layout.addLayout(footer)
 
         card.hide()
         return card
+
+    def _on_listen_btn_clicked(self) -> None:
+        self._set_drawer_open(False)
+        self.listen_requested.emit()
+
+    def _on_record_btn_clicked(self) -> None:
+        if self._rec_active:
+            self.stop_recording_requested.emit()
+        else:
+            self.record_toggled.emit()
+
+    def _drawer_target_size(self) -> tuple[int, int]:
+        total_w = DRAWER_WIDTH + 2 * DRAWER_SHADOW_MARGIN
+        if hasattr(self, "_drawer_confirm_banner"):
+            show_banner = bool(self._pending_message)
+            self._drawer_confirm_banner.setVisible(show_banner)
+            if hasattr(self, "_banner_gap"):
+                self._banner_gap.setVisible(show_banner)
+        hint_h = self._drawer.layout().sizeHint().height() if self._drawer.layout() is not None else 0
+        total_h = max(DRAWER_HEIGHT + 2 * DRAWER_SHADOW_MARGIN, hint_h)
+        return total_w, total_h
 
     def _drawer_action(self, callback) -> None:
         self._set_drawer_open(False)
@@ -781,16 +1276,30 @@ class MiviPill(QWidget):
 
     def _sync_drawer(self) -> None:
         if not self._drawer_open and self._drawer_amount <= 0.01:
+            if self._drawer_opacity is not None:
+                self._drawer.setGraphicsEffect(None)
+                self._drawer_opacity = None
             self._drawer.hide()
             return
         if self._drawer_amount <= 0.01:
             return
+        dw, dh = self._drawer_target_size()
+        slide_y = round((1.0 - self._drawer_amount) * DRAWER_SLIDE_PX)
+        base_y = round(SHADOW_MARGIN + self._header_size[1] + DRAWER_GAP - DRAWER_SHADOW_MARGIN + 2)
         self._drawer.setGeometry(
-            (self.width() - DRAWER_WIDTH) // 2,
-            round(SHADOW_MARGIN + self._header_size[1] + DRAWER_GAP),
-            DRAWER_WIDTH,
-            DRAWER_HEIGHT,
+            (self.width() - dw) // 2,
+            base_y + slide_y,
+            dw,
+            dh,
         )
+        if self._drawer_amount < 0.995:
+            if self._drawer_opacity is None:
+                self._drawer_opacity = QGraphicsOpacityEffect(self._drawer)
+                self._drawer.setGraphicsEffect(self._drawer_opacity)
+            self._drawer_opacity.setOpacity(_clamp(self._drawer_amount, 0.0, 1.0))
+        elif self._drawer_opacity is not None:
+            self._drawer.setGraphicsEffect(None)
+            self._drawer_opacity = None
         self._drawer.show()
         self._drawer.raise_()
 
@@ -1140,6 +1649,11 @@ class MiviPill(QWidget):
         self._confirm_bar.setVisible(state == "confirm")
         if state == "result":
             self._result_view.setPlainText(self._status_text)
+        if hasattr(self, "_listen_btn"):
+            is_listen = state == "listening"
+            self._listen_btn.set_active(is_listen)
+            self._listen_btn.setText("Listening" if is_listen else "Listen")
+            self._listen_btn.setFixedWidth(102 if is_listen else 96)
         self._resize_for_state()
 
         self._blink_timer.stop()
@@ -1168,9 +1682,10 @@ class MiviPill(QWidget):
             header = (SUBTITLE_WIDTH, 118)
         else:
             header = (SUBTITLE_WIDTH, 98 if self._user_text else 76)
+        dw, dh = self._drawer_target_size()
         target = (
-            max(header[0], DRAWER_WIDTH) if self._drawer_open else header[0],
-            header[1] + DRAWER_GAP + DRAWER_HEIGHT if self._drawer_open else header[1],
+            max(header[0], dw - 2 * SHADOW_MARGIN) if self._drawer_open else header[0],
+            header[1] + DRAWER_GAP + dh - DRAWER_SHADOW_MARGIN + DRAWER_SLIDE_PX if self._drawer_open else header[1],
         )
 
         self._anim.stop()
@@ -1187,7 +1702,7 @@ class MiviPill(QWidget):
             or self._from_header != self._to_header
             or self._from_bar != self._to_bar
         ):
-            self._anim.setDuration(240 if self._state == "command_bar" else 260)
+            self._anim.setDuration(DRAWER_ANIM_MS if (self._from_drawer != self._to_drawer) else (240 if self._state == "command_bar" else 260))
             self._anim.start()
         else:
             self._sync_drawer()
@@ -1237,15 +1752,30 @@ class MiviPill(QWidget):
         if self._fx_timer.interval() != ACTIVE_FPS_MS:
             self._fx_timer.setInterval(ACTIVE_FPS_MS)
 
+    def _update_rec_timer(self) -> None:
+        if not self._rec_active or not hasattr(self, "_record_btn"):
+            return
+        elapsed = max(0, int(time.monotonic() - self._rec_started_at))
+        mins, secs = divmod(elapsed, 60)
+        self._record_btn.setText(f"{mins:02d}:{secs:02d}")
+
     def set_recording_indicator(self, active: bool, kind: str = "screen") -> None:
-        """Show/hide the subtle breathing crimson dot near the pill's left edge and drawer Stop button."""
+        """Show/hide the subtle breathing crimson dot and live elapsed Record button timer."""
         self._rec_active = bool(active)
         self._rec_kind = str(kind or "screen").strip().lower()
-        if hasattr(self, "_stop_rec_btn") and self._stop_rec_btn is not None:
-            self._stop_rec_btn.setText("Stop Voice Memo" if self._rec_kind == "memo" else "Stop Recording")
-            self._stop_rec_btn.setVisible(self._rec_active)
-            if hasattr(self, "_drawer") and self._drawer is not None:
-                self._drawer.adjustSize()
+        if hasattr(self, "_record_btn") and self._record_btn is not None:
+            if self._rec_active:
+                self._rec_started_at = time.monotonic()
+                self._record_btn.set_active(True)
+                self._record_btn.set_icon_name("stop_square")
+                self._record_btn.setText("00:00")
+                self._rec_timer.start()
+            else:
+                self._rec_timer.stop()
+                self._rec_started_at = 0.0
+                self._record_btn.set_active(False)
+                self._record_btn.set_icon_name("record_dot")
+                self._record_btn.setText("Record")
         self._wake_fx()
         self.update()
 
@@ -1279,6 +1809,8 @@ class MiviPill(QWidget):
         if self._state == "listening" and self._level_provider is not None:
             raw = max(0.0, min(1.0, float(self._level_provider())))
             self._level = self._level * 0.65 + raw * 0.35
+        if self._state == "listening" and hasattr(self, "_listen_btn"):
+            self._listen_btn.set_pulse_phase((now - self._epoch) * 4.2)
         if self._emotion and now >= self._emotion_until:
             self._emotion = ""
         target_blend = 1.0 if self._emotion else 0.0

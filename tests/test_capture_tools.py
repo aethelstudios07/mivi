@@ -224,16 +224,24 @@ class CaptureToolsTests(unittest.TestCase):
         try:
             pill.set_recording_indicator(True, "screen")
             self.assertTrue(pill._rec_active)
-            self.assertEqual(pill._stop_rec_btn.text(), "Stop Recording")
-            self.assertFalse(pill._stop_rec_btn.isHidden())
+            self.assertTrue(pill._record_btn.is_active())
+            self.assertEqual(pill._record_btn.text(), "00:00")
+            self.assertEqual(pill._record_btn._icon_name, "stop_square")
             self.assertFalse(pill.grab().isNull())
 
+            pill._rec_started_at -= 14.2
+            pill._update_rec_timer()
+            self.assertEqual(pill._record_btn.text(), "00:14")
+
             pill.set_recording_indicator(True, "memo")
-            self.assertEqual(pill._stop_rec_btn.text(), "Stop Voice Memo")
+            self.assertTrue(pill._rec_active)
+            self.assertEqual(pill._record_btn._icon_name, "stop_square")
 
             pill.set_recording_indicator(False, "memo")
             self.assertFalse(pill._rec_active)
-            self.assertTrue(pill._stop_rec_btn.isHidden())
+            self.assertFalse(pill._record_btn.is_active())
+            self.assertEqual(pill._record_btn.text(), "Record")
+            self.assertEqual(pill._record_btn._icon_name, "record_dot")
         finally:
             pill.hide_tray()
             pill.close()

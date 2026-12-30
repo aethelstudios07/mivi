@@ -245,7 +245,7 @@ class MiviController:
         self._pill.cancel_requested.connect(self.stop_all)
         self._pill.quit_requested.connect(self.shutdown)
         self._pill.wake_word_toggled.connect(self._toggle_wake)
-        self._pill.listen_requested.connect(self._start_active_listen)
+        self._pill.listen_requested.connect(self._on_drawer_listen)
         self._pill.journal_listen_requested.connect(self._start_journal_listen)
         self._pill.voice_engine_changed.connect(self._set_voice_engine)
         self._pill.mute_toggled.connect(self._tts.set_muted)
@@ -258,6 +258,7 @@ class MiviController:
         self._pill.text_command_submitted.connect(self._on_text_command)
         self._pill.reload_config_requested.connect(self.reload_config_and_macros)
         self._pill.stop_recording_requested.connect(self._stop_active_recording)
+        self._pill.record_toggled.connect(self._toggle_screen_recording)
         self._pill.set_wake_word_enabled(self._wake_enabled)
         self._pill.set_voice_engine(self._tts.use_elevenlabs)
         self._pill.set_live_mode_enabled(False)
@@ -598,6 +599,30 @@ class MiviController:
     def _set_provider(self, provider: str) -> None:
         with self._lock:
             self._provider = provider
+
+    def _on_drawer_listen(self) -> None:
+        am = self._audio_manager
+        with self._lock:
+            listening_or_busy = self._is_speaking or self._active_mode or (am is not None and am.is_capturing)
+        if listening_or_busy:
+            threading.Thread(target=self.toggle_active_mode, daemon=True).start()
+        else:
+            self._start_active_listen(reset_timer=True)
+
+    def _toggle_screen_recording(self) -> None:
+        def run() -> None:
+            import capture_tools
+
+            if capture_tools._screen_recorder.is_recording() or capture_tools._voice_memo.is_recording():
+                res = capture_tools.stop_active_recording()
+            else:
+                res = capture_tools.screen_recorder(action="start", mode="full", with_audio=False)
+            ok = bool(res.get("ok"))
+            msg = str(res.get("status") or res.get("reason") or "Recording updated.")
+            self._pill.state_changed.emit("action" if ok else "error", "", msg)
+            self._pill.collapse_requested.emit(2600)
+
+        threading.Thread(target=run, name="MiviToggleRec", daemon=True).start()
 
     def _stop_active_recording(self) -> None:
         def run() -> None:

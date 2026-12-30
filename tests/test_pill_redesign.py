@@ -151,39 +151,60 @@ class PillRedesignTests(unittest.TestCase):
         self.pill._set_drawer_open(True)
         self._finish_anim()
 
-        # Verify custom capsule switches replace checkboxes.
-        toggles = self.pill._drawer.findChildren(ui_pill._PillToggle)
+        # Verify custom animated monochrome switches (Wake, Mute, Live).
+        toggles = self.pill._drawer.findChildren(ui_pill.MinimalToggleSwitch)
         self.assertEqual([t.text() for t in toggles], ["Wake", "Mute", "Live"])
         for toggle in toggles:
             self.assertFalse(toggle.isChecked())
+            self.assertEqual(toggle._anim.duration(), 130)
             toggle.click()
             self.assertTrue(toggle.isChecked())
             toggle.click()
             self.assertFalse(toggle.isChecked())
 
-        # Verify compact Voice and Provider dropdowns.
+        # Verify recessed Voice and Provider dropdowns.
         combos = self.pill._drawer.findChildren(QComboBox)
         self.assertEqual(len(combos), 2)
         self.assertIs(combos[0], self.pill._drawer_voice)
         self.assertIs(combos[1], self.pill._drawer_provider)
+        self.assertEqual(combos[0].height(), 36)
+        self.assertEqual(combos[1].height(), 36)
 
-        # Verify exact 8 utility buttons in uniform 2-row grid (contextual Stop Recording stays hidden when idle).
-        self.assertTrue(self.pill._stop_rec_btn.isHidden())
-        buttons = [b for b in self.pill._drawer.findChildren(QPushButton) if b is not self.pill._stop_rec_btn]
-        self.assertEqual(
-            [b.text() for b in buttons],
-            ["Listen", "Screenshot", "Calibrate", "Notes", "Logs", "Reload", "Reset", "Quit"],
+        # Verify primary Listen pill, 3 balanced quick-action pills, and footer links.
+        self.assertEqual(self.pill._listen_btn.text(), "Listen")
+        self.assertEqual(self.pill._listen_btn.height(), 38)
+        self.assertEqual(self.pill._record_btn.text(), "Record")
+        self.assertEqual(self.pill._screenshot_btn.text(), "Screenshot")
+        self.assertEqual(self.pill._notes_btn.text(), "Notes")
+        for btn in (self.pill._record_btn, self.pill._screenshot_btn, self.pill._notes_btn):
+            self.assertEqual(btn.height(), 38)
+
+        link_texts = [b.text() for b in self.pill._drawer.findChildren(ui_pill._LinkButton)]
+        self.assertEqual(link_texts, ["Calibrate", "Logs", "Reload", "Reset", "Quit"])
+
+        # Verify inline PendingAction confirmation banner hidden when idle, revealed when armed.
+        self.assertTrue(self.pill._drawer_confirm_banner.isHidden())
+        self.pill._show_pending_confirm("Delete temp.txt?", 15000)
+        self._finish_anim()
+        self.assertTrue(self.pill._drawer_confirm_banner.isVisible())
+        self.assertIn("Delete temp.txt?", self.pill._drawer_confirm_label.text())
+        self.pill._clear_pending_confirm()
+        self._finish_anim()
+        self.assertTrue(self.pill._drawer_confirm_banner.isHidden())
+
+        # Confirm exact popover width, 8px visual gap below pill, and 150ms anim.
+        self.assertEqual(ui_pill.DRAWER_WIDTH, 392)
+        self.assertEqual(ui_pill.DRAWER_ANIM_MS, 150)
+        expected_card_top = round(
+            ui_pill.SHADOW_MARGIN + self.pill._header_size[1] + ui_pill.DRAWER_GAP
         )
-        heights = {b.height() for b in buttons}
-        self.assertEqual(heights, {28})
-
-        # Confirm dark-glass style tokens and 8px gap.
+        visual_card_top = self.pill._drawer.y() + ui_pill.DRAWER_SHADOW_MARGIN - 2
+        self.assertEqual(visual_card_top, expected_card_top)
+        # Ensure inline drawer style uses dark obsidian banner & dropdown tokens.
         style = self.pill._drawer.styleSheet()
-        self.assertIn("rgba(14, 15, 18, 240)", style)
-        self.assertIn("rgba(255, 255, 255, 0.09)", style)
-        self.assertIn("border-radius: 16px", style)
-        expected_y = round(ui_pill.SHADOW_MARGIN + self.pill._header_size[1] + ui_pill.DRAWER_GAP)
-        self.assertEqual(self.pill._drawer.y(), expected_y)
+        self.assertIn("#161512", style)
+        self.assertIn("#14161B", style)
+        self.assertIn("rgba(245, 197, 66, 0.35)", style)
 
     def test_outside_click_dismisses_command_bar_and_drawer(self) -> None:
         self.pill._open_command_bar()
@@ -211,16 +232,37 @@ class PillRedesignTests(unittest.TestCase):
 
     def test_offscreen_render_all_states(self) -> None:
         scratch_dir = os.environ.get("MIVI_RENDER_DIR")
-        states = ("idle", "command_bar", "drawer", "confirm")
+        states = ("idle", "command_bar", "drawer", "drawer_active", "drawer_confirm", "confirm")
         for state in states:
             if state == "idle":
+                self.pill._clear_pending_confirm()
+                self.pill.set_recording_indicator(False, "screen")
+                self.pill.set_live_mode_enabled(False)
                 self.pill._apply_state("idle", "", "")
             elif state == "command_bar":
                 self.pill._open_command_bar()
             elif state == "drawer":
+                self.pill._clear_pending_confirm()
+                self.pill.set_recording_indicator(False, "screen")
+                self.pill.set_live_mode_enabled(False)
                 self.pill._apply_state("idle", "", "")
                 self.pill._set_drawer_open(True)
+            elif state == "drawer_active":
+                self.pill._clear_pending_confirm()
+                self.pill.set_wake_word_enabled(True)
+                self.pill.set_live_mode_enabled(True)
+                self.pill._apply_state("listening", "", "")
+                self.pill.set_recording_indicator(True, "screen")
+                self.pill._record_btn.setText("00:14")
+                self.pill._set_drawer_open(True)
+            elif state == "drawer_confirm":
+                self.pill.set_recording_indicator(False, "screen")
+                self.pill.set_live_mode_enabled(False)
+                self.pill._apply_state("idle", "", "")
+                self.pill._set_drawer_open(True)
+                self.pill._show_pending_confirm("Delete temp.txt?", 15000)
             elif state == "confirm":
+                self.pill._set_drawer_open(False)
                 self.pill._show_pending_confirm("Delete temp.txt?", 15000)
             self._finish_anim()
             pixmap = self.pill.grab()
