@@ -221,6 +221,9 @@ class MiviController:
         self._active_deadline = 0.0
         self._is_speaking = False
         self._live_active = False
+        self._action_loop_active = False
+        self._voice_stop_checking = False
+        self._voice_stop_cancel = threading.Event()
         self._shutting_down = False
         self._busy = False
         self._journal_pending = None
@@ -655,11 +658,13 @@ class MiviController:
                 return
             self._is_speaking = True
         barge_started = False
+        prev_mode_before_tts = None
         if self._audio_manager is not None and hasattr(self._audio_manager, "set_tts_active"):
             self._audio_manager.set_tts_active(True)
         try:
             if allow_barge_in and BARGE_IN_ENABLED and not getattr(self._tts, "muted", False):
                 if self._audio_manager is not None:
+                    prev_mode_before_tts = self._audio_manager.mode
                     self._audio_manager.set_mode(
                         AudioMode.BARGE_IN,
                         barge_cb=lambda: self._trigger_barge_in(session_id, cancel_event),
@@ -671,6 +676,10 @@ class MiviController:
                         lambda: self._trigger_barge_in(session_id, cancel_event),
                     )
                 barge_started = True
+            elif self._audio_manager is not None and self._audio_manager.mode == AudioMode.IDLE_WAKE:
+                # Never leave wake-word detection active while Mivi's own speakers play TTS.
+                prev_mode_before_tts = self._audio_manager.mode
+                self._audio_manager.set_mode(AudioMode.PAUSED)
             on_start = (
                 self._audio_manager.notify_tts_started
                 if (barge_started and self._audio_manager is not None and hasattr(self._audio_manager, "notify_tts_started"))
@@ -691,6 +700,16 @@ class MiviController:
             with self._lock:
                 if session_id == self._session_id:
                     self._is_speaking = False
+                restore_voice_stop_wake = (
+                    prev_mode_before_tts == AudioMode.IDLE_WAKE
+                    and self._action_loop_active
+                    and _cfg.is_feature_enabled("voice_stop")
+                    and self._wake_enabled
+                    and not self._live_active
+                    and not self._shutting_down
+                )
+            if restore_voice_stop_wake and self._audio_manager is not None:
+                self._audio_manager.set_mode(AudioMode.IDLE_WAKE)
 
     def _trigger_barge_in(self, expected_session_id: int, old_cancel: threading.Event) -> None:
         with self._lock:
@@ -715,6 +734,22 @@ class MiviController:
 
     def _on_wake_word(self, phrase: str = "", score: float = 0.0) -> None:
         del phrase, score
+        with self._lock:
+            voice_stop_eligible = (
+                _cfg.is_feature_enabled("voice_stop")
+                and self._action_loop_active
+                and not self._is_speaking
+                and not self._voice_stop_checking
+                and not self._shutting_down
+                and not self._live_active
+            )
+        if voice_stop_eligible:
+            threading.Thread(
+                target=self._run_voice_stop_check,
+                name="MiviVoiceStopCheck",
+                daemon=True,
+            ).start()
+            return
         # Always dispatch outside any audio callback or wake worker thread.
         threading.Thread(
             target=self.start_active_listen,
@@ -722,6 +757,65 @@ class MiviController:
             name="MiviWakeStart",
             daemon=True,
         ).start()
+
+    def _run_voice_stop_check(self) -> None:
+        """Listen briefly on the shared AudioManager stream for bare 'stop'/'cancel' during loops."""
+        am = self._audio_manager
+        if am is None:
+            return
+        with self._lock:
+            if (
+                not _cfg.is_feature_enabled("voice_stop")
+                or not self._action_loop_active
+                or self._is_speaking
+                or self._voice_stop_checking
+                or self._shutting_down
+                or self._live_active
+            ):
+                return
+            self._voice_stop_checking = True
+            check_cancel = self._voice_stop_cancel = threading.Event()
+        try:
+            am.clear_capture_events()
+            am.reset_capture_diagnostics()
+            am.set_mode(AudioMode.CAPTURING, active_wait=True, flush_preroll=True, settle_ms=250)
+            if not am.wait_for_silence(check_cancel, start_timeout=3.0) or check_cancel.is_set():
+                return
+            wav = am.stop_capture()
+            if not wav or check_cancel.is_set():
+                return
+            meta = am.last_capture_meta() if hasattr(am, "last_capture_meta") else {}
+            transcript = (
+                transcribe_audio(
+                    wav,
+                    max_rms=meta.get("max_rms"),
+                    speech_started=meta.get("speech_started"),
+                    vad_chunks=meta.get("vad_chunks"),
+                )
+                if isinstance(meta, dict) and "max_rms" in meta
+                else transcribe_audio(wav)
+            )
+            norm = re.sub(r"\s+", " ", (transcript or "").strip().lower()).rstrip(".!?,;:")
+            norm = re.sub(r"^please\s+", "", norm)
+            if norm in {"stop", "cancel"}:
+                log.info("[WAKE] Voice Stop confirmed (%r) -> calling stop_all().", norm)
+                self.stop_all()
+        except Exception as exc:
+            log.debug("[WAKE] Voice Stop check error: %s", exc)
+        finally:
+            with self._lock:
+                self._voice_stop_checking = False
+                restore = (
+                    self._action_loop_active
+                    and not self._is_speaking
+                    and self._wake_enabled
+                    and not self._live_active
+                    and not self._shutting_down
+                )
+            if restore and am.mode != AudioMode.IDLE_WAKE:
+                am.set_mode(AudioMode.IDLE_WAKE)
+            elif not restore and am.mode == AudioMode.CAPTURING:
+                am.set_mode(AudioMode.PAUSED)
 
     def start_active_listen(self, source: str = "f8", reset_timer: bool = True) -> bool:
         """Unified thread-safe session entry point for both F8 and wake-word activation."""
@@ -1290,6 +1384,8 @@ class MiviController:
             live_session = self._live
             self._live = None
             self._busy = True
+            self._action_loop_active = False
+            self._voice_stop_cancel.set()
             self._wake.pause()
             self._active_cancel.set()
             self._session_id += 1
@@ -1665,6 +1761,10 @@ class MiviController:
             )
         if self._is_stale(session_id, cancel_event):
             return
+        if plan.get("voice_stop") and _cfg.is_feature_enabled("voice_stop"):
+            log.info("[FAST] Voice Stop matched -> invoking stop_all().")
+            self.stop_all()
+            return
         if plan.get("sleep") or any(a.get("tool") == "standby" for a in (plan.get("actions") or [])):
             self.end_active_session("sleepy", 2400)
             sleep_reply = (plan.get("reply") or "Going back to sleep.").strip()
@@ -1724,101 +1824,126 @@ class MiviController:
         displayed = []
         failures: list[str] = []
         turn_saw_untrusted = False
-        for idx, action in enumerate(actions):
-            if self._is_stale(session_id, cancel_event):
-                return
-
-            tool_name = str(action.get("tool") or "")
-            tool_args = action.get("args") or {}
-            last_domain = TOOL_TO_DOMAIN.get(tool_name, last_domain)
-            if tool_name in _DESTRUCTIVE_QUESTION_TOOLS and is_interrogative_without_destructive_verb(transcript):
-                reason = f"Blocked '{tool_name}' on an interrogative phrase without a close/delete verb."
-                log.warning("[TOOL] %s -> FAIL (%s)", tool_name, reason)
-                failures.append(reason)
-                last_status = reason
-                self._pill.state_changed.emit("error", transcript, reason)
-                continue
-            needs_confirm, confirm_reason = self._requires_pending_confirmation(
-                tool_name, tool_args, turn_saw_untrusted, active_window=active_window
+        enable_voice_stop_wake = (
+            _cfg.is_feature_enabled("voice_stop")
+            and bool(actions)
+            and (
+                len(actions) > 1
+                or any(str(a.get("tool") or "") in {"run_macro", "launch_workspace"} for a in actions)
             )
-            if needs_confirm:
-                self._arm_pending_action(
-                    tool_name, tool_args, confirm_reason, transcript, session_id, cancel_event, from_text=from_text
+            and self._audio_manager is not None
+        )
+        if enable_voice_stop_wake:
+            with self._lock:
+                self._action_loop_active = True
+                can_wake_now = self._wake_enabled and not self._is_speaking and not self._live_active and not self._shutting_down
+            if can_wake_now and self._audio_manager is not None:
+                self._audio_manager.ensure_wake_worker()
+                self._audio_manager.set_mode(AudioMode.IDLE_WAKE)
+        try:
+            for idx, action in enumerate(actions):
+                if self._is_stale(session_id, cancel_event):
+                    return
+
+                tool_name = str(action.get("tool") or "")
+                tool_args = action.get("args") or {}
+                last_domain = TOOL_TO_DOMAIN.get(tool_name, last_domain)
+                if tool_name in _DESTRUCTIVE_QUESTION_TOOLS and is_interrogative_without_destructive_verb(transcript):
+                    reason = f"Blocked '{tool_name}' on an interrogative phrase without a close/delete verb."
+                    log.warning("[TOOL] %s -> FAIL (%s)", tool_name, reason)
+                    failures.append(reason)
+                    last_status = reason
+                    self._pill.state_changed.emit("error", transcript, reason)
+                    continue
+                needs_confirm, confirm_reason = self._requires_pending_confirmation(
+                    tool_name, tool_args, turn_saw_untrusted, active_window=active_window
                 )
-                return
+                if needs_confirm:
+                    self._arm_pending_action(
+                        tool_name, tool_args, confirm_reason, transcript, session_id, cancel_event, from_text=from_text
+                    )
+                    return
 
-            # Critical focus handoff: restore last non-Mivi window before typed active-window tools.
-            if from_text and restore_hwnd and tool_name in _ACTIVE_WINDOW_TOOLS:
-                try:
-                    _unlock_and_focus_hwnd(restore_hwnd)
-                    time.sleep(0.12)
-                except Exception as exc:
-                    log.warning("[ERROR] Focus handoff failed before '%s': %s", tool_name, exc)
+                # Critical focus handoff: restore last non-Mivi window before typed active-window tools.
+                if from_text and restore_hwnd and tool_name in _ACTIVE_WINDOW_TOOLS:
+                    try:
+                        _unlock_and_focus_hwnd(restore_hwnd)
+                        time.sleep(0.12)
+                    except Exception as exc:
+                        log.warning("[ERROR] Focus handoff failed before '%s': %s", tool_name, exc)
 
-            extra_kw = {"untrusted_context": True} if turn_saw_untrusted else {}
-            action_result = execute_action(
-                tool_name,
-                tool_args,
-                cancel_event=cancel_event,
-                request_quit=self._pill.quit_requested.emit,
-                confirm_action=self._confirm_action,
-                request_timer=self._timer_fired,
-                transform_text=self._rewrite_text,
-                assist_text=self._assist_text,
-                display_text=displayed.append,
-                **extra_kw,
-            )
-            ok, status = action_result
-            verified = bool(getattr(action_result, "verified", ok))
-            effective_ok = bool(ok and verified)
-            reason = str(getattr(action_result, "reason", "") or status)
-            if tool_name in UNTRUSTED_TOOLS or getattr(action_result, "untrusted", False):
-                turn_saw_untrusted = True
-                log.info("[TOOL] Marked turn untrusted after '%s'", tool_name)
-            if tool_name == "quit_assistant" and effective_ok:
-                return
-            if tool_name in {
-                "read_list", "wa_read_messages", "wa_draft_message",
-                "describe_screen", "read_and_summarize_file",
-                "gmail_list_unread", "gmail_read", "cal_list_events",
-                "listen_system_audio", "list_macros",
-                "get_page_summary_text", "uia_list_elements", "list_chrome_profiles",
-            } and effective_ok:
-                displayed.append(status)
-            last_status = status if effective_ok else reason
-            tag = "OK" if effective_ok else ("UNVERIFIED" if ok and not verified else "FAIL")
-            log.info("[TOOL] %s -> %s%s", tool_name, tag, "" if effective_ok else f" ({reason})")
+                extra_kw = {"untrusted_context": True} if turn_saw_untrusted else {}
+                action_result = execute_action(
+                    tool_name,
+                    tool_args,
+                    cancel_event=cancel_event,
+                    request_quit=self._pill.quit_requested.emit,
+                    confirm_action=self._confirm_action,
+                    request_timer=self._timer_fired,
+                    transform_text=self._rewrite_text,
+                    assist_text=self._assist_text,
+                    display_text=displayed.append,
+                    **extra_kw,
+                )
+                ok, status = action_result
+                verified = bool(getattr(action_result, "verified", ok))
+                effective_ok = bool(ok and verified)
+                reason = str(getattr(action_result, "reason", "") or status)
+                if tool_name in UNTRUSTED_TOOLS or getattr(action_result, "untrusted", False):
+                    turn_saw_untrusted = True
+                    log.info("[TOOL] Marked turn untrusted after '%s'", tool_name)
+                if tool_name == "quit_assistant" and effective_ok:
+                    return
+                if tool_name in {
+                    "read_list", "wa_read_messages", "wa_draft_message",
+                    "describe_screen", "read_and_summarize_file",
+                    "gmail_list_unread", "gmail_read", "cal_list_events",
+                    "listen_system_audio", "list_macros",
+                    "get_page_summary_text", "uia_list_elements", "list_chrome_profiles",
+                } and effective_ok:
+                    displayed.append(status)
+                last_status = status if effective_ok else reason
+                tag = "OK" if effective_ok else ("UNVERIFIED" if ok and not verified else "FAIL")
+                log.info("[TOOL] %s -> %s%s", tool_name, tag, "" if effective_ok else f" ({reason})")
 
-            if self._is_stale(session_id, cancel_event):
-                return
+                if self._is_stale(session_id, cancel_event):
+                    return
 
-            self._pill.state_changed.emit(
-                "action" if effective_ok else "error",
-                transcript,
-                last_status,
-            )
-            if effective_ok and tool_name in {"log_workout", "start_bansuri_practice", "git_quick_commit"}:
-                self._pill.emotion_requested.emit("rewarding", 2200)
-            elif effective_ok and tool_name == "night_mode":
-                self._pill.emotion_requested.emit("sleepy", 2600)
-            elif not effective_ok:
-                failures.append(reason)
-                low_status = reason.lower()
-                if any(token in low_status for token in (
-                    "not found", "no files matching", "no matching files",
-                    "doesn't exist", "does not exist",
-                )):
-                    self._pill.emotion_requested.emit("confused", 1800)
+                self._pill.state_changed.emit(
+                    "action" if effective_ok else "error",
+                    transcript,
+                    last_status,
+                )
+                if effective_ok and tool_name in {"log_workout", "start_bansuri_practice", "git_quick_commit"}:
+                    self._pill.emotion_requested.emit("rewarding", 2200)
+                elif effective_ok and tool_name == "night_mode":
+                    self._pill.emotion_requested.emit("sleepy", 2600)
+                elif not effective_ok:
+                    failures.append(reason)
+                    low_status = reason.lower()
+                    if any(token in low_status for token in (
+                        "not found", "no files matching", "no matching files",
+                        "doesn't exist", "does not exist",
+                    )):
+                        self._pill.emotion_requested.emit("confused", 1800)
 
-            # Give newly launched apps a brief moment before subsequent typing/keys
-            if effective_ok and idx + 1 < len(actions):
-                next_tool = str(actions[idx + 1].get("tool") or "")
-                if tool_name in {"open_app", "switch_app"} and next_tool in {
-                    "type_text",
-                    "press_key",
-                    "chrome_tab_action",
-                }:
-                    time.sleep(0.55)
+                # Give newly launched apps a brief moment before subsequent typing/keys
+                if effective_ok and idx + 1 < len(actions):
+                    next_tool = str(actions[idx + 1].get("tool") or "")
+                    if tool_name in {"open_app", "switch_app"} and next_tool in {
+                        "type_text",
+                        "press_key",
+                        "chrome_tab_action",
+                    }:
+                        if cancel_event.wait(0.55):
+                            return
+        finally:
+            if enable_voice_stop_wake:
+                with self._lock:
+                    self._action_loop_active = False
+                    self._voice_stop_cancel.set()
+                if self._audio_manager is not None and self._audio_manager.mode == AudioMode.IDLE_WAKE:
+                    self._audio_manager.set_mode(AudioMode.PAUSED)
 
         if self._is_stale(session_id, cancel_event):
             return

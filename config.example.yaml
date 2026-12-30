@@ -123,6 +123,9 @@ capture:
 safety:
   confirm_terminal_enter: true
 
+features:
+  voice_stop: false
+
 plugins:
   core_os: true
   browser: true

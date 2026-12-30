@@ -167,6 +167,8 @@ def run_macro(
                 ok, status = False, f"Unsupported macro action: {action}"
         except Exception as exc:
             ok, status = False, f"{action} failed: {exc}"
+        if cancel_event is not None and cancel_event.is_set():
+            return False, f"Macro '{key}' canceled."
         if not ok:
             failures.append(status)
 

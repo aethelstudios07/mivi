@@ -151,6 +151,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "safety": {
         "confirm_terminal_enter": True,
     },
+    "features": {
+        "voice_stop": False,
+    },
     "plugins": {
         "core_os": True,
         "browser": True,
@@ -268,6 +271,7 @@ CHROME_DEBUG_PROFILE = Path(
 ALLOWED_DIRS: list[Path] = []
 PROJECTS_MAP: dict[str, dict[str, Any]] = {}
 APP_MAP: dict[str, str] = {}
+FEATURES: dict[str, bool] = {}
 PLUGINS: dict[str, bool] = {}
 LLM_PROVIDERS_CONFIG: list[dict[str, Any]] = []
 VISION_PROVIDERS_CONFIG: list[dict[str, Any]] = []
@@ -289,6 +293,7 @@ CAPTURE_DEFAULT_FPS = 30
 CAPTURE_PREFER_HW_ENCODER = True
 CAPTURE_AUTO_DND_ON_RECORD = False
 SAFETY_CONFIRM_TERMINAL_ENTER = True
+FEATURE_VOICE_STOP = False
 SNIPPETS_FILE = BASE_DIR / "snippets.json"
 STT_LANGUAGE = "en"
 RECORDING_TAIL_SECONDS = 0.2
@@ -442,7 +447,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     global GROQ_VISION_MODEL, OPENROUTER_VISION_MODEL, OPENROUTER_VISION_BACKUP_MODEL, GEMINI_VISION_MODEL
     global BROWSER_BRIDGE_PORT, USE_SEPARATE_CDP_PROFILE
     global RECORDINGS_DIR, CAPTURE_DEFAULT_FPS, CAPTURE_PREFER_HW_ENCODER, CAPTURE_AUTO_DND_ON_RECORD
-    global SAFETY_CONFIRM_TERMINAL_ENTER
+    global SAFETY_CONFIRM_TERMINAL_ENTER, FEATURE_VOICE_STOP
 
     cfg = load_yaml_config(config_path=config_path)
     RAW_CONFIG.clear()
@@ -455,6 +460,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     browser = cfg.get("browser") or {}
     capture = cfg.get("capture") or {}
     safety_cfg = cfg.get("safety") or {}
+    features_cfg = cfg.get("features") or {}
     plugins = cfg.get("plugins") or {}
 
     BROWSER_BRIDGE_PORT = int(browser.get("bridge_port", 17373))
@@ -466,6 +472,13 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     CAPTURE_PREFER_HW_ENCODER = bool(capture.get("prefer_hardware_encoder", True))
     CAPTURE_AUTO_DND_ON_RECORD = bool(capture.get("auto_dnd_on_record", False))
     SAFETY_CONFIRM_TERMINAL_ENTER = bool(safety_cfg.get("confirm_terminal_enter", True))
+
+    new_features: dict[str, bool] = {}
+    for key, default_val in DEFAULT_CONFIG["features"].items():
+        new_features[key] = bool(features_cfg.get(key, default_val))
+    FEATURES.clear()
+    FEATURES.update(new_features)
+    FEATURE_VOICE_STOP = bool(FEATURES.get("voice_stop", False))
 
     PTT_HOTKEY = str(hotkeys.get("ptt_toggle") or "f8").strip().lower()
     KILL_HOTKEY = str(hotkeys.get("kill") or "ctrl+shift+m").strip().lower()
@@ -627,6 +640,11 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
         "GEMINI_VISION_MODEL", str(gem_v.get("model") or GEMINI_MODEL).strip()
     )
     return cfg
+
+
+def is_feature_enabled(name: str) -> bool:
+    """Return True if the named optional feature toggle is enabled in config.yaml."""
+    return bool(FEATURES.get(str(name or "").strip().lower(), False))
 
 
 def is_plugin_enabled(name: str) -> bool:

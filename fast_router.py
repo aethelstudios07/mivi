@@ -134,6 +134,10 @@ def route_fast(text: str):
     if re.fullmatch(r"(?:sleep|go to sleep|standby|stand by|rest|stop listening)(?: mivi)?", text):
         return {"reply": "Going back to sleep.", "actions": [], "sleep": True}
 
+    # Optional Voice Stop: strictly bare "stop" / "cancel" (never intercepts "stop recording", etc.).
+    if _cfg.is_feature_enabled("voice_stop") and text in {"stop", "cancel"}:
+        return {"reply": "Stopped.", "actions": [], "voice_stop": True}
+
     # Browser tab, site-open, URL-navigation, and YouTube controls ALWAYS precede generic open_app/vision.
     if enabled("browser"):
         # (a) Tab actions FIRST
