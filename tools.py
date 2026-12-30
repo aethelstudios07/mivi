@@ -3202,26 +3202,10 @@ def explain_or_translate_selected(mode="explain", assist=None, display=None, can
     return True, result["summary"]
 
 
-UNTRUSTED_TOOLS: frozenset[str] = frozenset({
-    "read_and_summarize_file",
-    "describe_screen",
-    "gmail_list_unread",
-    "gmail_read",
-    "wa_read_messages",
-    "listen_system_audio",
-    "list_chrome_tabs",
-    "get_page_summary_text",
-})
+import safety as _safety
 
-SENSITIVE_WRITE_TOOLS: frozenset[str] = frozenset({
-    "trash_file",
-    "empty_recycle_bin",
-    "gmail_send",
-    "wa_send_confirmed_message",
-    "telegram_send",
-    "slack_send",
-    "force_kill_app",
-})
+UNTRUSTED_TOOLS: frozenset[str] = _safety.UNTRUSTED_TOOLS
+SENSITIVE_WRITE_TOOLS: frozenset[str] = _safety.SENSITIVE_WRITE_TOOLS
 
 
 _UNVERIFIED_MARKERS: tuple[str, ...] = (
@@ -3338,13 +3322,7 @@ def normalize_tool_result(tool: str, raw: Any, untrusted: bool = False) -> ToolR
     return ToolResult(False, f"Invalid tool response from '{tool}': {type(raw).__name__}", untrusted=untrusted, verified=False)
 
 
-def _requires_untrusted_confirmation(tool: str, args: dict[str, Any]) -> bool:
-    if tool in SENSITIVE_WRITE_TOOLS or tool in {"look_and_click", "uia_click"}:
-        return True
-    if tool == "windows_setting":
-        act = str(args.get("action", "") or "").strip().lower()
-        return act in {"sleep", "restart", "shutdown"}
-    return False
+_requires_untrusted_confirmation = _safety.requires_untrusted_confirmation
 
 
 def execute_action(

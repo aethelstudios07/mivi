@@ -16,6 +16,7 @@ import pyautogui
 import pyperclip
 
 from logger_setup import get_logger
+import safety as _safety
 
 log = get_logger("uia")
 
@@ -30,10 +31,7 @@ INTERACTIVE_CONTROL_TYPES: tuple[str, ...] = (
 )
 _INTERACTIVE_SET = frozenset(INTERACTIVE_CONTROL_TYPES)
 
-RISKY_TARGET_RE = re.compile(
-    r"\b(?:delete|pay|buy|send|confirm|publish|uninstall)\b",
-    re.IGNORECASE,
-)
+RISKY_TARGET_RE = _safety.RISKY_TARGET_RE
 SENSITIVE_FIELD_RE = re.compile(
     r"\b(?:password|passwd|passcode|pin|cvv|cvc|otp|2fa|verification code|card number|secret)\b",
     re.IGNORECASE,
@@ -46,8 +44,7 @@ _FILLER_SUFFIX_RE = re.compile(
 DEFAULT_MIN_CONFIDENCE = 0.72
 
 
-def is_risky_target(text: str) -> bool:
-    return bool(RISKY_TARGET_RE.search(str(text or "")))
+is_risky_target = _safety.is_risky_target
 
 
 def is_sensitive_field(field_name: str) -> bool:

@@ -55,6 +55,7 @@ from audio_io import (
 from battery_watcher import BatteryWatcher
 import config as _cfg
 import macros as _macros
+import safety as _safety
 from config import (
     ACTIVE_SESSION_SECONDS,
     AMBIENT_CALIBRATE_BUTTON_SECONDS,
@@ -1001,26 +1002,18 @@ class MiviController:
             self._finish_session(session_id)
 
     def _requires_pending_confirmation(
-        self, tool_name: str, tool_args: dict, turn_saw_untrusted: bool
+        self,
+        tool_name: str,
+        tool_args: dict,
+        turn_saw_untrusted: bool,
+        active_window: dict | None = None,
     ) -> tuple[bool, str]:
-        if tool_name in SENSITIVE_WRITE_TOOLS:
-            reason = "untrusted_content" if turn_saw_untrusted else "sensitive_action"
-            return True, reason
-        if tool_name == "windows_setting":
-            act = str(tool_args.get("action", "") or "").strip().lower()
-            if act in {"sleep", "restart", "shutdown"}:
-                return True, "power_action"
-        if tool_name in {"look_and_click", "uia_click"}:
-            if turn_saw_untrusted:
-                return True, "untrusted_content"
-            target = str(tool_args.get("target", "") or "")
-            try:
-                import uia_tools
-                if uia_tools.is_risky_target(target):
-                    return True, "risky_click"
-            except Exception:
-                pass
-        return False, ""
+        return _safety.requires_pending_confirmation(
+            tool_name,
+            tool_args,
+            turn_saw_untrusted,
+            active_window=active_window,
+        )
 
     def _arm_pending_action(
         self,
