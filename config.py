@@ -55,6 +55,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "wakeword_enabled": True,
         "wakeword_model": "models/hey_mivi.onnx",
         "wakeword_phrase": "hey mivi",
+        "tts_provider": "edge_tts",
+        "tts_cache_enabled": True,
+        "tts_cache_max_files": 250,
+        "piper_model": "models/piper/en_US-amy-medium.onnx",
         "use_elevenlabs": False,
         "edge_tts_voice": "en-IN-NeerjaNeural",
         "elevenlabs_model_id": "eleven_flash_v2_5",
@@ -337,6 +341,11 @@ GROQ_STT_PROMPT = WHISPER_PROMPT
 ELEVENLABS_MODEL_ID = "eleven_flash_v2_5"
 ELEVENLABS_DEFAULT_VOICE_ID = "JBFqnCBsd6RMkjVDRZzb"
 EDGE_TTS_VOICE = "en-IN-NeerjaNeural"
+TTS_PROVIDER = "edge_tts"
+TTS_CACHE_ENABLED = True
+TTS_CACHE_MAX_FILES = 250
+TTS_CACHE_DIR = NOTES_DIR / "tts_cache"
+PIPER_MODEL = "models/piper/en_US-amy-medium.onnx"
 USE_ELEVENLABS = False
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_BACKUP_MODEL = "gemini-3.8-flash"
@@ -448,6 +457,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     global STT_ORDER, STT_GROQ_TURBO_MODEL, STT_GROQ_LARGE_MODEL
     global STT_GEMINI_MODEL, STT_GEMINI_BACKUP_MODEL, STT_LOCAL_MODEL, STT_COOLDOWN_SECONDS_ON_429
     global ELEVENLABS_MODEL_ID, ELEVENLABS_DEFAULT_VOICE_ID, EDGE_TTS_VOICE, USE_ELEVENLABS
+    global TTS_PROVIDER, TTS_CACHE_ENABLED, TTS_CACHE_MAX_FILES, TTS_CACHE_DIR, PIPER_MODEL
     global GEMINI_MODEL, GEMINI_BACKUP_MODEL, GEMINI_LIVE_MODEL
     global GROQ_BASE_URL, GROQ_LLM_MODEL, GROQ_BACKUP_MODEL
     global OPENROUTER_BASE_URL, OPENROUTER_MODEL
@@ -520,6 +530,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     JOURNAL_DIR = NOTES_DIR / "journal"
     LISTS_DIR = NOTES_DIR / "lists"
     WA_PROFILE_DIR = NOTES_DIR / "wa_profile"
+    TTS_CACHE_DIR = NOTES_DIR / "tts_cache"
     RECORDINGS_DIR = _resolve_path(capture.get("recordings_dir") or "notes/recordings", NOTES_DIR / "recordings")
 
     raw_dirs = paths.get("allowed_dirs")
@@ -591,7 +602,20 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
         audio.get("elevenlabs_default_voice_id") or "JBFqnCBsd6RMkjVDRZzb"
     ).strip()
     EDGE_TTS_VOICE = str(audio.get("edge_tts_voice") or "en-IN-NeerjaNeural").strip()
-    USE_ELEVENLABS = _env_bool("USE_ELEVENLABS", bool(audio.get("use_elevenlabs", False)))
+    raw_tts_provider = str(audio.get("tts_provider") or "").strip().lower()
+    if raw_tts_provider in {"edge_tts", "piper_local", "elevenlabs"}:
+        TTS_PROVIDER = raw_tts_provider
+    elif _env_bool("USE_ELEVENLABS", bool(audio.get("use_elevenlabs", False))):
+        TTS_PROVIDER = "elevenlabs"
+    else:
+        TTS_PROVIDER = "edge_tts"
+    USE_ELEVENLABS = TTS_PROVIDER == "elevenlabs"
+    TTS_CACHE_ENABLED = bool(audio.get("tts_cache_enabled", True))
+    try:
+        TTS_CACHE_MAX_FILES = max(1, min(2000, int(audio.get("tts_cache_max_files", 250))))
+    except (TypeError, ValueError):
+        TTS_CACHE_MAX_FILES = 250
+    PIPER_MODEL = str(audio.get("piper_model") or "models/piper/en_US-amy-medium.onnx").strip()
 
     stt = models.get("stt") or {}
     GROQ_STT_URL = str(stt.get("url") or "https://api.groq.com/openai/v1/audio/transcriptions").strip()

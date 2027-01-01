@@ -26,6 +26,10 @@ audio:
   wakeword_enabled: true
   wakeword_model: "models/hey_mivi.onnx"
   wakeword_phrase: "hey mivi"
+  tts_provider: "edge_tts"
+  tts_cache_enabled: true
+  tts_cache_max_files: 250
+  piper_model: "models/piper/en_US-amy-medium.onnx"
   use_elevenlabs: false
   edge_tts_voice: "en-IN-NeerjaNeural"
   elevenlabs_model_id: "eleven_flash_v2_5"

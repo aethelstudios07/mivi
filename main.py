@@ -50,6 +50,7 @@ from audio_io import (
     TTSPlayer,
     WakeWordListener,
     calibrate_ambient_noise,
+    shutdown_edge_tts_loop,
     transcribe_audio,
 )
 from battery_watcher import BatteryWatcher
@@ -216,6 +217,7 @@ class MiviController:
         self._recording_ready = threading.Event()
         self._session_id = 0
         self._active_cancel = threading.Event()
+        self._prewarm_cancel = threading.Event()
         self._f8_held = False
         self._f8_lock = threading.Lock()
         self._last_f8_press_at = 0.0
@@ -262,6 +264,7 @@ class MiviController:
         self._pill.listen_requested.connect(self._on_drawer_listen)
         self._pill.journal_listen_requested.connect(self._start_journal_listen)
         self._pill.voice_engine_changed.connect(self._set_voice_engine)
+        self._pill.voice_provider_changed.connect(self._set_voice_provider)
         self._pill.mute_toggled.connect(self._tts.set_muted)
         self._pill.provider_changed.connect(self._set_provider)
         self._pill.screenshot_requested.connect(self._quick_screenshot)
@@ -274,7 +277,7 @@ class MiviController:
         self._pill.stop_recording_requested.connect(self._stop_active_recording)
         self._pill.record_toggled.connect(self._toggle_screen_recording)
         self._pill.set_wake_word_enabled(self._wake_enabled)
-        self._pill.set_voice_engine(self._tts.use_elevenlabs)
+        self._pill.set_voice_provider(self._tts.provider)
         self._pill.set_live_mode_enabled(False)
         self._app.aboutToQuit.connect(self._cleanup_hooks)
 
@@ -333,6 +336,12 @@ class MiviController:
                 self._audio_manager.set_mode(AudioMode.IDLE_WAKE)
 
         threading.Thread(target=startup_audio, name="MiviStartupAudio", daemon=True).start()
+        if _cfg.TTS_CACHE_ENABLED:
+            threading.Thread(
+                target=lambda: self._tts.prewarm_cache(cancel_event=self._prewarm_cancel),
+                name="MiviTTSPrewarm",
+                daemon=True,
+            ).start()
 
         log.info("=" * 48)
         log.info("[AUDIO] Mivi is running (low-RAM Windows 11 assistant)")
@@ -363,6 +372,7 @@ class MiviController:
             self._active_deadline = 0.0
             self._is_speaking = False
             self._active_cancel.set()
+            self._prewarm_cancel.set()
         self._barge_in.stop()
         if self._live is not None:
             self._live.stop()
@@ -392,6 +402,7 @@ class MiviController:
             pass
         self._recorder.cancel()
         self._tts.stop()
+        shutdown_edge_tts_loop()
         self._number_overlay.request_hide()
         self._pill.hide_tray()
 
@@ -612,6 +623,9 @@ class MiviController:
 
     def _set_voice_engine(self, elevenlabs: bool) -> None:
         self._tts.use_elevenlabs = elevenlabs
+
+    def _set_voice_provider(self, provider: str) -> None:
+        self._tts.set_provider(provider)
 
     def _set_provider(self, provider: str) -> None:
         with self._lock:
@@ -1694,8 +1708,8 @@ class MiviController:
                 vision_tools.rebuild_vision_providers()
             except Exception as exc:
                 log.warning("[ERROR] Vision provider reload skipped: %s", exc)
-            self._tts.use_elevenlabs = _cfg.USE_ELEVENLABS
-            self._pill.set_voice_engine(_cfg.USE_ELEVENLABS)
+            self._tts.set_provider(_cfg.TTS_PROVIDER)
+            self._pill.set_voice_provider(_cfg.TTS_PROVIDER)
             if _cfg.is_plugin_enabled("personal"):
                 reminders.start(self._reminder_fired)
             else:

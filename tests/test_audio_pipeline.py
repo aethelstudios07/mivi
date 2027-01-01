@@ -486,5 +486,123 @@ class AudioPipelineTests(unittest.TestCase):
         am.abort_capture()
 
 
+class TtsLowLatencyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        audio_io.clear_tts_cache(remove_disk=False)
+        audio_io.reset_tts_circuit_breaker()
+
+    def tearDown(self) -> None:
+        audio_io.clear_tts_cache(remove_disk=False)
+        audio_io.reset_tts_circuit_breaker()
+
+    def test_defaults_edge_tts_skips_elevenlabs_even_with_key(self) -> None:
+        import yaml
+
+        self.assertEqual(config.DEFAULT_CONFIG["audio"]["tts_provider"], "edge_tts")
+        self.assertTrue(config.DEFAULT_CONFIG["audio"]["tts_cache_enabled"])
+        self.assertEqual(config.DEFAULT_CONFIG["audio"]["tts_cache_max_files"], 250)
+        example = yaml.safe_load((ROOT / "config.example.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(example["audio"]["tts_provider"], "edge_tts")
+        self.assertTrue(example["audio"]["tts_cache_enabled"])
+        self.assertEqual(example["audio"]["tts_cache_max_files"], 250)
+        self.assertEqual(example["audio"]["piper_model"], "models/piper/en_US-amy-medium.onnx")
+
+        with patch.object(config, "TTS_PROVIDER", "edge_tts"):
+            player = audio_io.TTSPlayer()
+        with patch.object(audio_io, "ELEVENLABS_API_KEY", "test-el-key"), \
+             patch.object(audio_io.requests, "post") as post_fn, \
+             patch.object(player, "_synthesize_edge_tts", return_value=b"ID3mp3") as edge_fn, \
+             patch.object(player, "_play_mp3"):
+            player.speak("Hello there.")
+        post_fn.assert_not_called()
+        edge_fn.assert_called_once()
+
+    def test_short_phrase_hits_ram_and_disk_tts_cache_on_second_call(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "tts_cache"
+            with patch.object(config, "TTS_PROVIDER", "edge_tts"), \
+                 patch.object(config, "TTS_CACHE_ENABLED", True), \
+                 patch.object(config, "TTS_CACHE_DIR", cache_dir):
+                player = audio_io.TTSPlayer()
+                with patch.object(player, "_synthesize_edge_tts", return_value=b"FAKE_MP3_BYTES") as edge_fn, \
+                     patch.object(player, "_play_mp3") as play_fn, \
+                     self.assertLogs("mivi.audio", level="INFO") as cm:
+                    player.speak("Done.")
+                    player.speak("done.")  # Case-insensitive normalized cache hit (RAM LRU).
+                self.assertEqual(edge_fn.call_count, 1)
+                self.assertEqual(play_fn.call_count, 2)
+                self.assertIn("cache_hit=True", "\n".join(cm.output))
+
+                # Evict RAM cache and confirm disk cache still serves without calling edge_tts.
+                audio_io.clear_tts_cache(remove_disk=False)
+                self.assertTrue(any(cache_dir.glob("*.mp3")))
+                with patch.object(player, "_synthesize_edge_tts", return_value=b"SHOULD_NOT_CALL") as edge_fn2, \
+                     patch.object(player, "_play_mp3") as play_fn2:
+                    player.speak("Done.")
+                edge_fn2.assert_not_called()
+                play_fn2.assert_called_once_with(b"FAKE_MP3_BYTES", None, on_start=None)
+
+    def test_multi_sentence_pipelining_plays_sentence_1_before_sentence_2_finishes(self) -> None:
+        parts = audio_io.split_tts_sentences("First sentence. Second sentence!")
+        self.assertEqual(parts, ["First sentence.", "Second sentence!"])
+
+        sent1_playing = threading.Event()
+        release_sent2 = threading.Event()
+        order: list[str] = []
+
+        with patch.object(config, "TTS_PROVIDER", "edge_tts"), \
+             patch.object(config, "TTS_CACHE_ENABLED", False):
+            player = audio_io.TTSPlayer()
+
+        def fake_synth(text: str, _cancel=None, **_kw):
+            if text.startswith("First"):
+                order.append("synth1")
+                return b"MP3_1", "mp3", "edge_tts", False
+            order.append("synth2_start")
+            self.assertTrue(release_sent2.wait(timeout=2.0), "Sentence 1 never started before sentence 2 blocked")
+            order.append("synth2_end")
+            return b"MP3_2", "mp3", "edge_tts", False
+
+        def fake_play(data: bytes, _cancel=None, on_start=None):
+            del on_start
+            if data == b"MP3_1":
+                order.append("play1")
+                sent1_playing.set()
+                release_sent2.set()
+            else:
+                order.append("play2")
+
+        with patch.object(player, "_synthesize_cached", side_effect=fake_synth), \
+             patch.object(player, "_play_mp3", side_effect=fake_play):
+            player.speak("First sentence. Second sentence!")
+
+        self.assertTrue(sent1_playing.is_set())
+        self.assertLess(order.index("play1"), order.index("synth2_end"))
+        self.assertLess(order.index("synth2_end"), order.index("play2"))
+
+    def test_piper_local_falls_back_cleanly_to_edge_tts_when_missing(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_model = Path(tmp) / "en_US-amy-medium.onnx"
+            fake_model.write_bytes(b"fake-onnx")
+            with patch.object(config, "TTS_PROVIDER", "piper_local"), \
+                 patch.object(config, "PIPER_MODEL", str(fake_model)), \
+                 patch.object(config, "TTS_CACHE_ENABLED", False):
+                player = audio_io.TTSPlayer()
+                with patch("audio_io.importlib.import_module", side_effect=ImportError("No module named 'piper'")), \
+                     patch.object(player, "_synthesize_edge_tts", return_value=b"EDGE_FALLBACK") as edge_fn, \
+                     patch.object(player, "_play_mp3") as play_fn, \
+                     self.assertLogs("mivi.audio", level="WARNING") as cm:
+                    player.speak("Hello one.")
+                    player.speak("Hello two.")
+                self.assertEqual(edge_fn.call_count, 2)
+                self.assertEqual(play_fn.call_count, 2)
+                # Logged once per session.
+                self.assertEqual(sum("piper_local unavailable" in line for line in cm.output), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

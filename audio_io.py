@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import io
 import os
@@ -13,7 +14,8 @@ import tempfile
 import threading
 import time
 import types
-from collections import deque
+import wave
+from collections import OrderedDict, deque
 import math
 from pathlib import Path
 from typing import Callable
@@ -2305,6 +2307,32 @@ _elevenlabs_lock = threading.Lock()
 _elevenlabs_disabled_session = False
 _elevenlabs_cooldown_until = 0.0
 
+TTS_PREWARM_PHRASES: tuple[str, ...] = (
+    "Done.",
+    "Switched to Chrome.",
+    "Switched to Notepad.",
+    "Switched window.",
+    "Screenshot saved.",
+    "Pasted.",
+    "Going to sleep.",
+    "Listening.",
+    "Cancelled.",
+    "Confirmed.",
+    "Showing numbers.",
+    "Numbers hidden.",
+    "Recording started.",
+    "Recording stopped.",
+    "Muted.",
+    "Unmuted.",
+)
+_TTS_CACHE_MAX_MEM_ENTRIES = 64
+_TTS_CACHE_MAX_TEXT_LEN = 140
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_VALID_TTS_PROVIDERS = frozenset({"edge_tts", "piper_local", "elevenlabs"})
+
+_tts_cache_lock = threading.Lock()
+_tts_mem_cache: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
+
 
 def reset_tts_circuit_breaker() -> None:
     """Reset the ElevenLabs per-session circuit breaker and cooldown (for tests)."""
@@ -2314,8 +2342,205 @@ def reset_tts_circuit_breaker() -> None:
         _elevenlabs_cooldown_until = 0.0
 
 
+def clear_tts_cache(*, remove_disk: bool = False) -> None:
+    """Clear in-memory TTS LRU cache (and optionally delete cached disk files)."""
+    with _tts_cache_lock:
+        _tts_mem_cache.clear()
+    if remove_disk:
+        cache_dir = Path(_cfg.TTS_CACHE_DIR)
+        if cache_dir.is_dir():
+            for ext in ("*.mp3", "*.wav"):
+                for fp in cache_dir.glob(ext):
+                    try:
+                        fp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+
+def _normalize_tts_text(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def tts_cache_key(provider: str, voice: str, rate: str, text: str) -> str:
+    """Compute SHA-256 cache key for a short TTS phrase."""
+    raw = f"{provider}|{voice}|{rate}|{_normalize_tts_text(text)}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def split_tts_sentences(text: str) -> list[str]:
+    """Split multi-sentence replies on sentence boundaries for pipelined playback."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return []
+    parts = [seg.strip() for seg in _SENTENCE_SPLIT_RE.split(cleaned) if seg and seg.strip()]
+    return parts if parts else [cleaned]
+
+
+def _tts_disk_cache_allowed(cache_dir: Path) -> bool:
+    """Prevent unit tests from writing into the user's real notes/tts_cache/ directory."""
+    if not is_test_run():
+        return True
+    try:
+        real_default = (_cfg.BASE_DIR / "notes" / "tts_cache").resolve()
+        return cache_dir.resolve() != real_default
+    except OSError:
+        return False
+
+
+def _tts_cache_get(key: str, cache_dir: Path | None = None) -> tuple[bytes, str] | None:
+    with _tts_cache_lock:
+        hit = _tts_mem_cache.get(key)
+        if hit is not None:
+            _tts_mem_cache.move_to_end(key)
+            return hit
+    target_dir = Path(cache_dir) if cache_dir is not None else Path(_cfg.TTS_CACHE_DIR)
+    if not _tts_disk_cache_allowed(target_dir) or not target_dir.is_dir():
+        return None
+    for fmt in ("mp3", "wav"):
+        fp = target_dir / f"{key}.{fmt}"
+        if fp.is_file():
+            try:
+                data = fp.read_bytes()
+            except OSError:
+                continue
+            if not data:
+                continue
+            try:
+                os.utime(fp, None)
+            except OSError:
+                pass
+            with _tts_cache_lock:
+                _tts_mem_cache[key] = (data, fmt)
+                _tts_mem_cache.move_to_end(key)
+                while len(_tts_mem_cache) > _TTS_CACHE_MAX_MEM_ENTRIES:
+                    _tts_mem_cache.popitem(last=False)
+            return data, fmt
+    return None
+
+
+def _prune_tts_disk_cache(target_dir: Path, max_files: int) -> None:
+    limit = max(1, int(max_files))
+    try:
+        files = [p for p in target_dir.iterdir() if p.is_file() and p.suffix.lower() in {".mp3", ".wav"}]
+        if len(files) <= limit:
+            return
+        files.sort(key=lambda p: p.stat().st_mtime)
+        for stale in files[: len(files) - limit]:
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _tts_cache_put(key: str, data: bytes, fmt: str, cache_dir: Path | None = None) -> None:
+    if not data:
+        return
+    clean_fmt = "wav" if fmt == "wav" else "mp3"
+    with _tts_cache_lock:
+        _tts_mem_cache[key] = (data, clean_fmt)
+        _tts_mem_cache.move_to_end(key)
+        while len(_tts_mem_cache) > _TTS_CACHE_MAX_MEM_ENTRIES:
+            _tts_mem_cache.popitem(last=False)
+    target_dir = Path(cache_dir) if cache_dir is not None else Path(_cfg.TTS_CACHE_DIR)
+    if not _tts_disk_cache_allowed(target_dir):
+        return
+    tmp_path: Path | None = None
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        final_path = target_dir / f"{key}.{clean_fmt}"
+        fd, raw_tmp = tempfile.mkstemp(suffix=f".{clean_fmt}.part", dir=str(target_dir))
+        os.close(fd)
+        tmp_path = Path(raw_tmp)
+        tmp_path.write_bytes(data)
+        os.replace(tmp_path, final_path)
+        tmp_path = None
+        _prune_tts_disk_cache(target_dir, int(_cfg.TTS_CACHE_MAX_FILES))
+    except OSError as exc:
+        log.debug("[AUDIO] TTS disk cache write skipped: %s", exc)
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+class _EdgeTTSLoop:
+    """Single persistent background asyncio event loop for edge-tts synthesis."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+
+    def _ensure_started(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is not None and not self._loop.is_closed() and self._thread is not None and self._thread.is_alive():
+                return self._loop
+            self._ready.clear()
+
+            def _runner() -> None:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                self._loop = loop
+                self._ready.set()
+                try:
+                    loop.run_forever()
+                finally:
+                    pending = asyncio.all_tasks(loop)
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        try:
+                            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                        except Exception:
+                            pass
+                    loop.close()
+
+            self._thread = threading.Thread(target=_runner, name="MiviEdgeTTSLoop", daemon=True)
+            self._thread.start()
+        self._ready.wait(timeout=3.0)
+        if self._loop is None:
+            raise RuntimeError("Failed to start persistent edge-tts event loop.")
+        return self._loop
+
+    def run_coro(self, coro: Any, timeout: float = 20.0) -> Any:
+        loop = self._ensure_started()
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        try:
+            return fut.result(timeout=timeout)
+        except Exception:
+            fut.cancel()
+            raise
+
+    def shutdown(self) -> None:
+        with self._lock:
+            loop = self._loop
+            thread = self._thread
+            self._loop = None
+            self._thread = None
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except Exception:
+                pass
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+
+_edge_tts_loop = _EdgeTTSLoop()
+
+
+def shutdown_edge_tts_loop() -> None:
+    """Stop the persistent background edge-tts event loop cleanly on exit."""
+    _edge_tts_loop.shutdown()
+
+
 class TTSPlayer:
-    """Synthesizes replies with edge-tts, or opt-in ElevenLabs with circuit breaker."""
+    """Low-latency TTS player with phrase cache, persistent edge-tts loop, pipelining, and optional piper_local."""
 
     def __init__(self) -> None:
         self._mixer_lock = threading.Lock()
@@ -2323,8 +2548,32 @@ class TTSPlayer:
         self._play_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._active_stream: io.BytesIO | None = None
-        self.use_elevenlabs = USE_ELEVENLABS
+        self._provider = self._normalize_provider(getattr(_cfg, "TTS_PROVIDER", "edge_tts"))
+        self._piper_lock = threading.Lock()
+        self._piper_voices: dict[str, Any] = {}
+        self._piper_warned = False
         self.muted = False
+
+    @staticmethod
+    def _normalize_provider(provider: str | None) -> str:
+        val = str(provider or "edge_tts").strip().lower()
+        return val if val in _VALID_TTS_PROVIDERS else "edge_tts"
+
+    @property
+    def provider(self) -> str:
+        return self._provider
+
+    def set_provider(self, provider: str) -> str:
+        self._provider = self._normalize_provider(provider)
+        return self._provider
+
+    @property
+    def use_elevenlabs(self) -> bool:
+        return self._provider == "elevenlabs"
+
+    @use_elevenlabs.setter
+    def use_elevenlabs(self, enabled: bool) -> None:
+        self._provider = "elevenlabs" if bool(enabled) else "edge_tts"
 
     def set_muted(self, muted: bool) -> None:
         self.muted = muted
@@ -2357,6 +2606,17 @@ class TTSPlayer:
 
     def _is_aborted(self, cancel_event: threading.Event | None) -> bool:
         return self._stop_event.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+    def _voice_for_provider(self, provider: str) -> str:
+        if provider == "elevenlabs":
+            return (
+                ELEVENLABS_VOICE_ID
+                if is_configured_key(ELEVENLABS_VOICE_ID)
+                else ELEVENLABS_DEFAULT_VOICE_ID
+            )
+        if provider == "piper_local":
+            return str(getattr(_cfg, "PIPER_MODEL", "models/piper/en_US-amy-medium.onnx") or "").strip()
+        return str(getattr(_cfg, "EDGE_TTS_VOICE", EDGE_TTS_VOICE) or "en-IN-NeerjaNeural").strip()
 
     def _synthesize_elevenlabs(self, text: str) -> bytes | None:
         global _elevenlabs_disabled_session, _elevenlabs_cooldown_until
@@ -2416,58 +2676,209 @@ class TTSPlayer:
             log.warning("[AUDIO] ElevenLabs error (%s) — falling back to edge-tts", exc)
             return None
 
+    def _synthesize_piper_local(self, text: str) -> bytes | None:
+        """Lazily import optional piper-tts and synthesize WAV bytes in memory (<150ms)."""
+        raw_model = str(getattr(_cfg, "PIPER_MODEL", "models/piper/en_US-amy-medium.onnx") or "").strip()
+        model_path = Path(raw_model)
+        if not model_path.is_absolute():
+            model_path = _cfg.BASE_DIR / model_path
+        if not model_path.is_file():
+            if not self._piper_warned:
+                self._piper_warned = True
+                log.warning("[AUDIO] piper_local model missing (%s) — falling back to edge-tts", model_path)
+            return None
+        try:
+            piper_mod = importlib.import_module("piper")
+            piper_cls = getattr(piper_mod, "PiperVoice", None)
+            if piper_cls is None:
+                raise ImportError("piper.PiperVoice not found")
+        except Exception as exc:
+            if not self._piper_warned:
+                self._piper_warned = True
+                log.warning("[AUDIO] piper_local unavailable (%s) — falling back to edge-tts", exc)
+            return None
+
+        try:
+            model_key = str(model_path.resolve())
+            with self._piper_lock:
+                voice = self._piper_voices.get(model_key)
+                if voice is None:
+                    voice = piper_cls.load(model_key)
+                    self._piper_voices[model_key] = voice
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                if hasattr(voice, "synthesize_wav"):
+                    voice.synthesize_wav(text, wf)
+                else:
+                    voice.synthesize(text, wf)
+            wav_bytes = buf.getvalue()
+            if not wav_bytes:
+                return None
+            log.info("[AUDIO] TTS synthesized via piper_local (%s)", model_path.name)
+            return wav_bytes
+        except Exception as exc:
+            log.warning("[AUDIO] piper_local synthesis error (%s) — falling back to edge-tts", exc)
+            return None
+
     async def _edge_tts_collect(
         self, text: str, cancel_event: threading.Event | None
     ) -> bytes:
-        communicate = edge_tts.Communicate(text=text, voice=EDGE_TTS_VOICE)
-        audio_bytes = bytearray()
+        voice = str(getattr(_cfg, "EDGE_TTS_VOICE", EDGE_TTS_VOICE) or "en-IN-NeerjaNeural").strip()
+        communicate = edge_tts.Communicate(text=text, voice=voice)
+        buf = io.BytesIO()
         async for chunk in communicate.stream():
             if self._is_aborted(cancel_event):
                 return b""
             if chunk.get("type") == "audio":
-                audio_bytes.extend(chunk["data"])
-        return bytes(audio_bytes)
+                buf.write(chunk["data"])
+        return buf.getvalue()
 
     def _synthesize_edge_tts(
         self, text: str, cancel_event: threading.Event | None
     ) -> bytes | None:
         try:
-            mp3_bytes = asyncio.run(self._edge_tts_collect(text, cancel_event))
+            mp3_bytes = _edge_tts_loop.run_coro(
+                self._edge_tts_collect(text, cancel_event),
+                timeout=20.0,
+            )
             if not mp3_bytes:
                 return None
-            log.info("[AUDIO] TTS synthesized via edge-tts (%s)", EDGE_TTS_VOICE)
+            log.info("[AUDIO] TTS synthesized via edge-tts (%s)", _cfg.EDGE_TTS_VOICE)
             return mp3_bytes
         except Exception as exc:
             log.error("[AUDIO] edge-tts error: %s", exc)
             return None
 
-    def _play_mp3(
+    def _synthesize_cached(
         self,
-        mp3_bytes: bytes,
+        text: str,
+        cancel_event: threading.Event | None,
+        *,
+        provider_override: str | None = None,
+        cache_dir: Path | None = None,
+    ) -> tuple[bytes, str, str, bool] | None:
+        """Return (audio_bytes, fmt, provider_used, cache_hit) using RAM/disk cache when enabled."""
+        clean = (text or "").strip()
+        if not clean:
+            return None
+        chosen = self._normalize_provider(provider_override or self._provider)
+        use_cache = bool(_cfg.TTS_CACHE_ENABLED) and len(clean) <= _TTS_CACHE_MAX_TEXT_LEN
+
+        if use_cache:
+            key = tts_cache_key(chosen, self._voice_for_provider(chosen), "default", clean)
+            cached = _tts_cache_get(key, cache_dir=cache_dir)
+            if cached is not None:
+                data, fmt = cached
+                return data, fmt, chosen, True
+            # If piper_local/elevenlabs requested but missing/disabled, also check cached edge_tts hit.
+            if chosen != "edge_tts":
+                edge_key = tts_cache_key("edge_tts", self._voice_for_provider("edge_tts"), "default", clean)
+                edge_cached = _tts_cache_get(edge_key, cache_dir=cache_dir)
+                if edge_cached is not None and chosen == "piper_local" and self._piper_warned:
+                    data, fmt = edge_cached
+                    return data, fmt, "edge_tts", True
+
+        audio_bytes: bytes | None = None
+        fmt = "mp3"
+        used_provider = chosen
+
+        if chosen == "elevenlabs":
+            audio_bytes = self._synthesize_elevenlabs(clean)
+            if self._is_aborted(cancel_event):
+                return None
+            if audio_bytes:
+                fmt = "mp3"
+            else:
+                used_provider = "edge_tts"
+        elif chosen == "piper_local":
+            audio_bytes = self._synthesize_piper_local(clean)
+            if self._is_aborted(cancel_event):
+                return None
+            if audio_bytes:
+                fmt = "wav"
+            else:
+                used_provider = "edge_tts"
+
+        if not audio_bytes:
+            # Check edge_tts cache before network synthesis if we fell back from another provider.
+            if use_cache and used_provider != chosen:
+                fb_key = tts_cache_key("edge_tts", self._voice_for_provider("edge_tts"), "default", clean)
+                fb_cached = _tts_cache_get(fb_key, cache_dir=cache_dir)
+                if fb_cached is not None:
+                    data, fb_fmt = fb_cached
+                    return data, fb_fmt, "edge_tts", True
+            audio_bytes = self._synthesize_edge_tts(clean, cancel_event)
+            used_provider = "edge_tts"
+            fmt = "mp3"
+
+        if not audio_bytes or self._is_aborted(cancel_event):
+            return None
+
+        if use_cache:
+            store_key = tts_cache_key(used_provider, self._voice_for_provider(used_provider), "default", clean)
+            _tts_cache_put(store_key, audio_bytes, fmt, cache_dir=cache_dir)
+        return audio_bytes, fmt, used_provider, False
+
+    def prewarm_cache(
+        self,
+        phrases: tuple[str, ...] = TTS_PREWARM_PHRASES,
+        cancel_event: threading.Event | None = None,
+    ) -> int:
+        """Background-friendly pre-warm of frequent short confirmations (never uses ElevenLabs)."""
+        if not _cfg.TTS_CACHE_ENABLED or self.muted:
+            return 0
+        target_provider = "piper_local" if self._provider == "piper_local" else "edge_tts"
+        warmed = 0
+        for phrase in phrases:
+            if self._is_aborted(cancel_event) or self.muted:
+                break
+            clean = (phrase or "").strip()
+            if not clean or len(clean) > _TTS_CACHE_MAX_TEXT_LEN:
+                continue
+            key = tts_cache_key(target_provider, self._voice_for_provider(target_provider), "default", clean)
+            if _tts_cache_get(key) is not None:
+                continue
+            res = self._synthesize_cached(clean, cancel_event, provider_override=target_provider)
+            if res is not None and not res[3]:
+                warmed += 1
+            if cancel_event is not None:
+                if cancel_event.wait(0.05):
+                    break
+            else:
+                time.sleep(0.05)
+        if warmed:
+            log.info("[AUDIO] TTS cache pre-warmed %d phrase(s).", warmed)
+        return warmed
+
+    def _play_audio_bytes(
+        self,
+        audio_bytes: bytes,
+        fmt: str,
         cancel_event: threading.Event | None,
         on_start: Callable[[], None] | None = None,
     ) -> None:
-        if not mp3_bytes or self._is_aborted(cancel_event):
+        if not audio_bytes or self._is_aborted(cancel_event):
             return
         if not self._ensure_mixer():
             return
 
+        clean_fmt = "wav" if fmt == "wav" else "mp3"
         temp_path: Path | None = None
         try:
-            stream = io.BytesIO(mp3_bytes)
+            stream = io.BytesIO(audio_bytes)
             with self._mixer_lock:
                 if self._is_aborted(cancel_event):
                     return
                 try:
                     self._active_stream = stream
-                    pygame.mixer.music.load(stream, "mp3")
+                    pygame.mixer.music.load(stream, clean_fmt)
                 except pygame.error:
-                    # Fallback for SDL_mixer builds that require a real file path
+                    # Fallback only for SDL_mixer builds that reject file-like buffers.
                     self._active_stream = None
-                    fd, raw_path = tempfile.mkstemp(suffix=".mp3", prefix="mivi_")
+                    fd, raw_path = tempfile.mkstemp(suffix=f".{clean_fmt}", prefix="mivi_")
                     os.close(fd)
                     temp_path = Path(raw_path)
-                    temp_path.write_bytes(mp3_bytes)
+                    temp_path.write_bytes(audio_bytes)
                     pygame.mixer.music.load(str(temp_path))
 
                 pygame.mixer.music.play()
@@ -2503,13 +2914,33 @@ class TTSPlayer:
                 except OSError:
                     pass
 
+    def _play_mp3(
+        self,
+        mp3_bytes: bytes,
+        cancel_event: threading.Event | None,
+        on_start: Callable[[], None] | None = None,
+    ) -> None:
+        self._play_audio_bytes(mp3_bytes, "mp3", cancel_event, on_start=on_start)
+
+    def _play_segment(
+        self,
+        audio_bytes: bytes,
+        fmt: str,
+        cancel_event: threading.Event | None,
+        on_start: Callable[[], None] | None = None,
+    ) -> None:
+        if fmt == "mp3":
+            self._play_mp3(audio_bytes, cancel_event, on_start=on_start)
+        else:
+            self._play_audio_bytes(audio_bytes, fmt, cancel_event, on_start=on_start)
+
     def speak(
         self,
         text: str,
         cancel_event: threading.Event | None = None,
         on_playback_start: Callable[[], None] | None = None,
     ) -> None:
-        """Speak text aloud; blocks until finished or canceled."""
+        """Speak text aloud with RAM/disk cache and pipelined multi-sentence playback."""
         spoken = (text or "").strip()
         if not spoken:
             return
@@ -2521,22 +2952,53 @@ class TTSPlayer:
             if self._is_aborted(cancel_event):
                 return
 
-            mp3_bytes = None
-            if self.use_elevenlabs:
-                mp3_bytes = self._synthesize_elevenlabs(spoken)
-            if self._is_aborted(cancel_event):
+            sentences = split_tts_sentences(spoken)
+            if not sentences:
                 return
 
-            if not mp3_bytes:
-                mp3_bytes = self._synthesize_edge_tts(spoken, cancel_event)
-            if self._is_aborted(cancel_event):
+            t0 = time.monotonic()
+            first = self._synthesize_cached(sentences[0], cancel_event)
+            if first is None or self._is_aborted(cancel_event):
+                return
+            first_bytes, first_fmt, first_prov, first_hit = first
+            ready_ms = int(round((time.monotonic() - t0) * 1000.0))
+            if first_hit:
+                log.info("[AUDIO] TTS ready in %dms (cache_hit=True)", ready_ms)
+            else:
+                log.info("[AUDIO] TTS ready in %dms (provider=%s)", ready_ms, first_prov)
+
+            if len(sentences) == 1:
+                self._play_segment(first_bytes, first_fmt, cancel_event, on_start=on_playback_start)
                 return
 
-            if mp3_bytes:
-                if on_playback_start is not None:
-                    self._play_mp3(mp3_bytes, cancel_event, on_start=on_playback_start)
-                else:
-                    self._play_mp3(mp3_bytes, cancel_event)
+            # Pipeline: pre-synthesize sentence 2+ in parallel while sentence 1 plays immediately.
+            prefetch_slots: list[tuple[bytes, str, str, bool] | None] = [None] * (len(sentences) - 1)
+            prefetch_events: list[threading.Event] = [threading.Event() for _ in range(len(sentences) - 1)]
+
+            def _prefetch_rest() -> None:
+                for idx, sent in enumerate(sentences[1:]):
+                    try:
+                        if self._is_aborted(cancel_event):
+                            return
+                        prefetch_slots[idx] = self._synthesize_cached(sent, cancel_event)
+                    finally:
+                        prefetch_events[idx].set()
+
+            prefetch_thread = threading.Thread(target=_prefetch_rest, name="MiviTTSPrefetch", daemon=True)
+            prefetch_thread.start()
+
+            self._play_segment(first_bytes, first_fmt, cancel_event, on_start=on_playback_start)
+            for idx in range(len(sentences) - 1):
+                if self._is_aborted(cancel_event):
+                    break
+                while not prefetch_events[idx].wait(0.03):
+                    if self._is_aborted(cancel_event):
+                        return
+                seg = prefetch_slots[idx]
+                if seg is None or self._is_aborted(cancel_event):
+                    continue
+                seg_bytes, seg_fmt, _seg_prov, _seg_hit = seg
+                self._play_segment(seg_bytes, seg_fmt, cancel_event, on_start=None)
 
 
 def test_mic(seconds: float = 3.0, transcribe: bool = True) -> dict[str, object]:

@@ -619,6 +619,7 @@ class MiviPill(QWidget):
     journal_listen_requested = pyqtSignal()
     flash_requested = pyqtSignal()
     voice_engine_changed = pyqtSignal(bool)
+    voice_provider_changed = pyqtSignal(str)
     mute_toggled = pyqtSignal(bool)
     provider_changed = pyqtSignal(str)
     screenshot_requested = pyqtSignal()
@@ -1074,10 +1075,17 @@ class MiviPill(QWidget):
             col.addWidget(combo)
             return col, combo
 
+        _voice_providers = ("edge_tts", "piper_local", "elevenlabs")
+
+        def _on_voice_combo_changed(idx: int) -> None:
+            provider = _voice_providers[idx] if 0 <= idx < len(_voice_providers) else "edge_tts"
+            self.voice_provider_changed.emit(provider)
+            self.voice_engine_changed.emit(provider == "elevenlabs")
+
         voice_col, self._drawer_voice = _make_combo_col(
             "VOICE",
-            ["Edge TTS", "ElevenLabs"],
-            lambda c: c.currentIndexChanged.connect(lambda i: self.voice_engine_changed.emit(i == 1)),
+            ["Edge TTS", "Piper Local", "ElevenLabs"],
+            lambda c: c.currentIndexChanged.connect(_on_voice_combo_changed),
         )
         prov_col, self._drawer_provider = _make_combo_col(
             "PROVIDER",
@@ -1358,10 +1366,15 @@ class MiviPill(QWidget):
         self._drawer_live.setChecked(bool(enabled))
         self._drawer_live.blockSignals(False)
 
-    def set_voice_engine(self, elevenlabs: bool) -> None:
+    def set_voice_provider(self, provider: str) -> None:
+        order = {"edge_tts": 0, "piper_local": 1, "elevenlabs": 2}
+        idx = order.get(str(provider or "edge_tts").strip().lower(), 0)
         self._drawer_voice.blockSignals(True)
-        self._drawer_voice.setCurrentIndex(1 if elevenlabs else 0)
+        self._drawer_voice.setCurrentIndex(idx)
         self._drawer_voice.blockSignals(False)
+
+    def set_voice_engine(self, elevenlabs: bool) -> None:
+        self.set_voice_provider("elevenlabs" if elevenlabs else "edge_tts")
 
     def _open_notes_folder(self) -> None:
         try:
