@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -20,6 +21,59 @@ _MAX_BYTES = 2_000_000
 _BACKUP_COUNT = 3
 _configured = False
 _lock = threading.Lock()
+
+_KEY_REDACT_RE = re.compile(
+    r"\b(?:"
+    r"sk-[A-Za-z0-9_-]+"
+    r"|gsk_[A-Za-z0-9_-]+"
+    r"|AIza[A-Za-z0-9_-]+"
+    r"|nvapi-[A-Za-z0-9_-]+"
+    r"|xox[baprs]-[A-Za-z0-9-]+"
+    r"|Bearer\s+[A-Za-z0-9._-]+"
+    r")"
+)
+_URL_QUERY_REDACT_RE = re.compile(r"(https?://[^\s\"'<>?#]+)\?[^\s\"'<>#]+", re.IGNORECASE)
+_SENSITIVE_QUOTED_RE = re.compile(
+    r"(?<!\w)(['\"])([^'\"\n]*(?:\.env(?:\.\w+)?|access[\s_-]*key|secret|password|credential|private[\s_-]*key|id_rsa|\$env)[^'\"\n]*)\1(?!\w)",
+    re.IGNORECASE,
+)
+_SENSITIVE_TOKEN_RE = re.compile(
+    r"(?<!\w)(?:"
+    r"access[\s_-]*key(?:[\s_-]+\w+)*\.[A-Za-z0-9]+"
+    r"|private[\s_-]*key(?:[\s_-]+\w+)*\.[A-Za-z0-9]+"
+    r"|[\w./\\:-]*\.env(?:\.\w+)?"
+    r"|\$env[:\w]*"
+    r"|[\w./\\:-]*id_rsa[\w.-]*"
+    r"|[\w./\\:-]*(?:access[\s_-]*key|private[\s_-]*key|secret|password|credential)[\w.-]*"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Redact API keys, URL query strings, and sensitive filenames/titles from log text."""
+    out = str(text or "")
+    out = _KEY_REDACT_RE.sub("[REDACTED_KEY]", out)
+    out = _URL_QUERY_REDACT_RE.sub(r"\1?[REDACTED_QUERY]", out)
+    out = _SENSITIVE_QUOTED_RE.sub(r"\1[REDACTED_SENSITIVE]\1", out)
+    out = _SENSITIVE_TOKEN_RE.sub("[REDACTED_SENSITIVE]", out)
+    return out
+
+
+class SensitiveDataFilter(logging.Filter):
+    """Logging filter that scrubs secrets, query strings, and sensitive titles before emission."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            formatted = record.getMessage()
+        except Exception:
+            formatted = str(record.msg)
+        scrubbed = redact_sensitive_text(formatted)
+        record.msg = scrubbed
+        record.args = ()
+        if record.exc_text:
+            record.exc_text = redact_sensitive_text(record.exc_text)
+        return True
 
 
 def is_test_run() -> bool:
@@ -52,6 +106,8 @@ def setup_logging(level: int = logging.INFO) -> logging.Logger:
             datefmt="%Y-%m-%d %H:%M:%S",
         )
 
+        redactor = SensitiveDataFilter()
+
         file_handler = RotatingFileHandler(
             target_file,
             maxBytes=_MAX_BYTES,
@@ -59,12 +115,14 @@ def setup_logging(level: int = logging.INFO) -> logging.Logger:
             encoding="utf-8",
         )
         file_handler.setFormatter(formatter)
+        file_handler.addFilter(redactor)
         logger.addHandler(file_handler)
 
         # Avoid crashes under pythonw.exe where sys.stdout is None.
         if sys.stdout is not None and hasattr(sys.stdout, "write"):
             console_handler = logging.StreamHandler(sys.stdout)
             console_handler.setFormatter(formatter)
+            console_handler.addFilter(redactor)
             logger.addHandler(console_handler)
 
         _configured = True

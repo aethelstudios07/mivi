@@ -582,8 +582,8 @@ class _SttProviderError(RuntimeError):
 
 
 def _save_last_capture(wav_bytes: bytes, peak: float = 0.0, rms: float = 0.0) -> Path | None:
-    """Persist the most recent captured clip to logs/last_capture.wav (skipped during tests)."""
-    if not wav_bytes or is_test_run():
+    """Persist the most recent captured clip to logs/last_capture.wav when debug.save_last_audio is true."""
+    if not wav_bytes or is_test_run() or not bool(getattr(_cfg, "DEBUG_SAVE_LAST_AUDIO", False)):
         return None
     try:
         LOGS_DIR.mkdir(parents=True, exist_ok=True)

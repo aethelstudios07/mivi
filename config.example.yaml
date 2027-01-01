@@ -131,6 +131,9 @@ capture:
 safety:
   confirm_terminal_enter: true
 
+debug:
+  save_last_audio: false
+
 features:
   voice_stop: false
   show_numbers: false

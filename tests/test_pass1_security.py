@@ -309,5 +309,73 @@ class Task2TaintAndCapabilityTests(unittest.TestCase):
             self.assertEqual(steps, [{"action": "open_app", "name": "notepad"}])
 
 
+class Task3LogRedactionAndAudioOptInTests(unittest.TestCase):
+    def test_sensitive_data_filter_redacts_keys_queries_and_filenames(self) -> None:
+        import logging
+        import mivi.core.logger_setup as logger_setup
+
+        flt = logger_setup.SensitiveDataFilter()
+
+        def scrub(msg: str, *args) -> str:
+            rec = logging.LogRecord("mivi", logging.INFO, __file__, 1, msg, args, None)
+            self.assertTrue(flt.filter(rec))
+            return rec.getMessage()
+
+        s_key = scrub("Failover error with key gsk_test123456 and Bearer eyJhbGciOiJIUzI1NiJ9.x.y")
+        self.assertNotIn("gsk_test123456", s_key)
+        self.assertNotIn("eyJhbGciOiJIUzI1NiJ9", s_key)
+        self.assertIn("[REDACTED_KEY]", s_key)
+
+        s_url = scrub("GET https://example.com/callback?token=abc&code=999")
+        self.assertNotIn("token=abc", s_url)
+        self.assertIn("https://example.com/callback?[REDACTED_QUERY]", s_url)
+
+        s_file = scrub("scroll target='Access Key ID.txt - Notepad'")
+        self.assertNotIn("Access Key ID.txt", s_file)
+        self.assertIn("[REDACTED_SENSITIVE]", s_file)
+
+        s_env = scrub("Blocked read of .env.production and id_rsa")
+        self.assertNotIn(".env.production", s_env)
+        self.assertNotIn("id_rsa", s_env)
+        self.assertIn("[REDACTED_SENSITIVE]", s_env)
+
+        s_env_var = scrub("Printing $env:GROQ_API_KEY in terminal")
+        self.assertNotIn("$env:GROQ_API_KEY", s_env_var)
+        self.assertIn("[REDACTED_SENSITIVE]", s_env_var)
+
+        # Benign log messages stay readable.
+        s_ok = scrub("[TOOL] scroll | dir=down notches=5 delta=-600 target='Chrome'")
+        self.assertEqual(s_ok, "[TOOL] scroll | dir=down notches=5 delta=-600 target='Chrome'")
+
+    def test_save_last_audio_defaults_false_and_skips_write(self) -> None:
+        import mivi.audio.audio_io as audio_io
+
+        self.assertIn("debug", config.DEFAULT_CONFIG)
+        self.assertFalse(config.DEFAULT_CONFIG["debug"]["save_last_audio"])
+
+        old_val = config.DEBUG_SAVE_LAST_AUDIO
+        try:
+            config.DEBUG_SAVE_LAST_AUDIO = False
+            with tempfile.TemporaryDirectory() as tmp:
+                wav_target = Path(tmp) / "last_capture.wav"
+                with patch.object(audio_io, "is_test_run", return_value=False), \
+                     patch.object(audio_io, "LOGS_DIR", Path(tmp)), \
+                     patch.object(audio_io, "LAST_CAPTURE_WAV", wav_target):
+                    res = audio_io._save_last_capture(b"RIFF1234", peak=0.1, rms=0.05)
+                self.assertIsNone(res)
+                self.assertFalse(wav_target.exists())
+
+                # When explicitly enabled (outside tests), it writes.
+                config.DEBUG_SAVE_LAST_AUDIO = True
+                with patch.object(audio_io, "is_test_run", return_value=False), \
+                     patch.object(audio_io, "LOGS_DIR", Path(tmp)), \
+                     patch.object(audio_io, "LAST_CAPTURE_WAV", wav_target):
+                    res_on = audio_io._save_last_capture(b"RIFF1234", peak=0.1, rms=0.05)
+                self.assertEqual(res_on, wav_target)
+                self.assertTrue(wav_target.exists())
+        finally:
+            config.DEBUG_SAVE_LAST_AUDIO = old_val
+
+
 if __name__ == "__main__":
     unittest.main()

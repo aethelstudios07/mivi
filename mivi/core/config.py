@@ -160,6 +160,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "safety": {
         "confirm_terminal_enter": True,
     },
+    "debug": {
+        "save_last_audio": False,
+    },
     "features": {
         "voice_stop": False,
         "show_numbers": False,
@@ -310,6 +313,7 @@ CAPTURE_DEFAULT_FPS = 30
 CAPTURE_PREFER_HW_ENCODER = True
 CAPTURE_AUTO_DND_ON_RECORD = False
 SAFETY_CONFIRM_TERMINAL_ENTER = True
+DEBUG_SAVE_LAST_AUDIO = False
 FEATURE_VOICE_STOP = False
 FEATURE_SHOW_NUMBERS = False
 FEATURE_DICTATION = False
@@ -477,7 +481,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     global GROQ_VISION_MODEL, OPENROUTER_VISION_MODEL, OPENROUTER_VISION_BACKUP_MODEL, GEMINI_VISION_MODEL
     global BROWSER_BRIDGE_PORT, BROWSER_ALLOWED_EXTENSION_IDS, USE_SEPARATE_CDP_PROFILE
     global RECORDINGS_DIR, CAPTURE_DEFAULT_FPS, CAPTURE_PREFER_HW_ENCODER, CAPTURE_AUTO_DND_ON_RECORD
-    global SAFETY_CONFIRM_TERMINAL_ENTER, FEATURE_VOICE_STOP, FEATURE_SHOW_NUMBERS, FEATURE_DICTATION
+    global SAFETY_CONFIRM_TERMINAL_ENTER, DEBUG_SAVE_LAST_AUDIO, FEATURE_VOICE_STOP, FEATURE_SHOW_NUMBERS, FEATURE_DICTATION
     global FEATURE_FOLLOW_UP_LISTENING, FEATURE_FOLLOW_UP_SECONDS
     global FEATURE_AUTO_SCROLL, FEATURE_AUTO_SCROLL_DEFAULT_SPEED, FEATURE_AUTO_SCROLL_SILENT_ADJUSTMENTS
 
@@ -492,6 +496,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     browser = cfg.get("browser") or {}
     capture = cfg.get("capture") or {}
     safety_cfg = cfg.get("safety") or {}
+    debug_cfg = cfg.get("debug") or {}
     features_cfg = cfg.get("features") or {}
     plugins = cfg.get("plugins") or {}
 
@@ -510,6 +515,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     CAPTURE_PREFER_HW_ENCODER = bool(capture.get("prefer_hardware_encoder", True))
     CAPTURE_AUTO_DND_ON_RECORD = bool(capture.get("auto_dnd_on_record", False))
     SAFETY_CONFIRM_TERMINAL_ENTER = bool(safety_cfg.get("confirm_terminal_enter", True))
+    DEBUG_SAVE_LAST_AUDIO = bool(debug_cfg.get("save_last_audio", False))
 
     new_features: dict[str, bool] = {}
     for key, default_val in DEFAULT_CONFIG["features"].items():
