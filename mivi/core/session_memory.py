@@ -52,11 +52,34 @@ class SessionMemory:
         self._lock = threading.Lock()
         self._turns: deque[TurnRecord] = deque(maxlen=self._max_turns)
         self._last_domain: str = ""
+        self._session_tainted: bool = False
+        self._taint_sources: list[str] = []
 
     @property
     def last_domain(self) -> str | None:
         with self._lock:
             return self._last_domain or None
+
+    @property
+    def session_tainted(self) -> bool:
+        with self._lock:
+            return self._session_tainted
+
+    @property
+    def taint_sources(self) -> list[str]:
+        with self._lock:
+            return list(self._taint_sources)
+
+    def is_tainted(self) -> bool:
+        with self._lock:
+            return self._session_tainted
+
+    def mark_tainted(self, source: str) -> None:
+        label = str(source or "").strip() or "untrusted"
+        with self._lock:
+            self._session_tainted = True
+            if label not in self._taint_sources and len(self._taint_sources) < 20:
+                self._taint_sources.append(label)
 
     def add_turn(
         self,
@@ -82,6 +105,11 @@ class SessionMemory:
             self._turns.append(rec)
             if rec.domain:
                 self._last_domain = rec.domain
+            if rec.untrusted:
+                self._session_tainted = True
+                src_label = rec.domain or "untrusted_turn"
+                if src_label not in self._taint_sources and len(self._taint_sources) < 20:
+                    self._taint_sources.append(src_label)
             self._trim_locked()
 
     def _trim_locked(self) -> None:
@@ -105,6 +133,8 @@ class SessionMemory:
         with self._lock:
             self._turns.clear()
             self._last_domain = ""
+            self._session_tainted = False
+            self._taint_sources.clear()
 
     def __len__(self) -> int:
         with self._lock:

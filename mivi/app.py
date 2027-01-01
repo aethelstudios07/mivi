@@ -1147,12 +1147,17 @@ class MiviController:
         tool_args: dict,
         turn_saw_untrusted: bool,
         active_window: dict | None = None,
+        *,
+        session_tainted: bool = False,
+        from_fast_route: bool = False,
     ) -> tuple[bool, str]:
         return _safety.requires_pending_confirmation(
             tool_name,
             tool_args,
             turn_saw_untrusted,
             active_window=active_window,
+            session_tainted=session_tainted,
+            from_fast_route=from_fast_route,
         )
 
     def _arm_pending_action(
@@ -1803,10 +1808,13 @@ class MiviController:
         fast_plan = ({"reply": "Journal entry saved.", "actions": [
             {"tool": "log_journal", "args": {"text": transcript}}]}
             if journal_capture else route_fast(transcript))
+        from_fast_route = fast_plan is not None
         if fast_plan is not None:
             log.info("[FAST] Matched local route.")
             plan = fast_plan
         else:
+            if isinstance(active_window, dict) and str(active_window.get("title") or "").strip():
+                self._memory.mark_tainted(f"window:{active_window.get('process') or 'external'}")
             plan = route_command(
                 transcript,
                 cancel_event=cancel_event,
@@ -1936,7 +1944,12 @@ class MiviController:
                     self._pill.state_changed.emit("error", transcript, reason)
                     continue
                 needs_confirm, confirm_reason = self._requires_pending_confirmation(
-                    tool_name, tool_args, turn_saw_untrusted, active_window=active_window
+                    tool_name,
+                    tool_args,
+                    turn_saw_untrusted,
+                    active_window=active_window,
+                    session_tainted=self._memory.is_tainted(),
+                    from_fast_route=from_fast_route,
                 )
                 if needs_confirm:
                     self._arm_pending_action(
@@ -1971,7 +1984,8 @@ class MiviController:
                 reason = str(getattr(action_result, "reason", "") or status)
                 if tool_name in UNTRUSTED_TOOLS or getattr(action_result, "untrusted", False):
                     turn_saw_untrusted = True
-                    log.info("[TOOL] Marked turn untrusted after '%s'", tool_name)
+                    self._memory.mark_tainted(tool_name)
+                    log.info("[TOOL] Marked turn & session tainted after '%s'", tool_name)
                 if tool_name == "quit_assistant" and effective_ok:
                     return
                 if tool_name in {

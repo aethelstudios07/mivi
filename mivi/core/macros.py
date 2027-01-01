@@ -68,12 +68,16 @@ def load_macros(force: bool = False) -> dict[str, dict[str, Any]]:
                     ]
                     reply = str(spec.get("reply") or f"Running {raw_name}.").strip()
                     steps: list[dict[str, Any]] = []
+                    from mivi.core.safety import validate_macro_step
+
                     for step in spec.get("steps") or []:
                         if not isinstance(step, dict):
                             continue
-                        action = str(step.get("action") or "").strip().lower()
-                        if action in SAFE_MACRO_ACTIONS:
-                            steps.append(dict(step))
+                        ok_step, reason_step = validate_macro_step(step)
+                        if not ok_step:
+                            log.warning("[SECURITY] Macro '%s' skipped unsafe step: %s", name, reason_step)
+                            continue
+                        steps.append(dict(step))
                     if triggers or steps:
                         parsed_macros[name] = {
                             "name": name,
@@ -128,12 +132,18 @@ def run_macro(
         return False, f"Unknown macro: {name}."
 
     import mivi.tools.tools as tools
+    from mivi.core.safety import validate_macro_step
 
     steps = spec.get("steps") or []
     failures: list[str] = []
     for step in steps:
         if cancel_event is not None and cancel_event.is_set():
             return False, f"Macro '{key}' canceled."
+        ok_step, reason_step = validate_macro_step(step)
+        if not ok_step:
+            failures.append(reason_step)
+            log.warning("[SECURITY] Macro '%s' blocked step at runtime: %s", key, reason_step)
+            continue
         action = str(step.get("action") or "").strip().lower()
         try:
             if action == "open_app":
