@@ -16,10 +16,10 @@ if str(ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import config  # noqa: E402
-import fast_router  # noqa: E402
-import macros  # noqa: E402
-import main  # noqa: E402
+import mivi.core.config as config# noqa: E402
+import mivi.core.fast_router as fast_router# noqa: E402
+import mivi.core.macros as macros# noqa: E402
+import mivi.app as main# noqa: E402
 
 
 def _make_controller():
@@ -110,7 +110,7 @@ class VoiceStopTests(unittest.TestCase):
             }
         }
         with patch.object(macros, "load_macros", return_value=fake_macros), \
-             patch("tools.open_app", side_effect=fake_open_app):
+             patch("mivi.tools.tools.open_app", side_effect=fake_open_app):
             ok, msg = macros.run_macro("demo", cancel_event=cancel_ev)
         self.assertFalse(ok)
         self.assertIn("canceled", msg.lower())
@@ -147,7 +147,7 @@ class VoiceStopTests(unittest.TestCase):
 
 class ShowNumbersOverlayTests(unittest.TestCase):
     def test_physical_to_logical_mapping_across_mixed_dpi_monitors(self) -> None:
-        import number_overlay
+        import mivi.ui.number_overlay as number_overlay
 
         monitors = [
             {"phys_rect": (0, 0, 2880, 1800), "log_origin": (0.0, 0.0), "dpr": 1.5},
@@ -165,7 +165,7 @@ class ShowNumbersOverlayTests(unittest.TestCase):
         )
 
     def test_overlay_local_layout_across_dpi_100_125_150_and_secondary_monitor(self) -> None:
-        import number_overlay
+        import mivi.ui.number_overlay as number_overlay
 
         cases = [
             (
@@ -236,7 +236,7 @@ class ShowNumbersOverlayTests(unittest.TestCase):
 
     def test_click_through_exstyle_never_forces_ws_ex_layered(self) -> None:
         import inspect
-        import number_overlay
+        import mivi.ui.number_overlay as number_overlay
 
         src = inspect.getsource(number_overlay.apply_click_through_exstyle)
         self.assertNotIn("0x00080000", src)
@@ -246,7 +246,7 @@ class ShowNumbersOverlayTests(unittest.TestCase):
         self.assertIn("WS_EX_TOOLWINDOW", src)
 
     def test_uia_walk_respects_timeout_and_limit(self) -> None:
-        import uia_tools
+        import mivi.tools.uia_tools as uia_tools
 
         class _SlowNode:
             def __init__(self, idx: int) -> None:
@@ -273,7 +273,7 @@ class ShowNumbersOverlayTests(unittest.TestCase):
         self.assertLess(len(items), 40)
 
     def test_overlay_uses_signals_and_click_number_enforces_safety_gate(self) -> None:
-        import number_overlay
+        import mivi.ui.number_overlay as number_overlay
 
         ctrl = _make_controller()
         number_overlay._set_overlay_state(False)
@@ -286,7 +286,7 @@ class ShowNumbersOverlayTests(unittest.TestCase):
         ctrl._number_overlay.show_requested.disconnect()
         ctrl._number_overlay.show_requested.connect(lambda hwnd, entries: emitted.append((hwnd, entries)))
         with patch.dict(config.FEATURES, {"show_numbers": True}), \
-             patch("uia_tools.uia_list_elements", return_value=fake_items), \
+             patch("mivi.tools.uia_tools.uia_list_elements", return_value=fake_items), \
              patch.object(number_overlay, "_query_qt_monitors", return_value=[
                  {"phys_rect": (0, 0, 1920, 1080), "log_origin": (0.0, 0.0), "dpr": 1.0}
              ]):
@@ -302,7 +302,7 @@ class ShowNumbersOverlayTests(unittest.TestCase):
 
         # Risky badge ("Delete project") MUST arm PendingAction and NOT click!
         with patch.dict(config.FEATURES, {"show_numbers": True}), \
-             patch("uia_tools._click_rect_center") as click_mock, \
+             patch("mivi.tools.uia_tools._click_rect_center") as click_mock, \
              patch.object(ctrl, "_arm_pending_action") as arm_mock:
             ctrl._handle_number_overlay_command(
                 "click_number", {"index": 1}, transcript="click 1",
@@ -320,7 +320,7 @@ class ShowNumbersOverlayTests(unittest.TestCase):
             {"index": 2, "name": "Save draft", "automation_id": "save", "control_type": "ButtonControl", "rect": [100, 10, 180, 40]}
         ])
         with patch.dict(config.FEATURES, {"show_numbers": True}), \
-             patch("uia_tools._click_rect_center") as click_mock:
+             patch("mivi.tools.uia_tools._click_rect_center") as click_mock:
             ctrl._handle_number_overlay_command(
                 "click_number", {"index": 2}, transcript="click 2",
                 session_id=ctrl._session_id, cancel_event=ctrl._active_cancel,
@@ -363,7 +363,7 @@ class DictationTests(unittest.TestCase):
             )
 
     def test_phrase_normalization_newline_terminal_guard_clipboard_and_scratch(self) -> None:
-        import dictation
+        import mivi.audio.dictation as dictation
 
         # Trailing periods & casing normalized before command matching.
         self.assertEqual(dictation.classify_dictation_utterance("Stop dictation."), ("stop", ""))
@@ -387,11 +387,11 @@ class DictationTests(unittest.TestCase):
             get_active_window=lambda: win_doc,
             transcribe_fn=lambda *a, **kw: "",
         )
-        with patch("dictation.pyperclip.paste", side_effect=fake_paste_clip), \
-             patch("dictation.pyperclip.copy", side_effect=fake_copy_clip), \
-             patch("dictation.pyautogui.hotkey") as hotkey_mock, \
-             patch("dictation.pyautogui.press") as press_mock, \
-             patch("dictation.time.sleep"):
+        with patch("mivi.audio.dictation.pyperclip.paste", side_effect=fake_paste_clip), \
+             patch("mivi.audio.dictation.pyperclip.copy", side_effect=fake_copy_clip), \
+             patch("mivi.audio.dictation.pyautogui.hotkey") as hotkey_mock, \
+             patch("mivi.audio.dictation.pyautogui.press") as press_mock, \
+             patch("mivi.audio.dictation.time.sleep"):
             # Insert plain text -> preserves user clipboard!
             ok, _msg, should_stop = sess.handle_utterance("Hello world", active_window=win_doc)
             self.assertTrue(ok)
@@ -432,7 +432,7 @@ class DictationTests(unittest.TestCase):
             hotkey_mock.assert_not_called()
 
     def test_dictation_exits_gracefully_on_stt_rate_limit(self) -> None:
-        import dictation
+        import mivi.audio.dictation as dictation
 
         indicators: list[bool] = []
         emotions: list[str] = []
@@ -483,7 +483,7 @@ class FollowUpListeningTests(unittest.TestCase):
              patch.object(config, "ACTIVE_SESSION_SECONDS", 60), \
              patch.object(main, "route_command", return_value={"reply": "It is noon.", "actions": []}), \
              patch.object(ctrl, "_speak_with_barge_in"), \
-             patch("main.time.monotonic", return_value=100.0):
+             patch("mivi.app.time.monotonic", return_value=100.0):
             ctrl._process_text_command(
                 "what time is it",
                 session_id=ctrl._session_id,
@@ -500,7 +500,7 @@ class FollowUpListeningTests(unittest.TestCase):
              patch.object(config, "FEATURE_FOLLOW_UP_SECONDS", 5.0), \
              patch.object(main, "route_command", return_value={"reply": "It is noon.", "actions": []}), \
              patch.object(ctrl, "_speak_with_barge_in"), \
-             patch("main.time.monotonic", return_value=200.0):
+             patch("mivi.app.time.monotonic", return_value=200.0):
             ctrl._process_text_command(
                 "what time is it",
                 session_id=ctrl._session_id,
@@ -565,7 +565,7 @@ class FollowUpListeningTests(unittest.TestCase):
 
 class DomNumberingAndBridgeFixesTests(unittest.TestCase):
     def test_uia_bfs_finds_shallow_buttons_and_dedupes_overlapping_rects(self) -> None:
-        import uia_tools
+        import mivi.tools.uia_tools as uia_tools
 
         class _Node:
             def __init__(self, name: str, ctype: str, rect: tuple[int, int, int, int], children=None, auto_id: str = "", offscreen: bool = False, enabled: bool = True) -> None:
@@ -610,8 +610,8 @@ class DomNumberingAndBridgeFixesTests(unittest.TestCase):
         self.assertEqual(len(top_right), 1)
 
     def test_chrome_https_uses_dom_numbers_and_enforces_safety_gate_on_risky_label(self) -> None:
-        import chrome_bridge
-        import number_overlay
+        import mivi.tools.chrome_bridge as chrome_bridge
+        import mivi.ui.number_overlay as number_overlay
 
         ctrl = _make_controller()
         number_overlay._set_overlay_state(False)
@@ -622,7 +622,7 @@ class DomNumberingAndBridgeFixesTests(unittest.TestCase):
         with patch.dict(config.FEATURES, {"show_numbers": True}), \
              patch.object(chrome_bridge, "is_connected", return_value=True), \
              patch.object(chrome_bridge, "show_dom_numbers", return_value=(True, {"ok": True, "count": 2, "tabId": 9, "items": dom_items})) as show_dom, \
-             patch("uia_tools.uia_list_elements") as uia_walk:
+             patch("mivi.tools.uia_tools.uia_list_elements") as uia_walk:
             ctrl._handle_number_overlay_command(
                 "show_numbers", {}, transcript="show numbers",
                 session_id=ctrl._session_id, cancel_event=ctrl._active_cancel,
@@ -669,7 +669,7 @@ class DomNumberingAndBridgeFixesTests(unittest.TestCase):
         import asyncio
         import json
         import tempfile
-        import chrome_bridge
+        import mivi.tools.chrome_bridge as chrome_bridge
 
         class _FakeWs:
             def __init__(self, incoming):

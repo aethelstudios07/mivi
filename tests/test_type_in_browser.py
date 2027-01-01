@@ -10,12 +10,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import chrome_bridge
-import chrome_control
-import fast_router
-import tools
-import uia_tools
-import vision_tools
+import mivi.tools.chrome_bridge as chrome_bridge
+import mivi.tools.chrome_control as chrome_control
+import mivi.core.fast_router as fast_router
+import mivi.tools.tools as tools
+import mivi.tools.uia_tools as uia_tools
+import mivi.tools.vision_tools as vision_tools
 
 
 class TypeInBrowserTests(unittest.TestCase):

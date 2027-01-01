@@ -14,7 +14,7 @@ from PyQt6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt, QVariantAnimati
 from PyQt6.QtGui import QKeyEvent, QMouseEvent
 from PyQt6.QtWidgets import QApplication, QComboBox, QLineEdit, QPushButton
 
-import ui_pill
+import mivi.ui.ui_pill as ui_pill
 
 
 def _make_mouse_event(kind: QEvent.Type, local: QPointF, global_pt: QPointF) -> QMouseEvent:
@@ -212,8 +212,8 @@ class PillRedesignTests(unittest.TestCase):
         self.assertEqual(self.pill._state, "command_bar")
 
         far = QPoint(self.pill.geometry().right() + 50, self.pill.geometry().bottom() + 50)
-        with patch("ui_pill.os.name", "nt"), patch("ui_pill.QCursor.pos", return_value=far), patch(
-            "ui_pill.ctypes.windll.user32.GetAsyncKeyState",
+        with patch("mivi.ui.ui_pill.os.name", "nt"), patch("mivi.ui.ui_pill.QCursor.pos", return_value=far), patch(
+            "mivi.ui.ui_pill.ctypes.windll.user32.GetAsyncKeyState",
             side_effect=lambda vk: 0x8000 if vk == 0x01 else 0,
         ):
             self.pill._outside_buttons = 0
@@ -222,8 +222,8 @@ class PillRedesignTests(unittest.TestCase):
 
         self.pill._set_drawer_open(True)
         self._finish_anim()
-        with patch("ui_pill.os.name", "nt"), patch("ui_pill.QCursor.pos", return_value=far), patch(
-            "ui_pill.ctypes.windll.user32.GetAsyncKeyState",
+        with patch("mivi.ui.ui_pill.os.name", "nt"), patch("mivi.ui.ui_pill.QCursor.pos", return_value=far), patch(
+            "mivi.ui.ui_pill.ctypes.windll.user32.GetAsyncKeyState",
             side_effect=lambda vk: 0x8000 if vk == 0x01 else 0,
         ):
             self.pill._outside_buttons = 0

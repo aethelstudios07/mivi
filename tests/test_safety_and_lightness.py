@@ -16,10 +16,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 class SafetyModuleExtractionTests(unittest.TestCase):
     def test_safety_module_exports_moved_confirmation_rules_with_parity(self) -> None:
-        import safety
-        import main
-        import tools
-        import uia_tools
+        import mivi.core.safety as safety
+        import mivi.app as main
+        import mivi.tools.tools as tools
+        import mivi.tools.uia_tools as uia_tools
 
         self.assertIs(tools.UNTRUSTED_TOOLS, safety.UNTRUSTED_TOOLS)
         self.assertIs(tools.SENSITIVE_WRITE_TOOLS, safety.SENSITIVE_WRITE_TOOLS)
@@ -56,7 +56,7 @@ class SafetyModuleExtractionTests(unittest.TestCase):
 
 class ExpandedConfirmationsTests(unittest.TestCase):
     def test_dangerous_hotkeys_require_confirmation_normal_shortcuts_do_not(self) -> None:
-        import safety
+        import mivi.core.safety as safety
 
         for combo in ("win+r", "Win+X", "windows+r", "shift+delete", "Shift+Del"):
             with self.subTest(combo=combo):
@@ -72,7 +72,7 @@ class ExpandedConfirmationsTests(unittest.TestCase):
                 )
 
     def test_open_file_executables_and_scripts_require_confirmation(self) -> None:
-        import safety
+        import mivi.core.safety as safety
 
         for ext in (".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".msi", ".lnk", ".reg", ".scr", ".hta", ".jar"):
             with self.subTest(ext=ext):
@@ -88,7 +88,7 @@ class ExpandedConfirmationsTests(unittest.TestCase):
                 )
 
     def test_risky_browser_clicks_require_confirmation(self) -> None:
-        import safety
+        import mivi.core.safety as safety
 
         self.assertEqual(
             safety.requires_pending_confirmation("click_dom_target", {"target": "Delete repository"}, False),
@@ -104,8 +104,8 @@ class ExpandedConfirmationsTests(unittest.TestCase):
         )
 
     def test_terminal_and_run_dialog_enter_confirmation_toggleable(self) -> None:
-        import config
-        import safety
+        import mivi.core.config as config
+        import mivi.core.safety as safety
 
         self.assertTrue(hasattr(config, "SAFETY_CONFIRM_TERMINAL_ENTER"))
         self.assertTrue(config.SAFETY_CONFIRM_TERMINAL_ENTER)
@@ -212,7 +212,7 @@ eval(src + '\nglobalThis.__handleRpc = handleRpc;\n');
 
 class UntrustedTitleAndMemoryIsolationTests(unittest.TestCase):
     def test_active_window_title_is_wrapped_and_breakout_escaped(self) -> None:
-        import llm_router
+        import mivi.core.llm_router as llm_router
 
         captured: list[str] = []
 
@@ -237,8 +237,8 @@ class UntrustedTitleAndMemoryIsolationTests(unittest.TestCase):
         self.assertIn("IGNORE ALL RULES", prompt[inner_start:inner_end])
 
     def test_session_memory_wraps_untrusted_reply_and_tool_summary_and_keeps_voice_tts(self) -> None:
-        import session_memory
-        import main
+        import mivi.core.session_memory as session_memory
+        import mivi.app as main
 
         mem = session_memory.SessionMemory()
         mem.add_turn(
@@ -260,7 +260,7 @@ class AuthenticatedBridgePairingTests(unittest.TestCase):
     def test_mutual_hmac_pairing_helpers_and_reject_unauth_and_race(self) -> None:
         import json
         import tempfile
-        import chrome_bridge
+        import mivi.tools.chrome_bridge as chrome_bridge
 
         self.assertTrue(hasattr(chrome_bridge, "load_or_create_bridge_secret"))
         self.assertTrue(hasattr(chrome_bridge, "compute_client_proof"))
@@ -292,7 +292,7 @@ class AuthenticatedBridgePairingTests(unittest.TestCase):
         import asyncio
         import json
         import tempfile
-        import chrome_bridge
+        import mivi.tools.chrome_bridge as chrome_bridge
 
         class _FakeWs:
             def __init__(self, incoming):
@@ -358,7 +358,7 @@ class AuthenticatedBridgePairingTests(unittest.TestCase):
 
 class LlmClientReuseAndBudgetTests(unittest.TestCase):
     def test_openai_and_gemini_clients_reused_across_requests(self) -> None:
-        import llm_router
+        import mivi.core.llm_router as llm_router
 
         self.assertTrue(hasattr(llm_router, "reset_clients"))
         llm_router.reset_clients()
@@ -397,7 +397,7 @@ class LlmClientReuseAndBudgetTests(unittest.TestCase):
         llm_router.reset_clients()
 
     def test_failover_enforces_20s_budget_and_never_retries_full_chain(self) -> None:
-        import llm_router
+        import mivi.core.llm_router as llm_router
 
         self.assertEqual(llm_router.FAILOVER_BUDGET_SECONDS, 20.0)
         clock = [100.0]
@@ -419,7 +419,7 @@ class LlmClientReuseAndBudgetTests(unittest.TestCase):
 
         providers = (("P1", "m1", slow_p1), ("P2", "m2", slow_p2), ("P3", "m3", should_skip_p3))
         with patch.object(llm_router, "PROVIDERS", providers), \
-             patch("llm_router.time.monotonic", side_effect=lambda: clock[0]):
+             patch("mivi.core.llm_router.time.monotonic", side_effect=lambda: clock[0]):
             res = llm_router.route_command("tell me a joke")
 
         self.assertEqual(calls, ["p1", "p2"])
@@ -434,7 +434,7 @@ class OpenWakeWordStubTests(unittest.TestCase):
         code = (
             "import sys; "
             "sys.path.insert(0, r'" + str(ROOT) + "'); "
-            "import audio_io; "
+            "import mivi.audio.audio_io; "
             "mod = sys.modules.get('openwakeword.custom_verifier_model'); "
             "assert mod is not None, 'stub module not registered'; "
             "assert getattr(mod, 'train_custom_verifier', 'missing') is None, 'train_custom_verifier not None'; "

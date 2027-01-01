@@ -19,10 +19,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication
 
-import audio_io
-import config
-import main
-from ui_pill import MiviPill
+import mivi.audio.audio_io as audio_io
+import mivi.core.config as config
+import mivi.app as main
+from mivi.ui.ui_pill import MiviPill
 
 
 class AudioManagerCommitAbortTests(unittest.TestCase):

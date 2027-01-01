@@ -13,8 +13,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import config  # noqa: E402
-import fast_router  # noqa: E402
+import mivi.core.config as config# noqa: E402
+import mivi.core.fast_router as fast_router# noqa: E402
 
 
 class ShowNumbersRoutingTests(unittest.TestCase):
@@ -69,7 +69,7 @@ class ShowNumbersRoutingTests(unittest.TestCase):
             # Implicit check via number_overlay module in sys.modules.
             fake_overlay = types.ModuleType("number_overlay")
             fake_overlay.is_overlay_visible = lambda: True
-            with patch.dict(sys.modules, {"number_overlay": fake_overlay}):
+            with patch.dict(sys.modules, {"mivi.ui.number_overlay": fake_overlay}):
                 res = fast_router.route_fast("press 4")
                 self.assertEqual(res["actions"], [{"tool": "click_number", "args": {"index": 4}}])
 

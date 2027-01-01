@@ -13,13 +13,13 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import audio_io
-import chrome_bridge
-import config
-import fast_router
-import llm_router
-import main
-import tools
+import mivi.audio.audio_io as audio_io
+import mivi.tools.chrome_bridge as chrome_bridge
+import mivi.core.config as config
+import mivi.core.fast_router as fast_router
+import mivi.core.llm_router as llm_router
+import mivi.app as main
+import mivi.tools.tools as tools
 
 
 class LogFixesRegressionTests(unittest.TestCase):
@@ -190,7 +190,7 @@ class LogFixesRegressionTests(unittest.TestCase):
     def test_h_chrome_extension_parity_includes_focus_input(self) -> None:
         bg_src = (ROOT / "chrome_extension" / "background.js").read_text(encoding="utf-8")
         content_src = (ROOT / "chrome_extension" / "content.js").read_text(encoding="utf-8")
-        bridge_src = (ROOT / "chrome_bridge.py").read_text(encoding="utf-8")
+        bridge_src = (ROOT / "mivi" / "tools" / "chrome_bridge.py").read_text(encoding="utf-8")
         self.assertIn('"focus_input"', bg_src)
         self.assertIn('message.action === "focus_input"', content_src)
         self.assertIn('self._bridge_instance.call' if 'self._bridge_instance' in bridge_src else '"focus_input"', bridge_src)
@@ -246,7 +246,7 @@ class LogFixesRegressionTests(unittest.TestCase):
         self.assertEqual(tools._sanitize_target_hint("active window"), "")
 
         # Unknown app MUST fail cleanly without calling open_via_start_search.
-        import native_apps
+        import mivi.tools.native_apps as native_apps
         with patch.object(native_apps, "find_start_app", return_value=None), \
              patch.object(native_apps, "find_shortcut", return_value=None), \
              patch.object(native_apps, "open_via_start_search") as start_fn, \
@@ -258,7 +258,7 @@ class LogFixesRegressionTests(unittest.TestCase):
         start_fn.assert_not_called()
 
     def test_youtube_player_controls_routing_and_schema_cap(self) -> None:
-        import tool_registry
+        import mivi.core.tool_registry as tool_registry
 
         cases = {
             "minimize this video": [{"tool": "youtube_control", "args": {"action": "miniplayer"}}],

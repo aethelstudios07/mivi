@@ -15,25 +15,27 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+_BOOTSTRAP_ROOT = Path(__file__).resolve().parent.parent
+if str(_BOOTSTRAP_ROOT) not in sys.path:
+    sys.path.insert(0, str(_BOOTSTRAP_ROOT))
+
+from mivi.core.paths import PROJECT_ROOT as ROOT
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication
 
-import audio_io
-import chrome_bridge
-import chrome_control
-import config
-import fast_router
-import llm_router
-import main
-import native_apps
-import tool_registry
-import tools
-from ui_pill import MiviPill
+import mivi.audio.audio_io as audio_io
+import mivi.tools.chrome_bridge as chrome_bridge
+import mivi.tools.chrome_control as chrome_control
+import mivi.core.config as config
+import mivi.core.fast_router as fast_router
+import mivi.core.llm_router as llm_router
+import mivi.app as main
+import mivi.tools.native_apps as native_apps
+import mivi.core.tool_registry as tool_registry
+import mivi.tools.tools as tools
+from mivi.ui.ui_pill import MiviPill
 
 
 class AudioVadAndRecoveryContractTests(unittest.TestCase):
@@ -250,7 +252,7 @@ class ChromeBridgeParityAndProfileTests(unittest.TestCase):
     def test_bridge_method_parity_with_background_and_content_js(self) -> None:
         bg_src = (ROOT / "chrome_extension" / "background.js").read_text(encoding="utf-8")
         content_src = (ROOT / "chrome_extension" / "content.js").read_text(encoding="utf-8")
-        bridge_src = (ROOT / "chrome_bridge.py").read_text(encoding="utf-8")
+        bridge_src = (ROOT / "mivi" / "tools" / "chrome_bridge.py").read_text(encoding="utf-8")
 
         bg_methods = set(re.findall(r'method\s*===\s*"([a-z_]+)"', bg_src))
         content_actions = set(re.findall(r'message\.action\s*===\s*"([a-z_]+)"', content_src))
@@ -342,8 +344,8 @@ class ChromeBridgeParityAndProfileTests(unittest.TestCase):
         fake_bridge.play_youtube_index.return_value = (False, "Video paused.")
         fake_bridge.list_tabs.return_value = (True, [])
         with patch.object(chrome_control, "_bridge", return_value=fake_bridge), \
-             patch("uia_tools.uia_click", return_value=(False, "No UIA match")), \
-             patch("vision_tools.look_and_click", return_value=(False, "No vision match")):
+             patch("mivi.tools.uia_tools.uia_click", return_value=(False, "No UIA match")), \
+             patch("mivi.tools.vision_tools.look_and_click", return_value=(False, "No vision match")):
             yt_fail = chrome_control.play_youtube_index(2)
         self.assertFalse(yt_fail["ok"])
         self.assertFalse(yt_fail["verified"])

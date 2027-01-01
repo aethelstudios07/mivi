@@ -15,17 +15,17 @@ if str(ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import chrome_control
-import config
-import fast_router
-import llm_router
-import macros
-import main
-import state_manager
-import tool_registry
-import tools
-import uia_tools
-import vision_tools
+import mivi.tools.chrome_control as chrome_control
+import mivi.core.config as config
+import mivi.core.fast_router as fast_router
+import mivi.core.llm_router as llm_router
+import mivi.core.macros as macros
+import mivi.app as main
+import mivi.core.state_manager as state_manager
+import mivi.core.tool_registry as tool_registry
+import mivi.tools.tools as tools
+import mivi.tools.uia_tools as uia_tools
+import mivi.tools.vision_tools as vision_tools
 
 
 class FuzzyAliasesAndDisambiguationTests(unittest.TestCase):

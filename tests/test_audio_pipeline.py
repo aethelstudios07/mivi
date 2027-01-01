@@ -19,10 +19,10 @@ if str(ROOT) not in sys.path:
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import audio_io
-import config
-import logger_setup
-import main
+import mivi.audio.audio_io as audio_io
+import mivi.core.config as config
+import mivi.core.logger_setup as logger_setup
+import mivi.app as main
 
 
 def _make_wav_bytes(amplitude: int, frames: int = 2048) -> bytes:
@@ -592,7 +592,7 @@ class TtsLowLatencyTests(unittest.TestCase):
                  patch.object(config, "PIPER_MODEL", str(fake_model)), \
                  patch.object(config, "TTS_CACHE_ENABLED", False):
                 player = audio_io.TTSPlayer()
-                with patch("audio_io.importlib.import_module", side_effect=ImportError("No module named 'piper'")), \
+                with patch("mivi.audio.audio_io.importlib.import_module", side_effect=ImportError("No module named 'piper'")), \
                      patch.object(player, "_synthesize_edge_tts", return_value=b"EDGE_FALLBACK") as edge_fn, \
                      patch.object(player, "_play_mp3") as play_fn, \
                      self.assertLogs("mivi.audio", level="WARNING") as cm:

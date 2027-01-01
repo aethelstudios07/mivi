@@ -20,13 +20,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication
 
-import audio_io
-import capture_tools
-import config
-import fast_router
-import tool_registry
-import tools
-from ui_pill import MiviPill
+import mivi.audio.audio_io as audio_io
+import mivi.tools.capture_tools as capture_tools
+import mivi.core.config as config
+import mivi.core.fast_router as fast_router
+import mivi.core.tool_registry as tool_registry
+import mivi.tools.tools as tools
+from mivi.ui.ui_pill import MiviPill
 
 
 class _FakeProc:
@@ -194,7 +194,7 @@ class CaptureToolsTests(unittest.TestCase):
         copy_fn.assert_called_once_with("#1234FF")
 
     def test_screen_utility_copy_text_marks_untrusted(self) -> None:
-        with patch("vision_tools.describe_screen", return_value=(True, "Hello Screen")), \
+        with patch("mivi.tools.vision_tools.describe_screen", return_value=(True, "Hello Screen")), \
              patch("pyperclip.copy") as copy_fn:
             res = tools.execute_action("screen_utility", {"action": "copy_text"})
         self.assertTrue(res.ok)
