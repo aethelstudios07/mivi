@@ -299,6 +299,11 @@ class AuthenticatedBridgePairingTests(unittest.TestCase):
                 self._incoming = list(incoming)
                 self.sent = []
                 self.closed_code = None
+                self.request = type(
+                    "Req",
+                    (),
+                    {"headers": {"Origin": "chrome-extension://" + "a" * 32}},
+                )()
 
             async def send(self, data):
                 self.sent.append(json.loads(data))

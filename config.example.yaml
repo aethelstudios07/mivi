@@ -117,6 +117,8 @@ paths:
 
 browser:
   bridge_port: 17373
+  # Optional whitelist of exact 32-char lowercase [a-p] Chrome extension IDs (empty = any valid chrome-extension:// origin).
+  allowed_extension_ids: []
   # Keep false to control your real daily Chrome via chrome_extension/ without launching a blank profile.
   use_separate_cdp_profile: false
 

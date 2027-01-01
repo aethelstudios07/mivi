@@ -676,6 +676,11 @@ class DomNumberingAndBridgeFixesTests(unittest.TestCase):
                 self._incoming = list(incoming)
                 self.sent = []
                 self.state = type("S", (), {"name": "OPEN"})()
+                self.request = type(
+                    "Req",
+                    (),
+                    {"headers": {"Origin": "chrome-extension://" + "a" * 32}},
+                )()
 
             async def send(self, data):
                 self.sent.append(json.loads(data))

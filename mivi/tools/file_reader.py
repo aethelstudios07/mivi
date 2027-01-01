@@ -26,9 +26,15 @@ _ROW_QUERY_RE = re.compile(
 
 
 def _is_path_allowed(path: Path) -> bool:
+    from mivi.core.safety import is_blocked_secret_path
+
+    if is_blocked_secret_path(path):
+        return False
     try:
         resolved = path.resolve()
     except OSError:
+        return False
+    if is_blocked_secret_path(resolved):
         return False
     allowed = list(ALLOWED_DIRS) + [NOTES_DIR / "screenshots"]
     for root in allowed:
@@ -94,10 +100,17 @@ def _resolve_target_file(path_or_latest: str) -> tuple[Path | None, str | None]:
         roots = _folder_hint(raw)
         exts = _ext_hint(raw) or _DOC_EXTS
         candidates: list[tuple[int, Path]] = []
+        from mivi.core.safety import is_blocked_secret_path
+
         for root in roots:
             try:
                 for entry in root.iterdir():
-                    if entry.is_file() and not entry.is_symlink() and entry.suffix.lower() in exts:
+                    if (
+                        entry.is_file()
+                        and not entry.is_symlink()
+                        and entry.suffix.lower() in exts
+                        and not is_blocked_secret_path(entry)
+                    ):
                         candidates.append((entry.stat().st_mtime_ns, entry))
             except OSError:
                 continue

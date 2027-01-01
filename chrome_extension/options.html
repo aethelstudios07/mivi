@@ -111,8 +111,9 @@
     <main class="card">
       <h1>Mivi Chrome Bridge Pairing</h1>
       <p>
-        Paste the 64-character secret from <code>notes/bridge_secret.json</code>
-        to authenticate this extension with Mivi over mutual HMAC-SHA256.
+        Run <code>.\.venv\Scripts\python.exe doctor.py --show-bridge-secret</code>
+        and paste the 64-character secret below to authenticate this extension
+        with Mivi over mutual HMAC-SHA256.
       </p>
       <label for="secretInput">Pairing Secret</label>
       <input id="secretInput" type="password" placeholder="Paste secret..." autocomplete="off" />

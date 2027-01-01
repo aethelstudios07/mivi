@@ -334,7 +334,22 @@ def _check_network_services() -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Mivi setup and health diagnostics.")
     parser.add_argument("--no-network", action="store_true", help="Skip live API and TTS checks.")
+    parser.add_argument(
+        "--show-bridge-secret",
+        action="store_true",
+        help="Decrypt and print the Chrome bridge pairing secret to stdout only.",
+    )
     args = parser.parse_args(argv)
+
+    if args.show_bridge_secret:
+        try:
+            import mivi.tools.chrome_bridge as chrome_bridge
+
+            print(chrome_bridge.load_or_create_bridge_secret())
+            return 0
+        except Exception as exc:
+            print(f"Failed to retrieve bridge secret: {type(exc).__name__}", file=sys.stderr)
+            return 1
 
     print("Mivi Diagnostics")
     print("=" * 40)

@@ -148,6 +148,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "browser": {
         "bridge_port": 17373,
+        "allowed_extension_ids": [],
         "use_separate_cdp_profile": False,
     },
     "capture": {
@@ -272,6 +273,7 @@ WA_DEBUG_PORT = int(os.getenv("WA_DEBUG_PORT", "9223"))
 
 # Chrome Extension WebSocket Bridge & optional separate CDP profile
 BROWSER_BRIDGE_PORT = 17373
+BROWSER_ALLOWED_EXTENSION_IDS: list[str] = []
 USE_SEPARATE_CDP_PROFILE = False
 
 # Always-on local Chrome debugging profile (reuses port 9222 if already running).
@@ -473,7 +475,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     global NVIDIA_BASE_URL, NVIDIA_MODEL, LLM_TIMEOUT_SECONDS
     global VISION_MAX_WIDTH, VISION_JPEG_QUALITY, VISION_TIMEOUT_SECONDS
     global GROQ_VISION_MODEL, OPENROUTER_VISION_MODEL, OPENROUTER_VISION_BACKUP_MODEL, GEMINI_VISION_MODEL
-    global BROWSER_BRIDGE_PORT, USE_SEPARATE_CDP_PROFILE
+    global BROWSER_BRIDGE_PORT, BROWSER_ALLOWED_EXTENSION_IDS, USE_SEPARATE_CDP_PROFILE
     global RECORDINGS_DIR, CAPTURE_DEFAULT_FPS, CAPTURE_PREFER_HW_ENCODER, CAPTURE_AUTO_DND_ON_RECORD
     global SAFETY_CONFIRM_TERMINAL_ENTER, FEATURE_VOICE_STOP, FEATURE_SHOW_NUMBERS, FEATURE_DICTATION
     global FEATURE_FOLLOW_UP_LISTENING, FEATURE_FOLLOW_UP_SECONDS
@@ -494,6 +496,12 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     plugins = cfg.get("plugins") or {}
 
     BROWSER_BRIDGE_PORT = int(browser.get("bridge_port", 17373))
+    raw_ext_ids = browser.get("allowed_extension_ids")
+    BROWSER_ALLOWED_EXTENSION_IDS = [
+        str(item).strip().lower()
+        for item in (raw_ext_ids if isinstance(raw_ext_ids, list) else [])
+        if str(item).strip()
+    ]
     USE_SEPARATE_CDP_PROFILE = bool(browser.get("use_separate_cdp_profile", False))
     try:
         CAPTURE_DEFAULT_FPS = max(5, min(60, int(capture.get("default_fps", 30))))

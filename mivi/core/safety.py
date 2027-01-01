@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -70,6 +71,54 @@ _IDE_PROCESSES: frozenset[str] = frozenset({
     "antigravity.exe",
     "antigravity ide.exe",
 })
+
+
+def is_blocked_secret_path(path: str | Path) -> bool:
+    """Return True for %LOCALAPPDATA%\\Mivi paths and sensitive credential/key filenames."""
+    raw_str = os.path.expandvars(os.path.expanduser(str(path or "").strip()))
+    if not raw_str:
+        return False
+    candidate = Path(raw_str)
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        resolved = candidate
+
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    mivi_secret_dir = (Path(local_app) / "Mivi") if local_app else (Path.home() / ".mivi")
+    try:
+        mivi_dir_resolved = mivi_secret_dir.resolve()
+    except OSError:
+        mivi_dir_resolved = mivi_secret_dir
+    for check in (candidate, resolved):
+        for root in (mivi_secret_dir, mivi_dir_resolved):
+            try:
+                if check.is_relative_to(root):
+                    return True
+            except (OSError, ValueError):
+                pass
+        parts_low = [p.lower() for p in check.parts]
+        for idx in range(len(parts_low) - 1):
+            if parts_low[idx] == "mivi" and idx > 0 and parts_low[idx - 1] in {"local", ".mivi"}:
+                return True
+
+    for name_raw in (candidate.name, resolved.name):
+        name = name_raw.lower()
+        if not name:
+            continue
+        if name == ".env":
+            return True
+        if name.startswith(".env.") and name != ".env.example":
+            return True
+        if name.startswith("bridge_secret"):
+            return True
+        if name in {"credentials.json", "token.json"}:
+            return True
+        if "client_secret" in name:
+            return True
+        if name.endswith(".pem") or name.endswith(".key"):
+            return True
+    return False
 
 
 def is_risky_target(text: str) -> bool:

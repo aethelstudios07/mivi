@@ -562,9 +562,15 @@ def _find_matching_windows(name: str) -> list[Any]:
 
 
 def _is_path_allowed(path: Path) -> bool:
+    from mivi.core.safety import is_blocked_secret_path
+
+    if is_blocked_secret_path(path):
+        return False
     try:
         resolved = path.resolve()
     except OSError:
+        return False
+    if is_blocked_secret_path(resolved):
         return False
     for allowed in ALLOWED_DIRS:
         try:
@@ -682,8 +688,13 @@ def _resolve_single_folder(folder: str) -> Path:
 def list_folder(folder: str) -> tuple[bool, str]:
     """List the immediate contents of an allowed folder."""
     try:
+        from mivi.core.safety import is_blocked_secret_path
+
         root = _resolve_single_folder(folder)
-        entries = sorted(root.iterdir(), key=lambda p: (not p.is_dir(), p.name.casefold()))
+        entries = sorted(
+            (p for p in root.iterdir() if not is_blocked_secret_path(p)),
+            key=lambda p: (not p.is_dir(), p.name.casefold()),
+        )
         if not entries:
             return True, f"{root.name} is empty"
         items = [p.name + ("/" if p.is_dir() else "") for p in entries]
@@ -716,10 +727,12 @@ def organize_folder(folder: str, dry_run: bool = True,
         recorded_moves: list[dict[str, str]] = []
         created_dirs: list[str] = []
         skipped = []
+        from mivi.core.safety import is_blocked_secret_path
+
         for src in sorted(root.iterdir(), key=lambda p: p.name.casefold()):
             if cancel_event is not None and cancel_event.is_set():
                 return False, "Organization canceled"
-            if _is_reparse_point(src) or not src.is_file():
+            if _is_reparse_point(src) or not src.is_file() or is_blocked_secret_path(src):
                 continue
             group = next((name for name, extensions in _FILE_TYPES.items()
                           if src.suffix.lower() in extensions), "Others")
@@ -1832,7 +1845,12 @@ def search_files(
             base = Path(dirpath)
             for fname in filenames:
                 if term in fname.lower():
-                    matches.append(base / fname)
+                    candidate = base / fname
+                    from mivi.core.safety import is_blocked_secret_path
+
+                    if is_blocked_secret_path(candidate):
+                        continue
+                    matches.append(candidate)
                     if len(matches) >= max_results:
                         break
             if len(matches) >= max_results:

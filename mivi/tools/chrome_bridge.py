@@ -10,10 +10,12 @@ import asyncio
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import threading
 import uuid
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
@@ -22,35 +24,146 @@ from mivi.core.logger_setup import get_logger
 
 log = get_logger("chrome_bridge")
 
-_ALLOWED_ORIGINS = [None, re.compile(r"^chrome-extension://[a-z]{16,40}$")]
+_STRICT_EXTENSION_ORIGIN_RE = re.compile(r"^chrome-extension://([a-p]{32})$")
 AUTH_TIMEOUT_SECONDS = 5.0
 AUTH_CLOSE_CODE = 4001
 
 
+def get_mivi_appdata_dir() -> Path:
+    """Return %LOCALAPPDATA%\\Mivi (or ~/.mivi fallback if LOCALAPPDATA is unset)."""
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    return (Path(local_app) / "Mivi") if local_app else (Path.home() / ".mivi")
+
+
 def get_pairing_secret_path() -> Path:
-    """Return the gitignored local path storing the Chrome bridge pairing secret."""
+    """Return the DPAPI-encrypted Chrome bridge secret path outside notes/."""
+    return get_mivi_appdata_dir() / "bridge_secret.bin"
+
+
+def get_legacy_pairing_secret_path() -> Path:
+    """Return the legacy plaintext secret path inside notes/ for one-time migration."""
     return Path(_cfg.NOTES_DIR) / "bridge_secret.json"
 
 
-def load_or_create_bridge_secret(path: Path | None = None) -> str:
-    """Load an existing local pairing secret or generate a fresh 256-bit random hex secret."""
-    target = Path(path) if path is not None else get_pairing_secret_path()
-    if target.is_file():
-        try:
-            payload = json.loads(target.read_text(encoding="utf-8"))
-            secret = str((payload or {}).get("secret") or "").strip()
-            if len(secret) >= 32:
-                return secret
-        except Exception:
-            pass
-    secret = secrets.token_hex(32)
+def _dpapi_encrypt(plaintext: str) -> bytes:
+    if os.name != "nt":
+        raise RuntimeError("DPAPI encryption is only available on Windows.")
+    import win32crypt
+
+    return bytes(
+        win32crypt.CryptProtectData(
+            plaintext.encode("utf-8"),
+            "MiviChromeBridgeSecret",
+            None,
+            None,
+            None,
+            0,
+        )
+    )
+
+
+def _dpapi_decrypt(blob: bytes) -> str:
+    if os.name != "nt":
+        raise RuntimeError("DPAPI decryption is only available on Windows.")
+    import win32crypt
+
+    _desc, raw = win32crypt.CryptUnprotectData(blob, None, None, None, 0)
+    return bytes(raw).decode("utf-8")
+
+
+def _write_encrypted_secret(target: Path, secret: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps({"secret": secret}, indent=2) + "\n", encoding="utf-8")
+    target.write_bytes(_dpapi_encrypt(secret))
     try:
         target.chmod(0o600)
     except OSError:
         pass
-    log.info("[TOOL] Generated local Chrome bridge pairing secret at %s", target.name)
+
+
+def migrate_legacy_bridge_secret(
+    target: Path | None = None,
+    legacy_path: Path | None = None,
+) -> bool:
+    """One-time migration from plaintext notes/bridge_secret.json to DPAPI-encrypted store."""
+    dst = Path(target) if target is not None else get_pairing_secret_path()
+    legacy = Path(legacy_path) if legacy_path is not None else get_legacy_pairing_secret_path()
+    if dst.is_file() or not legacy.is_file():
+        return False
+    try:
+        payload = json.loads(legacy.read_text(encoding="utf-8"))
+        secret = str((payload or {}).get("secret") or "").strip()
+    except Exception as exc:
+        log.warning("[SECURITY] Failed to read legacy bridge secret for migration: %s", type(exc).__name__)
+        return False
+    if len(secret) < 32:
+        return False
+    _write_encrypted_secret(dst, secret)
+    verified = _dpapi_decrypt(dst.read_bytes()).strip()
+    if not hmac.compare_digest(verified, secret):
+        dst.unlink(missing_ok=True)
+        raise RuntimeError("DPAPI round-trip verification failed during bridge secret migration.")
+    legacy.unlink(missing_ok=True)
+    log.info("[SECURITY] Migrated Chrome bridge secret to DPAPI store and removed legacy plaintext file.")
+    return True
+
+
+def is_valid_bridge_origin(origin: str | None) -> tuple[bool, str]:
+    """Validate WebSocket Origin header strictly against chrome-extension://[a-p]{32} and optional whitelist."""
+    if origin is None or not str(origin).strip():
+        return False, "missing"
+    raw = str(origin).strip()
+    match = _STRICT_EXTENSION_ORIGIN_RE.fullmatch(raw)
+    if not match:
+        return False, raw
+    ext_id = match.group(1)
+    allowed = [
+        str(item).strip().lower()
+        for item in (getattr(_cfg, "BROWSER_ALLOWED_EXTENSION_IDS", None) or [])
+        if str(item).strip()
+    ]
+    if allowed and ext_id not in allowed:
+        return False, raw
+    return True, raw
+
+
+def _extract_ws_origin(ws) -> str | None:
+    req = getattr(ws, "request", None)
+    headers = getattr(req, "headers", None) if req is not None else getattr(ws, "request_headers", None)
+    if headers is None:
+        return None
+    try:
+        return headers.get("Origin")
+    except Exception:
+        return None
+
+
+def load_or_create_bridge_secret(
+    path: Path | None = None,
+    *,
+    legacy_path: Path | None = None,
+) -> str:
+    """Load/decrypt the DPAPI-protected pairing secret (migrating legacy plaintext once) or create one."""
+    if path is None:
+        target = get_pairing_secret_path()
+        legacy = get_legacy_pairing_secret_path() if legacy_path is None else Path(legacy_path)
+    else:
+        target = Path(path)
+        legacy = Path(legacy_path) if legacy_path is not None else None
+
+    if legacy is not None:
+        migrate_legacy_bridge_secret(target, legacy)
+
+    if target.is_file():
+        try:
+            decrypted = _dpapi_decrypt(target.read_bytes()).strip()
+            if len(decrypted) >= 32:
+                return decrypted
+        except Exception as exc:
+            log.warning("[SECURITY] Failed to decrypt bridge secret at %s: %s", target.name, type(exc).__name__)
+            raise
+    secret = secrets.token_hex(32)
+    _write_encrypted_secret(target, secret)
+    log.info("[TOOL] Generated DPAPI-protected Chrome bridge pairing secret at %s", target.name)
     return secret
 
 
@@ -156,6 +269,15 @@ class ChromeBridgeServer:
             log.warning("[ERROR] Chrome bridge stopped: %s", exc)
             self._started.set()
 
+    def _process_origin_request(self, connection, request):
+        headers = getattr(request, "headers", None)
+        origin = headers.get("Origin") if headers is not None else None
+        ok, shown = is_valid_bridge_origin(origin)
+        if not ok:
+            log.warning("[SECURITY] Rejected bridge connection from origin=%s", shown)
+            return connection.respond(HTTPStatus.FORBIDDEN, "Forbidden Origin\n")
+        return None
+
     async def _serve(self) -> None:
         from websockets.asyncio.server import serve
 
@@ -166,7 +288,7 @@ class ChromeBridgeServer:
                 self._handle_client,
                 self._host,
                 self._port,
-                origins=_ALLOWED_ORIGINS,
+                process_request=self._process_origin_request,
                 max_size=2_000_000,
                 ping_interval=20,
                 ping_timeout=20,
@@ -223,6 +345,12 @@ class ChromeBridgeServer:
         return True
 
     async def _handle_client(self, ws) -> None:
+        origin = _extract_ws_origin(ws)
+        ok_origin, shown_origin = is_valid_bridge_origin(origin)
+        if not ok_origin:
+            log.warning("[SECURITY] Rejected bridge connection from origin=%s", shown_origin)
+            await ws.close(code=AUTH_CLOSE_CODE, reason="Forbidden Origin")
+            return
         if not await self._authenticate_client(ws):
             return
         with self._lock:
