@@ -636,6 +636,8 @@ class MiviPill(QWidget):
     reload_config_requested = pyqtSignal()
     recording_indicator_requested = pyqtSignal(bool, str)
     dictating_indicator_requested = pyqtSignal(bool)
+    auto_scroll_indicator_requested = pyqtSignal(bool, str, int, bool)
+    stop_scroll_requested = pyqtSignal()
     stop_recording_requested = pyqtSignal()
     record_toggled = pyqtSignal()
 
@@ -705,9 +707,14 @@ class MiviPill(QWidget):
         self.pending_confirm_cleared.connect(self._clear_pending_confirm)
         self.recording_indicator_requested.connect(self.set_recording_indicator)
         self.dictating_indicator_requested.connect(self.set_dictating_indicator)
+        self.auto_scroll_indicator_requested.connect(self.set_auto_scroll_indicator)
 
         self._rec_active = False
         self._dictating_active = False
+        self._auto_scroll_active = False
+        self._auto_scroll_dir = "down"
+        self._auto_scroll_speed = 2
+        self._auto_scroll_paused = False
         self._rec_kind = "screen"
         self._rec_started_at = 0.0
         self._last_rec_step = -1
@@ -1113,6 +1120,16 @@ class MiviPill(QWidget):
             quick_row.addWidget(btn, 1)
         layout.addLayout(quick_row)
 
+        # Contextual quick toggle shown only while hands-free auto-scroll is active.
+        self._stop_scroll_gap = QWidget(card)
+        self._stop_scroll_gap.setFixedHeight(8)
+        self._stop_scroll_gap.hide()
+        layout.addWidget(self._stop_scroll_gap)
+        self._stop_scroll_btn = _IconPillButton("Stop Scroll", "stop_square", variant="quick", height=32, parent=card)
+        self._stop_scroll_btn.clicked.connect(lambda checked=False: self.stop_scroll_requested.emit())
+        self._stop_scroll_btn.hide()
+        layout.addWidget(self._stop_scroll_btn)
+
         # Footer: Subtle hairline divider (14px top, 12px bottom) & low-emphasis links
         layout.addSpacing(14)
         hairline = QFrame(card)
@@ -1165,6 +1182,11 @@ class MiviPill(QWidget):
             self._drawer_confirm_banner.setVisible(show_banner)
             if hasattr(self, "_banner_gap"):
                 self._banner_gap.setVisible(show_banner)
+        if hasattr(self, "_stop_scroll_btn"):
+            show_scroll_stop = bool(self._auto_scroll_active)
+            self._stop_scroll_btn.setVisible(show_scroll_stop)
+            if hasattr(self, "_stop_scroll_gap"):
+                self._stop_scroll_gap.setVisible(show_scroll_stop)
         hint_h = self._drawer.layout().sizeHint().height() if self._drawer.layout() is not None else 0
         total_h = max(DRAWER_HEIGHT + 2 * DRAWER_SHADOW_MARGIN, hint_h)
         return total_w, total_h
@@ -1684,7 +1706,12 @@ class MiviPill(QWidget):
 
     def _resize_for_state(self) -> None:
         if self._state == "idle":
-            header = (176, 68) if self._dictating_active else (IDLE_WIDTH, IDLE_HEIGHT)
+            if self._dictating_active:
+                header = (176, 68)
+            elif self._auto_scroll_active:
+                header = (162, IDLE_HEIGHT)
+            else:
+                header = (IDLE_WIDTH, IDLE_HEIGHT)
         elif self._state == "command_bar":
             header = (COMMAND_BAR_WIDTH, COMMAND_BAR_HEIGHT)
         elif self._state == "listening":
@@ -1781,6 +1808,38 @@ class MiviPill(QWidget):
         if self._dictating_active == val:
             return
         self._dictating_active = val
+        self._resize_for_state()
+        self._wake_fx()
+        self.update()
+
+    def set_auto_scroll_indicator(
+        self,
+        active: bool,
+        direction: str = "down",
+        speed: int = 2,
+        paused: bool = False,
+    ) -> None:
+        """Show/hide the minimal monochrome auto-scroll badge and contextual Stop Scroll toggle."""
+        val = bool(active)
+        norm_dir = "up" if str(direction or "down").strip().lower() == "up" else "down"
+        norm_speed = max(1, min(5, int(speed)))
+        norm_paused = bool(paused)
+        changed = (
+            self._auto_scroll_active != val
+            or self._auto_scroll_dir != norm_dir
+            or self._auto_scroll_speed != norm_speed
+            or self._auto_scroll_paused != norm_paused
+        )
+        if not changed:
+            return
+        self._auto_scroll_active = val
+        self._auto_scroll_dir = norm_dir
+        self._auto_scroll_speed = norm_speed
+        self._auto_scroll_paused = norm_paused
+        if hasattr(self, "_stop_scroll_btn") and self._stop_scroll_btn is not None:
+            self._stop_scroll_btn.setVisible(val)
+        if hasattr(self, "_stop_scroll_gap") and self._stop_scroll_gap is not None:
+            self._stop_scroll_gap.setVisible(val)
         self._resize_for_state()
         self._wake_fx()
         self.update()
@@ -2082,6 +2141,27 @@ class MiviPill(QWidget):
                 QRectF(sx + 9.0, sy, tw + 2.0, 15.0),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                 text,
+            )
+
+        # Minimal monochrome auto-scroll badge (e.g. ↓2 / ↑3 / ‖2), zero neon glow.
+        if self._auto_scroll_active and self._state not in {"listening", "command_bar"}:
+            glyph = "‖" if self._auto_scroll_paused else ("↑" if self._auto_scroll_dir == "up" else "↓")
+            badge_text = f"{glyph}{self._auto_scroll_speed}"
+            badge_font = QFont("Segoe UI", 8, QFont.Weight.Medium)
+            painter.setFont(badge_font)
+            fm = QFontMetrics(badge_font)
+            bw = max(24.0, float(fm.horizontalAdvance(badge_text)) + 10.0)
+            bh = 18.0
+            bx = left + w - bw - 10.0
+            by = m + (10.0 if self._status_text else (h - bh) / 2.0)
+            painter.setPen(QPen(QColor(255, 255, 255, 24), 1.0))
+            painter.setBrush(QColor(255, 255, 255, 18))
+            painter.drawRoundedRect(QRectF(bx, by, bw, bh), bh / 2.0, bh / 2.0)
+            painter.setPen(QColor(229, 231, 235, 235))
+            painter.drawText(
+                QRectF(bx, by, bw, bh),
+                Qt.AlignmentFlag.AlignCenter,
+                badge_text,
             )
 
         if self._state not in {"idle", "command_bar"} or h > COMMAND_BAR_HEIGHT:

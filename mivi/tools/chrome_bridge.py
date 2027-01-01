@@ -491,3 +491,47 @@ def hide_dom_numbers(
     if tab_id is not None:
         params["id"] = int(tab_id)
     return _bridge_instance.call("hide_dom_numbers", params, timeout=timeout)
+
+
+def auto_scroll_start(
+    direction: str = "down",
+    px_per_sec: float = 55,
+    tab_id: int | None = None,
+    timeout: float = 2.5,
+) -> tuple[bool, Any]:
+    params: dict[str, Any] = {
+        "direction": "up" if str(direction or "down").strip().lower() == "up" else "down",
+        "px_per_sec": float(px_per_sec),
+    }
+    if tab_id is not None:
+        params["id"] = int(tab_id)
+    return _bridge_instance.call("auto_scroll_start", params, timeout=timeout)
+
+
+def auto_scroll_update(
+    direction: str | None = None,
+    px_per_sec: float | None = None,
+    paused: bool | None = None,
+    tab_id: int | None = None,
+    timeout: float = 2.5,
+) -> tuple[bool, Any]:
+    params: dict[str, Any] = {}
+    if direction is not None:
+        params["direction"] = "up" if str(direction).strip().lower() == "up" else "down"
+    if px_per_sec is not None:
+        params["px_per_sec"] = float(px_per_sec)
+    if paused is not None:
+        params["paused"] = bool(paused)
+    if tab_id is not None:
+        params["id"] = int(tab_id)
+    return _bridge_instance.call("auto_scroll_update", params, timeout=timeout)
+
+
+def auto_scroll_stop(
+    tab_id: int | None = None,
+    timeout: float = 2.0,
+) -> tuple[bool, Any]:
+    params: dict[str, Any] = {}
+    if tab_id is not None:
+        params["id"] = int(tab_id)
+    return _bridge_instance.call("auto_scroll_stop", params, timeout=timeout)

@@ -617,6 +617,80 @@ async function handleRpc(method, params) {
       return { ok: true, hidden: true };
     }
   }
+  if (method === "auto_scroll_start") {
+    let tab;
+    if (params.id) {
+      tab = await chrome.tabs.get(params.id);
+    } else {
+      tab = await getActiveTab();
+    }
+    if (!tab || !isHttpUrl(tab.url || "")) {
+      return { ok: false, verified: false, reason: "Active Chrome tab is not an http(s) webpage." };
+    }
+    const res = await sendToTab(tab.id, {
+      action: "auto_scroll_start",
+      direction: params.direction === "up" ? "up" : "down",
+      px_per_sec: Number(params.px_per_sec || 55),
+    });
+    if (!res || !res.ok) {
+      return {
+        ok: false,
+        verified: false,
+        reason: (res && (res.reason || res.error)) || "Could not start auto-scroll in tab.",
+      };
+    }
+    return { ...res, tabId: tab.id, url: tab.url || "" };
+  }
+  if (method === "auto_scroll_update") {
+    let tab;
+    if (params.id) {
+      tab = await chrome.tabs.get(params.id);
+    } else {
+      tab = await getActiveTab();
+    }
+    if (!tab || !isHttpUrl(tab.url || "")) {
+      return { ok: false, verified: false, reason: "Active Chrome tab is not an http(s) webpage." };
+    }
+    const res = await sendToTab(tab.id, {
+      action: "auto_scroll_update",
+      direction: params.direction,
+      px_per_sec: params.px_per_sec,
+      paused: params.paused,
+    });
+    if (!res || !res.ok) {
+      return {
+        ok: false,
+        verified: false,
+        reason: (res && (res.reason || res.error)) || "Could not update auto-scroll in tab.",
+      };
+    }
+    return res;
+  }
+  if (method === "auto_scroll_stop") {
+    let tab;
+    if (params.id) {
+      try {
+        tab = await chrome.tabs.get(params.id);
+      } catch {
+        return { ok: true, verified: true };
+      }
+    } else {
+      try {
+        tab = await getActiveTab();
+      } catch {
+        return { ok: true, verified: true };
+      }
+    }
+    if (!tab || !isHttpUrl(tab.url || "")) {
+      return { ok: true, verified: true };
+    }
+    try {
+      const res = await sendToTab(tab.id, { action: "auto_scroll_stop" });
+      return res || { ok: true, verified: true };
+    } catch {
+      return { ok: true, verified: true };
+    }
+  }
   throw new Error(`Unsupported method: ${method}`);
 }
 

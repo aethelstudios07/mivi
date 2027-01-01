@@ -2576,6 +2576,43 @@ def _is_cursor_over_mivi_window(cx: int, cy: int) -> bool:
     return False
 
 
+def reposition_cursor_for_scroll(target_hwnd: int) -> bool:
+    """Move cursor into target window's content area if outside, on titlebar, or over Mivi."""
+    if not target_hwnd:
+        return False
+    try:
+        import win32api
+        import win32gui
+
+        left, top, right, bottom = win32gui.GetWindowRect(target_hwnd)
+        width = int(right - left)
+        height = int(bottom - top)
+        cx, cy = win32api.GetCursorPos()
+        outside = cx < left or cx >= right or cy < top or cy >= bottom
+        in_titlebar = cy < (top + _SCROLL_TITLEBAR_PX)
+        over_mivi = _is_cursor_over_mivi_window(cx, cy)
+        if width > 0 and height > 0 and (outside or in_titlebar or over_mivi):
+            tx = int(left + int(width * 0.60))
+            ty = int(top + int(height * 0.50))
+            win32api.SetCursorPos((tx, ty))
+            return True
+    except Exception as exc:
+        from mivi.core.logger_setup import get_logger
+
+        get_logger().debug("[TOOL] scroll | cursor repositioning skipped: %s", exc)
+    return False
+
+
+def auto_scroll(
+    action: str = "start",
+    direction: str = "down",
+    speed: int | None = None,
+) -> ToolResult:
+    from mivi.tools.auto_scroll import auto_scroll as _run_auto_scroll
+
+    return _run_auto_scroll(action=action, direction=direction, speed=speed)
+
+
 def _send_wheel_event(flags: int, delta: int) -> int:
     """Send a single Win32 SendInput mouse wheel event scaled by WHEEL_DELTA."""
     inp = _INPUT()
@@ -2662,26 +2699,7 @@ def scroll(direction: str = "down", amount: int = 5) -> ToolResult:
         log.warning("[TOOL] scroll | blocked by UIPI target='%s' hwnd=%d", target_title, target_hwnd)
         return ToolResult(False, reason, verified=False, reason=reason)
 
-    cursor_moved = False
-    if target_hwnd:
-        try:
-            import win32api
-            import win32gui
-
-            left, top, right, bottom = win32gui.GetWindowRect(target_hwnd)
-            width = int(right - left)
-            height = int(bottom - top)
-            cx, cy = win32api.GetCursorPos()
-            outside = cx < left or cx >= right or cy < top or cy >= bottom
-            in_titlebar = cy < (top + _SCROLL_TITLEBAR_PX)
-            over_mivi = _is_cursor_over_mivi_window(cx, cy)
-            if width > 0 and height > 0 and (outside or in_titlebar or over_mivi):
-                tx = int(left + int(width * 0.60))
-                ty = int(top + int(height * 0.50))
-                win32api.SetCursorPos((tx, ty))
-                cursor_moved = True
-        except Exception as exc:
-            log.debug("[TOOL] scroll | cursor repositioning skipped: %s", exc)
+    cursor_moved = reposition_cursor_for_scroll(target_hwnd) if target_hwnd else False
 
     flags, tick_delta = wheel_map[norm]
     total_delta = tick_delta * steps
@@ -4028,6 +4046,12 @@ def _dispatch_action(
             return open_notepad_and_write(str(safe_args.get("text", "")), cancel_event)
         if tool == "scroll":
             return scroll(str(safe_args.get("direction", "down")), safe_args.get("amount", 5))
+        if tool == "auto_scroll":
+            return auto_scroll(
+                str(safe_args.get("action", "start")),
+                str(safe_args.get("direction", "down")),
+                safe_args.get("speed"),
+            )
         if tool == "media_control":
             return media_control(str(safe_args.get("action", "")))
         if tool == "open_project":

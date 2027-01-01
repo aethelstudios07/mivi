@@ -992,9 +992,227 @@
     };
   }
 
+  const autoScrollState = {
+    active: false,
+    paused: false,
+    direction: "down",
+    pxPerSec: 55,
+    container: null,
+    rafId: null,
+    lastTs: 0,
+    remainder: 0,
+    cleanup: null,
+  };
+
+  function describeScrollContainer(el) {
+    if (!el) return "document";
+    const tag = String(el.tagName || "document").toLowerCase();
+    return el.id ? `${tag}#${el.id}` : tag;
+  }
+
+  function findScrollableContainer() {
+    const startX = Math.floor(window.innerWidth * 0.6);
+    const startY = Math.floor(window.innerHeight * 0.5);
+    let el = document.elementFromPoint(startX, startY);
+    while (el) {
+      if (el.scrollHeight > el.clientHeight + 20) {
+        const oy = String(getComputedStyle(el).overflowY || "").toLowerCase();
+        if (oy === "auto" || oy === "scroll" || oy === "overlay") {
+          return el;
+        }
+      }
+      el = el.parentElement;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+
+  function autoScrollStop() {
+    if (autoScrollState.rafId !== null) {
+      cancelAnimationFrame(autoScrollState.rafId);
+      autoScrollState.rafId = null;
+    }
+    if (typeof autoScrollState.cleanup === "function") {
+      try {
+        autoScrollState.cleanup();
+      } catch {
+        // Ignore cleanup errors.
+      }
+      autoScrollState.cleanup = null;
+    }
+    autoScrollState.active = false;
+    autoScrollState.paused = false;
+    autoScrollState.container = null;
+    autoScrollState.lastTs = 0;
+    autoScrollState.remainder = 0;
+    return { ok: true, verified: true };
+  }
+
+  function autoScrollTick(ts) {
+    if (!autoScrollState.active || !autoScrollState.container) {
+      return;
+    }
+    const container = autoScrollState.container;
+    if (!container.isConnected) {
+      autoScrollStop();
+      return;
+    }
+    if (autoScrollState.paused) {
+      autoScrollState.lastTs = 0;
+      autoScrollState.rafId = requestAnimationFrame(autoScrollTick);
+      return;
+    }
+    const dt = autoScrollState.lastTs
+      ? Math.min(0.1, Math.max(0, (ts - autoScrollState.lastTs) / 1000))
+      : 0;
+    autoScrollState.lastTs = ts;
+
+    if (
+      autoScrollState.direction === "down" &&
+      container.scrollTop + container.clientHeight >= container.scrollHeight - 2
+    ) {
+      autoScrollStop();
+      return;
+    }
+    if (autoScrollState.direction === "up" && container.scrollTop <= 0) {
+      autoScrollStop();
+      return;
+    }
+
+    const sign = autoScrollState.direction === "up" ? -1 : 1;
+    autoScrollState.remainder += sign * autoScrollState.pxPerSec * dt;
+    const step =
+      autoScrollState.remainder < 0
+        ? Math.ceil(autoScrollState.remainder)
+        : Math.floor(autoScrollState.remainder);
+    if (step !== 0) {
+      container.scrollTop = container.scrollTop + step;
+      autoScrollState.remainder -= step;
+    }
+
+    if (
+      autoScrollState.direction === "down" &&
+      container.scrollTop + container.clientHeight >= container.scrollHeight - 2
+    ) {
+      autoScrollStop();
+      return;
+    }
+    if (autoScrollState.direction === "up" && container.scrollTop <= 0) {
+      autoScrollStop();
+      return;
+    }
+    autoScrollState.rafId = requestAnimationFrame(autoScrollTick);
+  }
+
+  function autoScrollStart(direction, pxPerSec) {
+    autoScrollStop();
+    const dir = String(direction || "down").toLowerCase() === "up" ? "up" : "down";
+    const speed = Math.max(5, Math.min(600, Number(pxPerSec) || 55));
+    const container = findScrollableContainer();
+    autoScrollState.active = true;
+    autoScrollState.paused = false;
+    autoScrollState.direction = dir;
+    autoScrollState.pxPerSec = speed;
+    autoScrollState.container = container;
+    autoScrollState.lastTs = 0;
+    autoScrollState.remainder = 0;
+
+    const onWheel = () => autoScrollStop();
+    const onKeyDown = (ev) => {
+      if (ev.key === "Escape") autoScrollStop();
+    };
+    const onMouseDown = (ev) => {
+      const target = autoScrollState.container;
+      if (!target) return;
+      const docEl = document.scrollingElement || document.documentElement;
+      if (target === docEl || target === document.documentElement || target === document.body) {
+        if (ev.clientX >= window.innerWidth - 20) autoScrollStop();
+      } else {
+        const rect = target.getBoundingClientRect();
+        if (
+          ev.clientY >= rect.top &&
+          ev.clientY <= rect.bottom &&
+          ev.clientX >= rect.right - 20 &&
+          ev.clientX <= rect.right
+        ) {
+          autoScrollStop();
+        }
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) autoScrollStop();
+    };
+    const onPageHide = () => autoScrollStop();
+
+    window.addEventListener("wheel", onWheel, { passive: true, capture: true });
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("mousedown", onMouseDown, { passive: true, capture: true });
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    autoScrollState.cleanup = () => {
+      window.removeEventListener("wheel", onWheel, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("mousedown", onMouseDown, true);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+    };
+
+    autoScrollState.rafId = requestAnimationFrame(autoScrollTick);
+    return {
+      ok: true,
+      verified: true,
+      container: describeScrollContainer(container),
+      px_per_sec: speed,
+    };
+  }
+
+  function autoScrollUpdate(direction, pxPerSec, paused) {
+    if (!autoScrollState.active || !autoScrollState.container) {
+      return { ok: false, verified: false, reason: "Auto-scroll is not active in this tab." };
+    }
+    if (direction === "up" || direction === "down") {
+      if (autoScrollState.direction !== direction) {
+        autoScrollState.direction = direction;
+        autoScrollState.remainder = 0;
+      }
+    }
+    if (typeof pxPerSec === "number" && Number.isFinite(pxPerSec)) {
+      autoScrollState.pxPerSec = Math.max(5, Math.min(600, pxPerSec));
+    }
+    if (typeof paused === "boolean") {
+      autoScrollState.paused = paused;
+      if (!paused) autoScrollState.lastTs = 0;
+    }
+    return {
+      ok: true,
+      verified: true,
+      container: describeScrollContainer(autoScrollState.container),
+      direction: autoScrollState.direction,
+      px_per_sec: autoScrollState.pxPerSec,
+      paused: autoScrollState.paused,
+    };
+  }
+
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || !message.action) {
       return false;
+    }
+    if (message.action === "auto_scroll_start") {
+      sendResponse(autoScrollStart(message.direction, message.px_per_sec ?? message.pxPerSec));
+      return true;
+    }
+    if (message.action === "auto_scroll_update") {
+      const spd =
+        typeof message.px_per_sec === "number"
+          ? message.px_per_sec
+          : typeof message.pxPerSec === "number"
+            ? message.pxPerSec
+            : undefined;
+      sendResponse(autoScrollUpdate(message.direction, spd, message.paused));
+      return true;
+    }
+    if (message.action === "auto_scroll_stop") {
+      sendResponse(autoScrollStop());
+      return true;
     }
     if (message.action === "show_dom_numbers") {
       sendResponse(showDomNumbers(message.limit || 40));

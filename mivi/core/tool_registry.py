@@ -60,6 +60,7 @@ def _build_domain_schemas() -> dict[str, dict[str, str]]:
             "type_text": '{"text": string, "press_enter": optional bool, "target": optional string}',
             "press_key": '{"key": string}',
             "scroll": '{"direction": "up"|"down"|"left"|"right"|"bottom"|"top"|"page_down"|"page_up", "amount": optional integer}',
+            "auto_scroll": '{"action": "start"|"stop"|"pause"|"resume"|"faster"|"slower"|"set_speed"|"reverse"|"status", "direction": optional "down"|"up", "speed": optional integer 1-5}',
             "paste_from_history": '{"index": integer}  (1 is most recent)',
             "insert_snippet": '{"name": string}',
             "transform_selected_text": '{"instruction": string}',
@@ -194,6 +195,8 @@ def is_tool_enabled(tool_name: str) -> bool:
     """Return True if the tool's owning plugin is enabled in config.yaml."""
     plugin = TOOL_TO_PLUGIN.get(tool_name)
     if not plugin:
+        return False
+    if tool_name == "auto_scroll" and not _cfg.is_feature_enabled("auto_scroll"):
         return False
     return _cfg.is_plugin_enabled(plugin)
 

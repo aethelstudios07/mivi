@@ -153,7 +153,12 @@ def _is_number_overlay_visible(explicit: bool | None) -> bool:
     return False
 
 
-def route_fast(text: str, *, number_overlay_visible: bool | None = None):
+def route_fast(
+    text: str,
+    *,
+    number_overlay_visible: bool | None = None,
+    auto_scroll_active: bool | None = None,
+):
     """Return a router plan or None. Disabled plugins are never matched."""
     original = (text or "").strip().rstrip(".!?")
     text = re.sub(r"\s+", " ", (text or "").strip().lower()).rstrip(".!?")
@@ -170,6 +175,56 @@ def route_fast(text: str, *, number_overlay_visible: bool | None = None):
     # Standby strictly puts Mivi to sleep — never the PC.
     if re.fullmatch(r"(?:sleep|go to sleep|standby|stand by|rest|stop listening)(?: mivi)?", text):
         return {"reply": "Going back to sleep.", "actions": [], "sleep": True}
+
+    # Optional Auto-Scroll routes (zero LLM call; bare stop/cancel/faster/slower only when active).
+    if _cfg.is_feature_enabled("auto_scroll"):
+        if auto_scroll_active is None:
+            try:
+                from mivi.tools.auto_scroll import is_active as _is_auto_scroll_active
+
+                scrolling_on = bool(_is_auto_scroll_active())
+            except Exception:
+                scrolling_on = False
+        else:
+            scrolling_on = bool(auto_scroll_active)
+
+        if scrolling_on and text in {"stop", "cancel"}:
+            return {"reply": "Scrolling stopped.", "actions": [{"tool": "auto_scroll", "args": {"action": "stop"}}]}
+        if text in {"stop scrolling", "stop auto scroll", "end scrolling"}:
+            return plan("auto_scroll", action="stop")
+        if text in {"auto scroll", "start auto scroll", "start scrolling", "scroll automatically", "auto scroll down"}:
+            return plan("auto_scroll", action="start", direction="down")
+        if text == "auto scroll up":
+            return plan("auto_scroll", action="start", direction="up")
+        if text == "auto scroll slow":
+            return plan("auto_scroll", action="start", direction="down", speed=1)
+        if text == "auto scroll fast":
+            return plan("auto_scroll", action="start", direction="down", speed=4)
+        auto_spd = re.fullmatch(r"auto scroll(?: (up|down))?(?: at)? speed ([1-5])", text)
+        if auto_spd:
+            return plan(
+                "auto_scroll",
+                action="start",
+                direction=auto_spd[1] or "down",
+                speed=int(auto_spd[2]),
+            )
+        if text in {"scroll faster", "speed up scrolling"}:
+            return plan("auto_scroll", action="faster")
+        if text in {"scroll slower", "slow down scrolling"}:
+            return plan("auto_scroll", action="slower")
+        set_spd = re.fullmatch(r"(?:auto )?scroll speed ([1-5])", text)
+        if set_spd:
+            return plan("auto_scroll", action="set_speed", speed=int(set_spd[1]))
+        if text == "pause scrolling":
+            return plan("auto_scroll", action="pause")
+        if text in {"resume scrolling", "continue scrolling"}:
+            return plan("auto_scroll", action="resume")
+        if text in {"reverse scroll", "scroll the other way"}:
+            return plan("auto_scroll", action="reverse")
+        if scrolling_on and text in {"faster", "speed up"}:
+            return plan("auto_scroll", action="faster")
+        if scrolling_on and text in {"slower", "slow down"}:
+            return plan("auto_scroll", action="slower")
 
     # Optional Voice Stop: strictly bare "stop" / "cancel" (never intercepts "stop recording", etc.).
     if _cfg.is_feature_enabled("voice_stop") and text in {"stop", "cancel"}:

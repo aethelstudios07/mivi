@@ -30,7 +30,8 @@ _DEFAULT_WHISPER_PROMPT = (
     "VS Code, YouTube, Spotify, Notepad, Explorer, Downloads, Desktop, minimize, "
     "maximize, snap left, snap right, arrange windows, take screenshot, organize folder, "
     "save note, lock screen, sleep, standby, exit, "
-    "show numbers, hide numbers, click 1, start dictation, stop dictation."
+    "show numbers, hide numbers, click 1, start dictation, stop dictation, "
+    "auto scroll, stop scrolling, scroll faster, scroll slower, pause scrolling, resume scrolling."
 )
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -164,6 +165,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "dictation": False,
         "follow_up_listening": False,
         "follow_up_seconds": 5,
+        "auto_scroll": False,
+        "auto_scroll_default_speed": 2,
+        "auto_scroll_silent_adjustments": True,
     },
     "plugins": {
         "core_os": True,
@@ -309,6 +313,9 @@ FEATURE_SHOW_NUMBERS = False
 FEATURE_DICTATION = False
 FEATURE_FOLLOW_UP_LISTENING = False
 FEATURE_FOLLOW_UP_SECONDS = 5.0
+FEATURE_AUTO_SCROLL = False
+FEATURE_AUTO_SCROLL_DEFAULT_SPEED = 2
+FEATURE_AUTO_SCROLL_SILENT_ADJUSTMENTS = True
 SNIPPETS_FILE = BASE_DIR / "snippets.json"
 STT_LANGUAGE = "en"
 RECORDING_TAIL_SECONDS = 0.2
@@ -470,6 +477,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     global RECORDINGS_DIR, CAPTURE_DEFAULT_FPS, CAPTURE_PREFER_HW_ENCODER, CAPTURE_AUTO_DND_ON_RECORD
     global SAFETY_CONFIRM_TERMINAL_ENTER, FEATURE_VOICE_STOP, FEATURE_SHOW_NUMBERS, FEATURE_DICTATION
     global FEATURE_FOLLOW_UP_LISTENING, FEATURE_FOLLOW_UP_SECONDS
+    global FEATURE_AUTO_SCROLL, FEATURE_AUTO_SCROLL_DEFAULT_SPEED, FEATURE_AUTO_SCROLL_SILENT_ADJUSTMENTS
 
     cfg = load_yaml_config(config_path=config_path)
     RAW_CONFIG.clear()
@@ -509,6 +517,16 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
         FEATURE_FOLLOW_UP_SECONDS = max(1.0, min(30.0, float(features_cfg.get("follow_up_seconds", 5))))
     except (TypeError, ValueError):
         FEATURE_FOLLOW_UP_SECONDS = 5.0
+    FEATURE_AUTO_SCROLL = bool(FEATURES.get("auto_scroll", False))
+    try:
+        FEATURE_AUTO_SCROLL_DEFAULT_SPEED = max(
+            1, min(5, int(features_cfg.get("auto_scroll_default_speed", 2)))
+        )
+    except (TypeError, ValueError):
+        FEATURE_AUTO_SCROLL_DEFAULT_SPEED = 2
+    FEATURE_AUTO_SCROLL_SILENT_ADJUSTMENTS = bool(
+        features_cfg.get("auto_scroll_silent_adjustments", True)
+    )
 
     PTT_HOTKEY = str(hotkeys.get("ptt_toggle") or "f8").strip().lower()
     KILL_HOTKEY = str(hotkeys.get("kill") or "ctrl+shift+m").strip().lower()

@@ -274,6 +274,9 @@ class ChromeBridgeParityAndProfileTests(unittest.TestCase):
             "show_dom_numbers",
             "click_dom_number",
             "hide_dom_numbers",
+            "auto_scroll_start",
+            "auto_scroll_update",
+            "auto_scroll_stop",
         }
         self.assertTrue(required.issubset(bg_methods), f"Missing in background.js: {required - bg_methods}")
         self.assertTrue(required.issubset(bridge_calls), f"Missing in chrome_bridge.py: {required - bridge_calls}")
@@ -288,6 +291,9 @@ class ChromeBridgeParityAndProfileTests(unittest.TestCase):
                 "show_dom_numbers",
                 "click_dom_number",
                 "hide_dom_numbers",
+                "auto_scroll_start",
+                "auto_scroll_update",
+                "auto_scroll_stop",
             }.issubset(content_actions)
         )
         # Ensure manifest has broad http/https host_permissions + declarative content_scripts.

@@ -275,6 +275,7 @@ class MiviController:
         self._pill.text_command_submitted.connect(self._on_text_command)
         self._pill.reload_config_requested.connect(self.reload_config_and_macros)
         self._pill.stop_recording_requested.connect(self._stop_active_recording)
+        self._pill.stop_scroll_requested.connect(self._stop_auto_scroll)
         self._pill.record_toggled.connect(self._toggle_screen_recording)
         self._pill.set_wake_word_enabled(self._wake_enabled)
         self._pill.set_voice_provider(self._tts.provider)
@@ -311,6 +312,9 @@ class MiviController:
         capture_tools.set_audio_manager(self._audio_manager)
         capture_tools.set_recording_indicator_callback(self._pill.recording_indicator_requested.emit)
         atexit.register(capture_tools.shutdown_all_recordings)
+        import mivi.tools.auto_scroll as auto_scroll_mod
+        auto_scroll_mod.set_state_callback(self._pill.auto_scroll_indicator_requested.emit)
+        atexit.register(auto_scroll_mod.stop)
         self._audio_manager.configure_wake(
             None,
             None,
@@ -384,6 +388,11 @@ class MiviController:
         self._clipboard.stop()
         self._battery.stop()
         reminders.stop()
+        try:
+            import mivi.tools.auto_scroll as auto_scroll_mod
+            auto_scroll_mod.stop("shutdown")
+        except Exception:
+            pass
         try:
             import mivi.tools.capture_tools as capture_tools
             capture_tools.shutdown_all_recordings()
@@ -654,6 +663,16 @@ class MiviController:
             self._pill.collapse_requested.emit(2600)
 
         threading.Thread(target=run, name="MiviToggleRec", daemon=True).start()
+
+    def _stop_auto_scroll(self) -> None:
+        def run() -> None:
+            import mivi.tools.auto_scroll as auto_scroll_mod
+            res = auto_scroll_mod.stop("pill_button")
+            msg = str(res[1]) if isinstance(res, tuple) and len(res) >= 2 else "Scrolling stopped."
+            self._pill.state_changed.emit("action", "", msg)
+            self._pill.collapse_requested.emit(1800)
+
+        threading.Thread(target=run, name="MiviStopScroll", daemon=True).start()
 
     def _stop_active_recording(self) -> None:
         def run() -> None:
@@ -1433,6 +1452,11 @@ class MiviController:
         self._memory.clear()
         self._pending.clear("stop_all")
         self._pill.pending_confirm_cleared.emit()
+        try:
+            import mivi.tools.auto_scroll as auto_scroll_mod
+            auto_scroll_mod.stop("stop_all")
+        except Exception:
+            pass
         self._number_overlay.request_hide()
         self._tts.stop()
         log.info("[FAST] Stopped by kill hotkey / user.")
@@ -2031,7 +2055,7 @@ class MiviController:
                                               "click_dom_target", "get_page_summary_text",
                                               "list_chrome_profiles", "switch_chrome_profile",
                                               "open_youtube_item", "play_youtube_index", "youtube_control",
-                                              "screen_recorder", "voice_memo", "screen_utility",
+                                              "screen_recorder", "voice_memo", "screen_utility", "auto_scroll",
                                               "read_and_summarize_file", "trash_file", "empty_recycle_bin",
                                               "gmail_list_unread", "gmail_read", "gmail_draft", "gmail_send",
                                               "cal_list_events", "cal_add_event", "telegram_send", "slack_send",
@@ -2054,10 +2078,22 @@ class MiviController:
             untrusted=turn_saw_untrusted,
             domain=last_domain,
         )
-        if not skip_tts and should_speak_reply(
-            from_text=from_text,
-            untrusted=turn_saw_untrusted,
-            has_failure=bool(failures),
+        silent_scroll_adj = (
+            not failures
+            and bool(_cfg.FEATURE_AUTO_SCROLL_SILENT_ADJUSTMENTS)
+            and len(actions) == 1
+            and actions[0].get("tool") == "auto_scroll"
+            and str((actions[0].get("args") or {}).get("action") or "").strip().lower()
+            in {"faster", "slower", "pause", "resume", "reverse", "set_speed"}
+        )
+        if (
+            not skip_tts
+            and not silent_scroll_adj
+            and should_speak_reply(
+                from_text=from_text,
+                untrusted=turn_saw_untrusted,
+                has_failure=bool(failures),
+            )
         ):
             self._speak_with_barge_in(spoken_reply, session_id, cancel_event, allow_barge_in=True)
 
