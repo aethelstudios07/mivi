@@ -377,5 +377,122 @@ class Task3LogRedactionAndAudioOptInTests(unittest.TestCase):
             config.DEBUG_SAVE_LAST_AUDIO = old_val
 
 
+class Task4DoctorConfigDriftTests(unittest.TestCase):
+    def test_find_missing_config_keys_detects_nested_and_top_level_drift(self) -> None:
+        import mivi.core.doctor as doctor
+
+        example = {
+            "audio": {"tts_provider": "edge_tts", "whisper_prompt": "Open Chrome, auto scroll"},
+            "browser": {"bridge_port": 17373, "allowed_extension_ids": []},
+            "debug": {"save_last_audio": False},
+            "safety": {"confirm_terminal_enter": True},
+        }
+        local = {
+            "audio": {"tts_provider": "elevenlabs"},
+            "browser": {"bridge_port": 17373},
+        }
+        missing = doctor.find_missing_config_keys(local, example)
+        self.assertIn("audio.whisper_prompt", missing)
+        self.assertIn("browser.allowed_extension_ids", missing)
+        self.assertIn("debug", missing)
+        self.assertIn("safety", missing)
+
+    def test_doctor_config_audit_warns_drift_elevenlabs_prompt_and_legacy_secret(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        import yaml
+        import mivi.core.doctor as doctor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg_file = base / "config.yaml"
+            ex_file = base / "config.example.yaml"
+            notes_dir = base / "notes"
+            notes_dir.mkdir()
+            (notes_dir / "bridge_secret.json").write_text('{"secret":"' + "a" * 64 + '"}', encoding="utf-8")
+            cfg_file.write_text(
+                yaml.safe_dump({
+                    "audio": {
+                        "tts_provider": "elevenlabs",
+                        "use_elevenlabs": True,
+                        "whisper_prompt": "hello",
+                    },
+                    "browser": {"bridge_port": 17373},
+                }),
+                encoding="utf-8",
+            )
+            ex_file.write_text(
+                yaml.safe_dump({
+                    "audio": {
+                        "tts_provider": "edge_tts",
+                        "use_elevenlabs": False,
+                        "whisper_prompt": "Open Chrome, close tab, auto scroll",
+                    },
+                    "browser": {"bridge_port": 17373, "allowed_extension_ids": []},
+                    "debug": {"save_last_audio": False},
+                    "features": {"auto_scroll": False},
+                    "safety": {"confirm_terminal_enter": True},
+                    "capture": {"default_fps": 30},
+                }),
+                encoding="utf-8",
+            )
+
+            buf = io.StringIO()
+            with patch.object(doctor, "BASE_DIR", base), \
+                 patch.object(config, "NOTES_DIR", notes_dir), \
+                 patch.object(doctor, "_PASS", 0), \
+                 patch.object(doctor, "_WARN", 0), \
+                 patch.object(doctor, "_FAIL", 0), \
+                 redirect_stdout(buf):
+                doctor._check_config_drift()
+            out = buf.getvalue()
+            self.assertIn("[CONFIG]", out)
+            self.assertIn("browser.allowed_extension_ids", out)
+            self.assertIn("edge_tts", out)
+            self.assertIn("whisper_prompt", out)
+            self.assertIn("bridge_secret.json", out)
+
+    def test_sync_config_preserves_user_values_and_creates_backup(self) -> None:
+        import yaml
+        import mivi.core.doctor as doctor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg_file = base / "config.yaml"
+            ex_file = base / "config.example.yaml"
+            backup_dir = base / "LocalAppData" / "Mivi" / "backups"
+            cfg_file.write_text(
+                yaml.safe_dump({
+                    "browser": {"bridge_port": 19999},
+                    "audio": {"edge_tts_voice": "en-US-AriaNeural"},
+                }),
+                encoding="utf-8",
+            )
+            ex_file.write_text(
+                yaml.safe_dump({
+                    "browser": {"bridge_port": 17373, "allowed_extension_ids": []},
+                    "audio": {"edge_tts_voice": "en-IN-NeerjaNeural", "tts_provider": "edge_tts"},
+                    "debug": {"save_last_audio": False},
+                }),
+                encoding="utf-8",
+            )
+            added, backup = doctor.sync_config_file(
+                config_path=cfg_file,
+                example_path=ex_file,
+                backup_dir=backup_dir,
+            )
+            self.assertTrue(added)
+            self.assertIsNotNone(backup)
+            self.assertTrue(backup.is_file())
+            self.assertEqual(backup.parent, backup_dir)
+
+            updated = yaml.safe_load(cfg_file.read_text(encoding="utf-8"))
+            self.assertEqual(updated["browser"]["bridge_port"], 19999)
+            self.assertEqual(updated["browser"]["allowed_extension_ids"], [])
+            self.assertEqual(updated["audio"]["edge_tts_voice"], "en-US-AriaNeural")
+            self.assertEqual(updated["audio"]["tts_provider"], "edge_tts")
+            self.assertEqual(updated["debug"]["save_last_audio"], False)
+
+
 if __name__ == "__main__":
     unittest.main()

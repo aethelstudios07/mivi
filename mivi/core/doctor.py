@@ -1,20 +1,25 @@
-"""Standalone setup diagnostics for Mivi.
+r"""Standalone setup diagnostics for Mivi.
 
 Usage:
   .\.venv\Scripts\python.exe doctor.py
   .\.venv\Scripts\python.exe doctor.py --no-network
+  .\.venv\Scripts\python.exe doctor.py --sync-config
+  .\.venv\Scripts\python.exe doctor.py --show-bridge-secret
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import ctypes
 import importlib
 import os
 import re
+import shutil
 import socket
 import sys
+from datetime import datetime
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -218,6 +223,169 @@ def _check_config_and_leaks() -> None:
         _report("WARN", "Secret leak guard (.env.example)", ".env.example missing")
 
 
+_CRITICAL_WHISPER_HINTS = (
+    "open chrome",
+    "close tab",
+    "switch tab",
+    "switch window",
+    "show numbers",
+    "start dictation",
+    "auto scroll",
+    "stop scrolling",
+)
+
+
+def find_missing_config_keys(
+    local_cfg: dict,
+    example_cfg: dict,
+    prefix: str = "",
+) -> list[str]:
+    """Return dotted key paths present in example_cfg that are absent in local_cfg."""
+    missing: list[str] = []
+    if not isinstance(example_cfg, dict):
+        return missing
+    local_map = local_cfg if isinstance(local_cfg, dict) else {}
+    for key, ex_val in example_cfg.items():
+        dotted = f"{prefix}.{key}" if prefix else str(key)
+        if key not in local_map:
+            missing.append(dotted)
+        elif isinstance(ex_val, dict):
+            loc_val = local_map.get(key)
+            if isinstance(loc_val, dict):
+                missing.extend(find_missing_config_keys(loc_val, ex_val, dotted))
+            else:
+                missing.append(dotted)
+    return missing
+
+
+def _merge_missing_keys(
+    local_cfg: dict,
+    example_cfg: dict,
+    prefix: str = "",
+) -> tuple[dict, list[str]]:
+    merged = copy.deepcopy(local_cfg) if isinstance(local_cfg, dict) else {}
+    added: list[str] = []
+    if not isinstance(example_cfg, dict):
+        return merged, added
+    for key, ex_val in example_cfg.items():
+        dotted = f"{prefix}.{key}" if prefix else str(key)
+        if key not in merged:
+            merged[key] = copy.deepcopy(ex_val)
+            added.append(dotted)
+        elif isinstance(ex_val, dict) and isinstance(merged[key], dict):
+            sub_merged, sub_added = _merge_missing_keys(merged[key], ex_val, dotted)
+            merged[key] = sub_merged
+            added.extend(sub_added)
+    return merged, added
+
+
+def _default_backup_dir() -> Path:
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    root = (Path(local_app) / "Mivi") if local_app else (Path.home() / ".mivi")
+    return root / "backups"
+
+
+def sync_config_file(
+    config_path: Path | None = None,
+    example_path: Path | None = None,
+    backup_dir: Path | None = None,
+) -> tuple[list[str], Path | None]:
+    """Non-destructively merge missing keys from config.example.yaml into config.yaml."""
+    import yaml
+
+    cfg_path = Path(config_path) if config_path is not None else (BASE_DIR / "config.yaml")
+    ex_path = Path(example_path) if example_path is not None else (BASE_DIR / "config.example.yaml")
+    if not ex_path.is_file():
+        raise FileNotFoundError(f"Template config not found: {ex_path}")
+    example_cfg = yaml.safe_load(ex_path.read_text(encoding="utf-8")) or {}
+    local_cfg = (yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}) if cfg_path.is_file() else {}
+    if not isinstance(local_cfg, dict):
+        local_cfg = {}
+
+    merged, added = _merge_missing_keys(local_cfg, example_cfg)
+    if not added:
+        return [], None
+
+    backup_path: Path | None = None
+    if cfg_path.is_file():
+        bdir = Path(backup_dir) if backup_dir is not None else _default_backup_dir()
+        bdir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_path = bdir / f"{cfg_path.stem}_{stamp}.yaml.bak"
+        shutil.copy2(cfg_path, backup_path)
+
+    cfg_path.write_text(
+        yaml.safe_dump(merged, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    return added, backup_path
+
+
+def _check_config_drift() -> None:
+    """Audit local config.yaml against config.example.yaml for drift and hygiene issues."""
+    import yaml
+    import mivi.core.config as config
+
+    cfg_path = BASE_DIR / "config.yaml"
+    ex_path = BASE_DIR / "config.example.yaml"
+    if not cfg_path.is_file() or not ex_path.is_file():
+        _report("WARN", "[CONFIG] Drift check skipped", "config.yaml or config.example.yaml missing")
+        return
+
+    try:
+        local_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        example_cfg = yaml.safe_load(ex_path.read_text(encoding="utf-8")) or {}
+    except Exception as exc:
+        _report("FAIL", "[CONFIG] YAML parse error", str(exc), "Fix syntax in config.yaml.")
+        return
+
+    missing = find_missing_config_keys(local_cfg, example_cfg)
+    if missing:
+        _report(
+            "WARN",
+            "[CONFIG] Missing keys in config.yaml",
+            ", ".join(missing),
+            r"Run .\.venv\Scripts\python.exe doctor.py --sync-config",
+        )
+    else:
+        _report("PASS", "[CONFIG] Schema sync", "No missing keys vs config.example.yaml")
+
+    audio_cfg = local_cfg.get("audio") if isinstance(local_cfg.get("audio"), dict) else {}
+    tts_provider = str(audio_cfg.get("tts_provider") or "").strip().lower()
+    use_el = bool(audio_cfg.get("use_elevenlabs", False))
+    el_key_ok = bool(config.is_configured_key(getattr(config, "ELEVENLABS_API_KEY", "")))
+    if (tts_provider == "elevenlabs" or use_el) and (not el_key_ok or tts_provider == "elevenlabs"):
+        _report(
+            "WARN",
+            "[CONFIG] ElevenLabs TTS enabled",
+            f"tts_provider={tts_provider or 'unset'}, use_elevenlabs={use_el}",
+            "Switch audio.tts_provider to 'edge_tts' and use_elevenlabs: false to avoid the ~2s first-turn HTTP 402 delay.",
+        )
+
+    prompt_low = str(audio_cfg.get("whisper_prompt") or "").lower()
+    missing_hints = [h for h in _CRITICAL_WHISPER_HINTS if h not in prompt_low]
+    if missing_hints:
+        _report(
+            "WARN",
+            "[CONFIG] audio.whisper_prompt missing command hints",
+            ", ".join(missing_hints),
+            "Update audio.whisper_prompt from config.example.yaml for better Whisper accuracy.",
+        )
+    else:
+        _report("PASS", "[CONFIG] audio.whisper_prompt", "Contains all default command hints")
+
+    legacy_secret = Path(config.NOTES_DIR) / "bridge_secret.json"
+    if legacy_secret.is_file():
+        _report(
+            "WARN",
+            "[CONFIG] Plaintext legacy bridge secret found",
+            str(legacy_secret),
+            r"Start Mivi or run .\.venv\Scripts\python.exe doctor.py --show-bridge-secret to migrate to DPAPI.",
+        )
+    else:
+        _report("PASS", "[CONFIG] Bridge secret hygiene", "No plaintext notes/bridge_secret.json found")
+
+
 def _check_plugins_and_bridge() -> None:
     try:
         import mivi.core.config as config
@@ -339,7 +507,26 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Decrypt and print the Chrome bridge pairing secret to stdout only.",
     )
+    parser.add_argument(
+        "--sync-config",
+        action="store_true",
+        help="Non-destructively merge missing keys from config.example.yaml into config.yaml.",
+    )
     args = parser.parse_args(argv)
+
+    if args.sync_config:
+        try:
+            added, backup = sync_config_file()
+            if not added:
+                print("[CONFIG] config.yaml is already up to date with config.example.yaml.")
+            else:
+                print(f"[CONFIG] Added {len(added)} missing key(s): {', '.join(added)}")
+                if backup is not None:
+                    print(f"[CONFIG] Backup saved to: {backup}")
+            return 0
+        except Exception as exc:
+            print(f"[CONFIG] Failed to sync config.yaml: {exc}", file=sys.stderr)
+            return 1
 
     if args.show_bridge_secret:
         try:
@@ -358,6 +545,7 @@ def main(argv: list[str] | None = None) -> int:
     _check_dpi_and_screen()
     _check_microphone()
     _check_config_and_leaks()
+    _check_config_drift()
     _check_plugins_and_bridge()
     if args.no_network:
         _report("PASS", "Network checks", "Skipped (--no-network)")
