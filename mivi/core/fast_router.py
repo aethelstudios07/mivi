@@ -617,8 +617,14 @@ def route_fast(text: str, *, number_overlay_visible: bool | None = None):
                 "paste": "ctrl+v", "select all": "ctrl+a"}
         if text in keys:
             return plan("press_key", key=keys[text])
-        if text in {"scroll up", "scroll down"}:
-            return plan("scroll", direction=text.split()[-1])
+        if text in {"scroll up", "scroll down", "scroll left", "scroll right"}:
+            return plan("scroll", direction=text.split()[-1], amount=5)
+        scroll_small = re.fullmatch(r"scroll (up|down|left|right) (?:a bit|slightly|a little)", text)
+        if scroll_small:
+            return plan("scroll", direction=scroll_small[1], amount=2)
+        scroll_large = re.fullmatch(r"scroll (up|down|left|right) (?:a lot|more)", text)
+        if scroll_large:
+            return plan("scroll", direction=scroll_large[1], amount=10)
         if re.fullmatch(r"scroll (?:all the way )?(?:to (?:the )?)?bottom|scroll to end", text):
             return plan("scroll", direction="bottom")
         if re.fullmatch(r"scroll (?:all the way )?(?:to (?:the )?)?top|scroll to start", text):

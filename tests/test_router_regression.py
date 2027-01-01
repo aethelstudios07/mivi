@@ -129,10 +129,10 @@ class FastLaneHitsTests(unittest.TestCase):
         self.assertEqual(fast_router.route_fast("mute")["actions"], [{"tool": "toggle_mute", "args": {}}])
 
     def test_scroll_down(self):
-        self.assertEqual(fast_router.route_fast("scroll down")["actions"], [{"tool": "scroll", "args": {"direction": "down"}}])
+        self.assertEqual(fast_router.route_fast("scroll down")["actions"], [{"tool": "scroll", "args": {"direction": "down", "amount": 5}}])
 
     def test_scroll_up(self):
-        self.assertEqual(fast_router.route_fast("scroll up")["actions"], [{"tool": "scroll", "args": {"direction": "up"}}])
+        self.assertEqual(fast_router.route_fast("scroll up")["actions"], [{"tool": "scroll", "args": {"direction": "up", "amount": 5}}])
 
     def test_arrange_windows(self):
         self.assertEqual(fast_router.route_fast("arrange windows")["actions"], [{"tool": "arrange_windows", "args": {"mode": "auto"}}])

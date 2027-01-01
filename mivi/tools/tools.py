@@ -2422,7 +2422,179 @@ def get_page_summary_text(max_chars=4000):
     return chrome_control.get_page_summary_text(max_chars=int(max_chars))
 
 
-def scroll(direction: str = "down", amount: int = 5) -> tuple[bool, str]:
+_INPUT_MOUSE = 0
+_MOUSEEVENTF_WHEEL = 0x0800
+_MOUSEEVENTF_HWHEEL = 0x01000
+_WHEEL_DELTA = 120
+_SCROLL_TITLEBAR_PX = 45
+_SCROLL_TICK_DELAY_S = 0.01
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_TOKEN_QUERY = 0x0008
+_TOKEN_ELEVATION = 20
+_ERROR_ACCESS_DENIED = 5
+_GA_ROOT = 2
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_uint32),
+        ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_uint16),
+        ("wScan", ctypes.c_uint16),
+        ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", ctypes.c_uint32),
+        ("wParamL", ctypes.c_uint16),
+        ("wParamH", ctypes.c_uint16),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", _MOUSEINPUT),
+        ("ki", _KEYBDINPUT),
+        ("hi", _HARDWAREINPUT),
+    ]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("union", _INPUT_UNION),
+    ]
+
+
+def _is_process_elevated(pid: int) -> bool | None:
+    """Return True if pid is elevated, False if standard, None if undetermined."""
+    if os.name != "nt" or not pid:
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    advapi32.OpenProcessToken.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.OpenProcessToken.restype = ctypes.c_int
+    advapi32.GetTokenInformation.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    advapi32.GetTokenInformation.restype = ctypes.c_int
+
+    h_proc = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not h_proc:
+        return True if ctypes.get_last_error() == _ERROR_ACCESS_DENIED else None
+    h_token = ctypes.c_void_p()
+    try:
+        if not advapi32.OpenProcessToken(h_proc, _TOKEN_QUERY, ctypes.byref(h_token)):
+            return True if ctypes.get_last_error() == _ERROR_ACCESS_DENIED else None
+        elevation = ctypes.c_uint32(0)
+        ret_len = ctypes.c_uint32(0)
+        ok = advapi32.GetTokenInformation(
+            h_token,
+            _TOKEN_ELEVATION,
+            ctypes.byref(elevation),
+            ctypes.sizeof(elevation),
+            ctypes.byref(ret_len),
+        )
+        if not ok:
+            return None
+        return bool(elevation.value)
+    finally:
+        if h_token.value:
+            kernel32.CloseHandle(h_token)
+        kernel32.CloseHandle(h_proc)
+
+
+def _is_uipi_blocked(hwnd: int) -> bool:
+    """Return True if target hwnd is elevated while Mivi is running non-elevated."""
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        if bool(ctypes.windll.shell32.IsUserAnAdmin()):
+            return False
+        import win32process
+
+        _tid, pid = win32process.GetWindowThreadProcessId(hwnd)
+        if not pid or int(pid) == os.getpid():
+            return False
+        return _is_process_elevated(int(pid)) is True
+    except Exception:
+        return False
+
+
+def _is_cursor_over_mivi_window(cx: int, cy: int) -> bool:
+    """Return True if (cx, cy) currently sits over Mivi's own pill/drawer window."""
+    if os.name != "nt":
+        return False
+    try:
+        import win32gui
+        import win32process
+
+        pt_hwnd = int(win32gui.WindowFromPoint((int(cx), int(cy))) or 0)
+        if not pt_hwnd:
+            return False
+        candidates = [pt_hwnd]
+        get_ancestor = getattr(win32gui, "GetAncestor", None)
+        if callable(get_ancestor):
+            root_hwnd = int(get_ancestor(pt_hwnd, _GA_ROOT) or 0)
+            if root_hwnd and root_hwnd not in candidates:
+                candidates.append(root_hwnd)
+        my_pid = os.getpid()
+        for h in candidates:
+            title = (win32gui.GetWindowText(h) or "").strip().lower()
+            if title == "mivi":
+                return True
+            _tid, pid = win32process.GetWindowThreadProcessId(h)
+            if pid and int(pid) == my_pid:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _send_wheel_event(flags: int, delta: int) -> int:
+    """Send a single Win32 SendInput mouse wheel event scaled by WHEEL_DELTA."""
+    inp = _INPUT()
+    inp.type = _INPUT_MOUSE
+    inp.union.mi = _MOUSEINPUT(
+        dx=0,
+        dy=0,
+        mouseData=ctypes.c_uint32(int(delta)).value,
+        dwFlags=int(flags),
+        time=0,
+        dwExtraInfo=0,
+    )
+    return int(ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp)))
+
+
+def scroll(direction: str = "down", amount: int = 5) -> ToolResult:
+    from mivi.core.logger_setup import get_logger
+
+    log = get_logger()
     raw = re.sub(r"\s+", " ", str(direction or "down").strip().lower())
     aliases = {
         "to the bottom": "bottom",
@@ -2441,29 +2613,115 @@ def scroll(direction: str = "down", amount: int = 5) -> tuple[bool, str]:
     }
     norm = aliases.get(raw, raw)
     try:
-        steps = max(1, min(30, abs(int(amount))))
+        steps = max(1, min(25, abs(int(amount))))
     except (TypeError, ValueError):
         steps = 5
 
-    if norm == "down":
-        pyautogui.scroll(-steps)
-        return True, "Scrolled down"
-    if norm == "up":
-        pyautogui.scroll(steps)
-        return True, "Scrolled up"
     if norm == "bottom":
         pyautogui.hotkey("ctrl", "end")
-        return True, "Scrolled to bottom"
+        log.info("[TOOL] scroll | dir=bottom key=ctrl+end")
+        return ToolResult(True, "Scrolled to bottom", verified=True)
     if norm == "top":
         pyautogui.hotkey("ctrl", "home")
-        return True, "Scrolled to top"
+        log.info("[TOOL] scroll | dir=top key=ctrl+home")
+        return ToolResult(True, "Scrolled to top", verified=True)
     if norm == "page_down":
         pyautogui.press("pagedown")
-        return True, "Paged down"
+        log.info("[TOOL] scroll | dir=page_down key=pagedown")
+        return ToolResult(True, "Paged down", verified=True)
     if norm == "page_up":
         pyautogui.press("pageup")
-        return True, "Paged up"
-    return False, "Choose up, down, bottom, top, page_down, or page_up."
+        log.info("[TOOL] scroll | dir=page_up key=pageup")
+        return ToolResult(True, "Paged up", verified=True)
+
+    wheel_map = {
+        "down": (_MOUSEEVENTF_WHEEL, -_WHEEL_DELTA),
+        "up": (_MOUSEEVENTF_WHEEL, _WHEEL_DELTA),
+        "right": (_MOUSEEVENTF_HWHEEL, _WHEEL_DELTA),
+        "left": (_MOUSEEVENTF_HWHEEL, -_WHEEL_DELTA),
+    }
+    if norm not in wheel_map:
+        return ToolResult(
+            False,
+            "Choose up, down, left, right, bottom, top, page_down, or page_up.",
+            verified=False,
+        )
+    if os.name != "nt":
+        return ToolResult(
+            False,
+            "Win32 wheel scrolling is only supported on Windows.",
+            verified=False,
+        )
+
+    target_ctx = get_active_window_context()
+    target_hwnd = int(target_ctx.get("hwnd") or 0)
+    target_title = str(target_ctx.get("title") or target_ctx.get("process") or "")
+
+    if target_hwnd and _is_uipi_blocked(target_hwnd):
+        reason = "Cannot scroll an Administrator window without running Mivi elevated."
+        log.warning("[TOOL] scroll | blocked by UIPI target='%s' hwnd=%d", target_title, target_hwnd)
+        return ToolResult(False, reason, verified=False, reason=reason)
+
+    cursor_moved = False
+    if target_hwnd:
+        try:
+            import win32api
+            import win32gui
+
+            left, top, right, bottom = win32gui.GetWindowRect(target_hwnd)
+            width = int(right - left)
+            height = int(bottom - top)
+            cx, cy = win32api.GetCursorPos()
+            outside = cx < left or cx >= right or cy < top or cy >= bottom
+            in_titlebar = cy < (top + _SCROLL_TITLEBAR_PX)
+            over_mivi = _is_cursor_over_mivi_window(cx, cy)
+            if width > 0 and height > 0 and (outside or in_titlebar or over_mivi):
+                tx = int(left + int(width * 0.60))
+                ty = int(top + int(height * 0.50))
+                win32api.SetCursorPos((tx, ty))
+                cursor_moved = True
+        except Exception as exc:
+            log.debug("[TOOL] scroll | cursor repositioning skipped: %s", exc)
+
+    flags, tick_delta = wheel_map[norm]
+    total_delta = tick_delta * steps
+    for idx in range(steps):
+        sent = _send_wheel_event(flags, tick_delta)
+        if sent == 0:
+            reason = "Cannot scroll an Administrator window without running Mivi elevated." if (
+                target_hwnd and _is_uipi_blocked(target_hwnd)
+            ) else "SendInput failed to dispatch wheel event."
+            log.warning(
+                "[TOOL] scroll | SendInput returned 0 dir=%s tick=%d/%d target='%s'",
+                norm,
+                idx + 1,
+                steps,
+                target_title,
+            )
+            return ToolResult(False, reason, verified=False, reason=reason)
+        if idx < steps - 1:
+            time.sleep(_SCROLL_TICK_DELAY_S)
+
+    log.info(
+        "[TOOL] scroll | dir=%s notches=%d delta=%+d target='%s' cursor_moved=%s",
+        norm,
+        steps,
+        total_delta,
+        target_title,
+        cursor_moved,
+    )
+    return ToolResult(
+        True,
+        f"Scrolled {norm}",
+        verified=True,
+        data={
+            "direction": norm,
+            "notches": steps,
+            "delta": total_delta,
+            "target": target_title,
+            "cursor_moved": cursor_moved,
+        },
+    )
 
 
 def media_control(action):

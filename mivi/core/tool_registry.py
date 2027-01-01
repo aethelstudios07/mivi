@@ -59,7 +59,7 @@ def _build_domain_schemas() -> dict[str, dict[str, str]]:
         "input_clipboard": {
             "type_text": '{"text": string, "press_enter": optional bool, "target": optional string}',
             "press_key": '{"key": string}',
-            "scroll": '{"direction": "up"|"down"|"bottom"|"top"|"page_down"|"page_up", "amount": optional integer}',
+            "scroll": '{"direction": "up"|"down"|"left"|"right"|"bottom"|"top"|"page_down"|"page_up", "amount": optional integer}',
             "paste_from_history": '{"index": integer}  (1 is most recent)',
             "insert_snippet": '{"name": string}',
             "transform_selected_text": '{"instruction": string}',
