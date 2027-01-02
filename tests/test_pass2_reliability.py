@@ -199,5 +199,57 @@ class Task3GeminiTranscribeAndDoctorCheckSttTests(unittest.TestCase):
         self.assertEqual(rc, 1)
 
 
+class Task4ReliableTtsPlaybackTests(unittest.TestCase):
+    def test_tts_never_passes_bytesio_to_pygame_music_load(self) -> None:
+        import inspect
+        import numpy as np
+        from unittest.mock import patch
+
+        src = inspect.getsource(audio_io.TTSPlayer._play_audio_bytes)
+        self.assertNotIn("pygame.mixer.music.load(stream", src)
+
+        player = audio_io.TTSPlayer()
+        loaded_args: list = []
+
+        class _FakeMusic:
+            @staticmethod
+            def load(target, *rest):
+                loaded_args.append((target, rest))
+                assert not hasattr(target, "read"), "Must never pass BytesIO to pygame.mixer.music.load"
+
+            @staticmethod
+            def play():
+                pass
+
+            @staticmethod
+            def get_busy():
+                return False
+
+            @staticmethod
+            def stop():
+                pass
+
+            @staticmethod
+            def unload():
+                pass
+
+        # When PCM decode returns samples, sounddevice.OutputStream path is used directly.
+        played_pcm = []
+        with patch.object(audio_io, "_decode_audio_pcm", return_value=(np.zeros((1000, 1), dtype=np.float32), 24000)), \
+             patch.object(player, "_play_pcm_sounddevice", side_effect=lambda s, sr, *a, **kw: (played_pcm.append((s.shape, sr)), True)[1]):
+            player._play_audio_bytes(b"ID3fake", "mp3", None)
+        self.assertEqual(played_pcm, [((1000, 1), 24000)])
+
+        # When PCM decode is unavailable, fallback writes temp file path (NOT BytesIO) to pygame.
+        with patch.object(audio_io, "_decode_audio_pcm", return_value=None), \
+             patch.object(player, "_ensure_mixer", return_value=True), \
+             patch.object(audio_io.pygame.mixer, "get_init", return_value=True), \
+             patch.object(audio_io.pygame.mixer, "music", _FakeMusic):
+            player._play_audio_bytes(b"ID3fake", "mp3", None)
+        self.assertEqual(len(loaded_args), 1)
+        self.assertIsInstance(loaded_args[0][0], str)
+        self.assertTrue(loaded_args[0][0].endswith(".mp3"))
+
+
 if __name__ == "__main__":
     unittest.main()

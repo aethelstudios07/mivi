@@ -2625,6 +2625,49 @@ def shutdown_edge_tts_loop() -> None:
     _edge_tts_loop.shutdown()
 
 
+def _decode_audio_pcm(audio_bytes: bytes, fmt: str = "mp3") -> tuple[np.ndarray, int] | None:
+    """Decode MP3/WAV bytes in memory to (float32 samples [N, C], samplerate)."""
+    del fmt
+    if not audio_bytes:
+        return None
+    try:
+        samples, sr = sf.read(io.BytesIO(audio_bytes), dtype="float32", always_2d=True)
+        if samples.size > 0 and sr > 0:
+            return samples, int(sr)
+    except Exception:
+        pass
+    # Optional fallback decoders if soundfile cannot decode a specific stream.
+    try:
+        av = importlib.import_module("av")
+        container = av.open(io.BytesIO(audio_bytes))
+        try:
+            resampler = None
+            chunks: list[np.ndarray] = []
+            sr_out = 24000
+            for frame in container.decode(audio=0):
+                sr_out = int(frame.sample_rate or sr_out)
+                if resampler is None:
+                    resampler = av.audio.resampler.AudioResampler(format="flt", layout=frame.layout, rate=sr_out)
+                for res_frame in resampler.resample(frame):
+                    arr = res_frame.to_ndarray()
+                    chunks.append(arr.T.astype(np.float32, copy=False))
+            if chunks:
+                return np.concatenate(chunks, axis=0), sr_out
+        finally:
+            container.close()
+    except Exception:
+        pass
+    try:
+        miniaudio = importlib.import_module("miniaudio")
+        decoded = miniaudio.decode(audio_bytes, output_format=miniaudio.SampleFormat.FLOAT32)
+        arr = np.frombuffer(decoded.samples, dtype=np.float32).reshape(-1, int(decoded.nchannels))
+        if arr.size > 0 and decoded.sample_rate > 0:
+            return arr.copy(), int(decoded.sample_rate)
+    except Exception:
+        pass
+    return None
+
+
 class TTSPlayer:
     """Low-latency TTS player with phrase cache, persistent edge-tts loop, pipelining, and optional piper_local."""
 
@@ -2936,6 +2979,43 @@ class TTSPlayer:
             log.info("[AUDIO] TTS cache pre-warmed %d phrase(s).", warmed)
         return warmed
 
+    def _play_pcm_sounddevice(
+        self,
+        samples: np.ndarray,
+        samplerate: int,
+        cancel_event: threading.Event | None,
+        on_start: Callable[[], None] | None = None,
+    ) -> bool:
+        """Stream decoded float32 PCM via sounddevice.OutputStream with <25ms barge-in response."""
+        try:
+            arr = np.asarray(samples, dtype=np.float32)
+            if arr.ndim == 1:
+                arr = arr.reshape(-1, 1)
+            channels = max(1, int(arr.shape[1]))
+            block = max(256, min(1024, int(samplerate * 0.025)))
+            with sd.OutputStream(samplerate=int(samplerate), channels=channels, dtype="float32") as out_stream:
+                if on_start is not None:
+                    try:
+                        on_start()
+                    except Exception:
+                        pass
+                total = int(arr.shape[0])
+                offset = 0
+                while offset < total:
+                    if self._is_aborted(cancel_event):
+                        try:
+                            out_stream.abort()
+                        except Exception:
+                            pass
+                        return True
+                    end = min(total, offset + block)
+                    out_stream.write(arr[offset:end])
+                    offset = end
+            return True
+        except Exception as exc:
+            log.debug("[AUDIO] sounddevice PCM playback unavailable (%s); using temp-file pygame fallback", exc)
+            return False
+
     def _play_audio_bytes(
         self,
         audio_bytes: bytes,
@@ -2945,28 +3025,29 @@ class TTSPlayer:
     ) -> None:
         if not audio_bytes or self._is_aborted(cancel_event):
             return
+
+        clean_fmt = "wav" if fmt == "wav" else "mp3"
+        decoded = _decode_audio_pcm(audio_bytes, clean_fmt)
+        if decoded is not None:
+            samples, sr = decoded
+            if self._play_pcm_sounddevice(samples, sr, cancel_event, on_start=on_start):
+                return
+
         if not self._ensure_mixer():
             return
 
-        clean_fmt = "wav" if fmt == "wav" else "mp3"
+        # Temp-file fallback only — never pass raw BytesIO into pygame.mixer.music.load on Windows.
         temp_path: Path | None = None
         try:
-            stream = io.BytesIO(audio_bytes)
+            fd, raw_path = tempfile.mkstemp(suffix=f".{clean_fmt}", prefix="mivi_")
+            os.close(fd)
+            temp_path = Path(raw_path)
+            temp_path.write_bytes(audio_bytes)
             with self._mixer_lock:
                 if self._is_aborted(cancel_event):
                     return
-                try:
-                    self._active_stream = stream
-                    pygame.mixer.music.load(stream, clean_fmt)
-                except pygame.error:
-                    # Fallback only for SDL_mixer builds that reject file-like buffers.
-                    self._active_stream = None
-                    fd, raw_path = tempfile.mkstemp(suffix=f".{clean_fmt}", prefix="mivi_")
-                    os.close(fd)
-                    temp_path = Path(raw_path)
-                    temp_path.write_bytes(audio_bytes)
-                    pygame.mixer.music.load(str(temp_path))
-
+                self._active_stream = None
+                pygame.mixer.music.load(str(temp_path))
                 pygame.mixer.music.play()
             if on_start is not None:
                 try:
