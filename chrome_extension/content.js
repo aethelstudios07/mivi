@@ -893,8 +893,8 @@
       if (isElementCovered(el, rect, vw, vh)) continue;
 
       const label = elementLabel(el).slice(0, 120);
-      const bx = Math.max(4, Math.min(vw - 28, Math.round(rect.left)));
-      const by = Math.max(4, Math.min(vh - 24, Math.round(rect.top)));
+      const bx = Math.max(0, Math.min(Math.max(0, vw - 24), Math.round(rect.left)));
+      const by = Math.max(0, Math.min(Math.max(0, vh - 20), Math.round(rect.top)));
       candidates.push({
         el,
         bx,
@@ -941,10 +941,14 @@
       return { ok: true, count: 0, items: [] };
     }
 
+    const rootEl = document.documentElement;
+    if (!rootEl) {
+      return { ok: false, reason: "Document root not available." };
+    }
     const host = document.createElement("div");
     host.id = OVERLAY_ROOT_ID;
     host.style.cssText =
-      "position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483647;margin:0;padding:0;border:0;background:transparent;";
+      "position:fixed;top:0;left:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483647;margin:0;padding:0;border:0;background:transparent;";
     const shadow = host.attachShadow({ mode: "open" });
 
     const items = [];
@@ -957,9 +961,9 @@
       badge.style.cssText =
         `position:fixed;left:${entry.bx}px;top:${entry.by}px;min-width:24px;height:20px;padding:0 5px;` +
         "display:flex;align-items:center;justify-content:center;box-sizing:border-box;" +
-        "background:rgba(13,14,18,0.92);color:#FFFFFF;border:1.5px solid #F5F7FA;" +
-        "border-radius:6px;font:700 11px/1 'Segoe UI',system-ui,sans-serif;" +
-        "pointer-events:none;box-shadow:0 1px 4px rgba(0,0,0,0.45);";
+        "background:#FFE600;color:#000000;border:2px solid #000000;" +
+        "border-radius:4px;font:800 12px/1 'Segoe UI',system-ui,sans-serif;" +
+        "pointer-events:none;box-shadow:0 1px 3px rgba(0,0,0,0.5);";
       shadow.appendChild(badge);
       items.push({
         index,
@@ -968,7 +972,7 @@
         href: entry.href,
       });
     }
-    (document.documentElement || document.body).appendChild(host);
+    rootEl.appendChild(host);
 
     const onScrollOrResize = () => hideDomNumbers();
     const onKeyDown = (ev) => {

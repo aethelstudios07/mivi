@@ -56,7 +56,7 @@ class TypeInBrowserTests(unittest.TestCase):
             ok, msg = tools.type_text("hello world", target="gemini")
         self.assertTrue(ok)
         self.assertEqual(msg, "Typed: hello world")
-        bridge_fn.assert_called_once_with("hello world", press_enter=False, target="gemini")
+        bridge_fn.assert_called_once_with("hello world", press_enter=False, foreground_title="Gemini - Google Chrome")
         uia_fn.assert_not_called()
         vis_fn.assert_not_called()
         hotkey_fn.assert_not_called()

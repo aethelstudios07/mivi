@@ -106,7 +106,7 @@ class FuzzyAliasesAndDisambiguationTests(unittest.TestCase):
         self.assertEqual(self._route("close github tab")["actions"], [{"tool": "chrome_tab_action", "args": {"action": "close", "target": "github"}}])
 
     def test_close_this_tab_closes_tab(self):
-        self.assertEqual(self._route("close this tab")["actions"], [{"tool": "chrome_tab_action", "args": {"action": "close"}}])
+        self.assertEqual(self._route("close this tab")["actions"], [{"tool": "chrome_tab_action", "args": {"action": "close_current"}}])
 
     def test_close_domain_closes_tab(self):
         self.assertEqual(self._route("close github.com")["actions"], [{"tool": "chrome_tab_action", "args": {"action": "close", "target": "github.com"}}])

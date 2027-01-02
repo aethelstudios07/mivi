@@ -427,18 +427,48 @@ async function handleRpc(method, params) {
     }
     return { id: after.id, title: after.title || tab.title, url: after.url || tab.url, verified: true };
   }
-  if (method === "close_tab") {
-    const resolved = await resolveTab(params);
-    if (!resolved.ok) {
-      return resolved;
+  if (method === "close_all_tabs") {
+    let winTabs = [];
+    if (chrome.windows && typeof chrome.windows.getLastFocused === "function") {
+      try {
+        const win = await chrome.windows.getLastFocused({
+          populate: true,
+          windowTypes: ["normal", "app", "popup"],
+        });
+        winTabs = (win && win.tabs) || [];
+      } catch {
+        winTabs = [];
+      }
     }
-    const tab = resolved.tab;
+    if (!winTabs.length) {
+      const active = await getActiveTab(params.foreground_title || "");
+      const all = await chrome.tabs.query({ windowId: active.windowId });
+      winTabs = all || [];
+    }
+    const ids = winTabs.map((t) => t && t.id).filter((id) => typeof id === "number");
+    if (!ids.length) {
+      return { ok: false, reason: "No open tabs found in active Chrome window." };
+    }
+    await chrome.tabs.remove(ids);
+    return { ok: true, closed: ids.length, verified: true };
+  }
+  if (method === "close_tab") {
+    let tab;
+    if (params.current === true) {
+      tab = await getActiveTab(params.foreground_title || "");
+    } else {
+      const resolved = await resolveTab(params);
+      if (!resolved.ok) {
+        return resolved;
+      }
+      tab = resolved.tab;
+    }
     await chrome.tabs.remove(tab.id);
     const remaining = await chrome.tabs.query({});
     if (remaining.some((t) => t.id === tab.id)) {
       return { ok: false, reason: `Tab '${tab.title}' remained open after close request.` };
     }
-    return { id: tab.id, title: tab.title, url: tab.url, verified: true };
+    return { ok: true, id: tab.id, title: tab.title, url: tab.url, verified: true };
   }
   if (method === "new_tab") {
     const rawUrl = String(params.url || "").trim();
@@ -623,7 +653,7 @@ async function handleRpc(method, params) {
       tab = await getActiveTab(params.foreground_title || "");
     }
     if (!tab || !isHttpUrl(tab.url || "")) {
-      return { ok: false, reason: "Active Chrome tab is not an http(s) webpage." };
+      return { ok: false, reason: "Active Chrome tab is not an http(s) webpage.", url: (tab && tab.url) || "" };
     }
     const res = await sendToTab(tab.id, {
       action: "show_dom_numbers",

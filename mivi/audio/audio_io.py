@@ -1797,6 +1797,7 @@ class AudioManager:
                 no_speech_start = self._cap_no_speech_start
                 last_voice = self._cap_last_voice
                 speech_started = self._cap_speech_started
+                speech_start = self._cap_speech_start
                 max_vad = self._cap_max_vad_prob
             now = time.monotonic()
             elapsed = now - started
@@ -1821,7 +1822,11 @@ class AudioManager:
                     f"{max_vad:.3f}" if max_vad is not None else "none",
                 )
                 return False
-            if speech_started and last_voice and now - last_voice >= float(_cfg.VAD_SILENCE_STOP_SECONDS):
+            utt_len = max(0.0, now - speech_start) if (speech_started and speech_start) else 0.0
+            silence_limit = float(_cfg.VAD_SILENCE_STOP_SECONDS)
+            if utt_len >= 4.0:
+                silence_limit = max(silence_limit, float(getattr(_cfg, "VAD_SILENCE_STOP_LONG_SECONDS", 1.1)))
+            if speech_started and last_voice and now - last_voice >= silence_limit:
                 with self._lock:
                     self._cap_exit_reason = "silence_auto_submit"
                 log.info(
@@ -2395,11 +2400,22 @@ _elevenlabs_cooldown_until = 0.0
 
 TTS_PREWARM_PHRASES: tuple[str, ...] = (
     "Done.",
+    "Clicked 1.",
+    "Clicked 2.",
+    "Clicked 3.",
+    "Scrolled down.",
+    "Scrolled up.",
+    "Scrolling stopped.",
+    "Opened Chrome.",
+    "Opened Gemini.",
+    "Closed tab.",
+    "Closed Chrome.",
     "Switched to Chrome.",
     "Switched to Notepad.",
     "Switched window.",
     "Screenshot saved.",
     "Pasted.",
+    "Sleeping.",
     "Going to sleep.",
     "Listening.",
     "Cancelled.",
@@ -2411,6 +2427,119 @@ TTS_PREWARM_PHRASES: tuple[str, ...] = (
     "Muted.",
     "Unmuted.",
 )
+_ROUTINE_EXACT_PHRASES: frozenset[str] = frozenset({
+    "done",
+    "ok",
+    "okay",
+    "listening",
+    "sleeping",
+    "going to sleep",
+    "going back to sleep",
+    "cancelled",
+    "canceled",
+    "confirmed",
+    "numbers hidden",
+    "showing numbers",
+    "scrolled down",
+    "scrolled up",
+    "scrolled left",
+    "scrolled right",
+    "scrolling stopped",
+    "scrolling paused",
+    "scrolling resumed",
+    "closed tab",
+    "closed chrome tab",
+    "closed all tabs",
+    "opened new chrome tab",
+    "opened chrome",
+    "opened gemini",
+    "closed chrome",
+    "pasted",
+    "screenshot saved",
+    "muted",
+    "unmuted",
+    "switched window",
+    "recording started",
+    "recording stopped",
+})
+_ROUTINE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:clicked|pressed|selected)\s+\d+$"),
+    re.compile(r"^showing\s+\d+\s+numbers?$"),
+    re.compile(r"^(?:opened|closed|switched to)\s+[a-z0-9 ]{1,24}(?:\s+tab|\s+window\(s\))?$"),
+    re.compile(r"^closed\s+\d+\s+[a-z0-9 ]{1,20}\s+(?:tab|window)\(s\)$"),
+    re.compile(r"^done\s*[—-]\s*.{1,32}(?:opened|focused|closed)$"),
+    re.compile(r"^auto-scrolling\s+(?:up|down)(?:\s+at speed\s+[1-5])?$"),
+)
+_EARCON_PCM: np.ndarray | None = None
+
+
+def is_routine_confirmation(text: str) -> bool:
+    """Return True for short routine confirmations that must never block on network edge-tts."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip().lower()).rstrip(".!?")
+    if not cleaned or len(cleaned) > 56:
+        return False
+    if cleaned in _ROUTINE_EXACT_PHRASES:
+        return True
+    return any(pat.fullmatch(cleaned) for pat in _ROUTINE_PATTERNS)
+
+
+def _get_earcon_pcm() -> np.ndarray:
+    global _EARCON_PCM
+    if _EARCON_PCM is None:
+        sr = 24000
+        n = int(sr * 0.014)  # 14ms subtle confirmation tick
+        t = np.linspace(0.0, 0.014, n, endpoint=False, dtype=np.float32)
+        env = np.hanning(n).astype(np.float32)
+        _EARCON_PCM = (np.sin(2.0 * np.pi * 880.0 * t) * env * 0.06).reshape(-1, 1)
+    return _EARCON_PCM
+
+
+def _play_earcon_nonblocking() -> None:
+    if is_test_run():
+        return
+
+    def _run() -> None:
+        try:
+            sd.play(_get_earcon_pcm(), samplerate=24000, blocking=False)
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, name="MiviEarcon", daemon=True).start()
+
+
+def _synthesize_sapi_wav(text: str) -> bytes | None:
+    """Best-effort local Windows SAPI fallback returning WAV bytes (never blocks on network)."""
+    if os.name != "nt" or is_test_run():
+        return None
+    temp_path: Path | None = None
+    try:
+        import pythoncom
+        import win32com.client
+
+        pythoncom.CoInitialize()
+        try:
+            fd, raw_path = tempfile.mkstemp(suffix=".wav", prefix="mivi_sapi_")
+            os.close(fd)
+            temp_path = Path(raw_path)
+            stream = win32com.client.Dispatch("SAPI.SpFileStream")
+            voice = win32com.client.Dispatch("SAPI.SpVoice")
+            stream.Open(str(temp_path), 3)  # SSFMCreateForWrite
+            voice.AudioOutputStream = stream
+            voice.Speak(text)
+            stream.Close()
+            data = temp_path.read_bytes()
+            return data if data else None
+        finally:
+            pythoncom.CoUninitialize()
+    except Exception as exc:
+        log.debug("[AUDIO] Local SAPI fallback unavailable: %s", exc)
+        return None
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 _TTS_CACHE_MAX_MEM_ENTRIES = 64
 _TTS_CACHE_MAX_TEXT_LEN = 140
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
@@ -2863,19 +2992,25 @@ class TTSPlayer:
         return buf.getvalue()
 
     def _synthesize_edge_tts(
-        self, text: str, cancel_event: threading.Event | None
+        self, text: str, cancel_event: threading.Event | None, *, timeout_s: float | None = None
     ) -> bytes | None:
+        raw_ms = float(getattr(_cfg, "EDGE_TTS_TIMEOUT_MS", 1500))
+        limit_s = max(0.2, float(timeout_s) if timeout_s is not None else (raw_ms / 1000.0))
         try:
             mp3_bytes = _edge_tts_loop.run_coro(
                 self._edge_tts_collect(text, cancel_event),
-                timeout=20.0,
+                timeout=limit_s,
             )
             if not mp3_bytes:
                 return None
             log.info("[AUDIO] TTS synthesized via edge-tts (%s)", _cfg.EDGE_TTS_VOICE)
             return mp3_bytes
         except Exception as exc:
-            log.error("[AUDIO] edge-tts error: %s", exc)
+            log.warning(
+                "[AUDIO] edge-tts timed out/failed after %.2fs (%s); falling back to local SAPI/silent pill",
+                limit_s,
+                type(exc).__name__,
+            )
             return None
 
     def _synthesize_cached(
@@ -2939,6 +3074,11 @@ class TTSPlayer:
             audio_bytes = self._synthesize_edge_tts(clean, cancel_event)
             used_provider = "edge_tts"
             fmt = "mp3"
+            if not audio_bytes and not self._is_aborted(cancel_event):
+                sapi_wav = _synthesize_sapi_wav(clean)
+                if sapi_wav:
+                    log.info("[AUDIO] TTS synthesized via local Windows SAPI fallback")
+                    return sapi_wav, "wav", "sapi_local", False
 
         if not audio_bytes or self._is_aborted(cancel_event):
             return None
@@ -3121,6 +3261,29 @@ class TTSPlayer:
 
             sentences = split_tts_sentences(spoken)
             if not sentences:
+                return
+
+            # Never block on networked edge-tts for short routine confirmations.
+            if bool(getattr(_cfg, "ROUTINE_CONFIRMATIONS_SILENT", True)) and is_routine_confirmation(spoken):
+                use_cache = bool(_cfg.TTS_CACHE_ENABLED) and len(spoken) <= _TTS_CACHE_MAX_TEXT_LEN
+                cached_hit: tuple[bytes, str] | None = None
+                if use_cache:
+                    for prov in (self._provider, "edge_tts"):
+                        key = tts_cache_key(prov, self._voice_for_provider(prov), "default", spoken)
+                        cached_hit = _tts_cache_get(key)
+                        if cached_hit is not None:
+                            break
+                if cached_hit is not None:
+                    log.info("[AUDIO] TTS routine confirmation instant cache hit (<20ms)")
+                    self._play_segment(cached_hit[0], cached_hit[1], cancel_event, on_start=on_playback_start)
+                    return
+                log.info("[AUDIO] Routine confirmation bypassed network edge-tts (pill text only): %r", spoken)
+                _play_earcon_nonblocking()
+                if on_playback_start is not None:
+                    try:
+                        on_playback_start()
+                    except Exception:
+                        pass
                 return
 
             t0 = time.monotonic()

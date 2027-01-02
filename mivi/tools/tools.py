@@ -1120,7 +1120,12 @@ def _verify_foreground_for_input(
         )
     hint = str(target_hint or "").strip().lower()
     if hint in {"gemini", "chatgpt", "codex", "chrome"}:
-        if fg_proc and fg_proc not in {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"} and hint not in fg_proc:
+        if (
+            fg_proc
+            and fg_proc not in {"chrome.exe", "chrome_proxy.exe", "msedge.exe", "brave.exe", "firefox.exe"}
+            and hint not in fg_proc
+            and hint not in fg_title_l
+        ):
             return (
                 False,
                 f"Refused to send input to '{hint}': '{fg_proc}' ({fg_title or 'untitled'}) is focused instead.",
@@ -1311,6 +1316,44 @@ def _match_windows_fuzzy(name: str) -> list[Any]:
     return matched
 
 
+def _list_visible_chrome_windows() -> list[tuple[int, str]]:
+    """Return visible top-level titled Chrome browser (hwnd, title) pairs, skipping helpers."""
+    if os.name != "nt":
+        return []
+    out: list[tuple[int, str]] = []
+    try:
+        import win32con
+        import win32gui
+
+        def _enum(hwnd: int, _extra: Any) -> bool:
+            try:
+                if not win32gui.IsWindowVisible(hwnd):
+                    return True
+                title = (win32gui.GetWindowText(hwnd) or "").strip()
+                if not title or title.lower() == "mivi":
+                    return True
+                ex_style = int(win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE))
+                if ex_style & win32con.WS_EX_TOOLWINDOW:
+                    return True
+                left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+                if right <= left or bottom <= top:
+                    return True
+                pid = _hwnd_to_pid(hwnd)
+                if not pid or pid == os.getpid():
+                    return True
+                pname = psutil.Process(pid).name().lower()
+                if pname in {"chrome.exe", "chrome_proxy.exe"}:
+                    out.append((int(hwnd), title))
+            except Exception:
+                pass
+            return True
+
+        win32gui.EnumWindows(_enum, None)
+    except Exception:
+        return []
+    return out
+
+
 def close_app(name: str) -> tuple[bool, str]:
     from mivi.tools.native_apps import normalize_app_key
 
@@ -1319,6 +1362,29 @@ def close_app(name: str) -> tuple[bool, str]:
         return False, "Please specify an app to close."
     app_key = _canonical_app_name(raw)
     norm_key = normalize_app_key(app_key)
+
+    # Dedicated clean multi-window close for Chrome (WM_CLOSE only, skip hidden helpers, verify 2s).
+    if app_key == "chrome" and os.name == "nt":
+        chrome_hwnds = _list_visible_chrome_windows()
+        if chrome_hwnds:
+            import win32gui
+
+            sent = 0
+            for hwnd, _title in chrome_hwnds:
+                try:
+                    win32gui.PostMessage(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+                    sent += 1
+                except Exception:
+                    pass
+            if sent:
+                deadline = time.monotonic() + 2.0
+                remaining = chrome_hwnds
+                while time.monotonic() < deadline:
+                    time.sleep(0.15)
+                    remaining = _list_visible_chrome_windows()
+                    if not remaining:
+                        return True, f"Closed {sent} chrome window(s)."
+                return False, f"Sent close to chrome, but {len(remaining)} window(s) remained open."
 
     # 1. Close matching visible windows cleanly via WM_CLOSE and verify closure.
     windows = _match_windows_fuzzy(app_key)
@@ -1497,6 +1563,39 @@ def _close_named_chrome_tab(windows, target: str, cancel_event=None, close=True)
 def chrome_tab_action(action: str, target: str | None = None,
                       cancel_event: threading.Event | None = None) -> tuple[bool, str]:
     act = (action or "").strip().lower()
+    if act in {"close_all", "close_all_tabs"}:
+        try:
+            import mivi.tools.chrome_bridge as chrome_bridge
+
+            if chrome_bridge.is_connected():
+                ok_all, res_all = chrome_bridge.close_all_tabs()
+                if ok_all:
+                    closed_n = res_all.get("closed") if isinstance(res_all, dict) else None
+                    msg = f"Closed {closed_n} tab(s)." if closed_n else "Closed all tabs."
+                    return True, msg
+                return False, str(res_all)
+        except Exception as exc:
+            return False, f"Couldn't close all tabs: {exc}"
+        return close_app("chrome")
+
+    if act in {"close_current"} or (act in {"close", "close_tab"} and not target):
+        try:
+            import mivi.tools.chrome_bridge as chrome_bridge
+
+            if chrome_bridge.is_connected():
+                ok_cur, res_cur = chrome_bridge.close_tab(current=True)
+                if ok_cur:
+                    return True, "Closed Chrome tab."
+                return False, str(res_cur)
+        except Exception:
+            pass
+        # Fallback Ctrl+W ONLY when Chrome is already focused.
+        fg_now = get_active_window_context()
+        if str(fg_now.get("process") or "").strip().lower() in {"chrome.exe", "chrome_proxy.exe"}:
+            pyautogui.hotkey("ctrl", "w")
+            return True, "Closed Chrome tab."
+        return False, "Chrome is not focused and the extension bridge is disconnected."
+
     if act in {"close", "switch"} and target:
         import mivi.tools.chrome_control as chrome_control
         import mivi.tools.chrome_bridge as chrome_bridge
@@ -1600,6 +1699,10 @@ def _try_browser_prompt_input(
     press_enter: bool,
     target_hint: str,
     is_chrome: bool,
+    *,
+    allow_bridge: bool = True,
+    bridge_target: str | None = None,
+    foreground_title: str = "",
 ) -> tuple[bool, str] | None:
     """Try (a) Chrome extension type_in_page, (b) UIA fill, (c) Vision prompt click."""
     from mivi.core.logger_setup import get_logger
@@ -1607,22 +1710,24 @@ def _try_browser_prompt_input(
     log = get_logger("tools")
     target_hint = _sanitize_target_hint(target_hint)
     # (a) Chrome Extension Bridge direct DOM insertion (Angular/React/Quill safe).
-    try:
-        import mivi.tools.chrome_bridge as chrome_bridge
+    if allow_bridge:
+        try:
+            import mivi.tools.chrome_bridge as chrome_bridge
 
-        if chrome_bridge.is_connected():
-            ok, res = chrome_bridge.type_in_page(
-                content,
-                press_enter=press_enter,
-                target=target_hint or None,
-            )
-            if ok:
-                preview = content if len(content) <= 28 else content[:25] + "..."
-                log.info("[TOOL] type_text handled via (a) chrome_bridge.type_in_page (target=%r)", target_hint)
-                return True, f"Typed: {preview}"
-            log.info("[TOOL] (a) chrome_bridge.type_in_page missed (%s); trying UIA.", res)
-    except Exception as exc:
-        log.debug("[TOOL] chrome_bridge.type_in_page error: %s", exc)
+            if chrome_bridge.is_connected():
+                kwargs: dict[str, Any] = {"press_enter": press_enter}
+                if bridge_target:
+                    kwargs["target"] = bridge_target
+                if foreground_title:
+                    kwargs["foreground_title"] = foreground_title
+                ok, res = chrome_bridge.type_in_page(content, **kwargs)
+                if ok:
+                    preview = content if len(content) <= 28 else content[:25] + "..."
+                    log.info("[TOOL] type_text handled via (a) chrome_bridge.type_in_page (target=%r)", bridge_target or target_hint)
+                    return True, f"Typed: {preview}"
+                log.info("[TOOL] (a) chrome_bridge.type_in_page missed (%s); trying UIA.", res)
+        except Exception as exc:
+            log.debug("[TOOL] chrome_bridge.type_in_page error: %s", exc)
 
     # (b) Local Windows UI Automation EditControl fill.
     try:
@@ -1681,12 +1786,13 @@ def type_text(
     proc = str(active_win.get("process") or "").lower()
     title = str(active_win.get("title") or "")
     title_l = title.lower()
-    is_chrome = proc == "chrome.exe"
+    is_chrome = proc in {"chrome.exe", "chrome_proxy.exe", "msedge.exe"}
     if not target_hint:
         for site in ("gemini", "chatgpt", "codex"):
             if site in title_l:
                 target_hint = site
                 break
+    fg_matches_target = bool(target_hint and target_hint in title_l)
 
     # In Chrome, typing a bare URL/domain with Enter navigates via new_tab/open_url or Ctrl+L address bar.
     if is_chrome and press_enter and _looks_like_domain_url(content):
@@ -1710,8 +1816,19 @@ def type_text(
                 return ToolResult(False, f"Address-bar navigation failed: {exc}", verified=False, reason=str(exc))
 
     # When targeting Chrome or a chat site (Gemini/ChatGPT/Codex), prefer DOM/UIA/Vision focus first.
+    # If a standalone PWA window (e.g. gemini.exe) is already foreground, keep focus there instead of jumping to Chrome!
     if is_chrome or target_hint in {"gemini", "chatgpt", "codex", "chrome"}:
-        handled = _try_browser_prompt_input(content, press_enter, target_hint, is_chrome)
+        standalone_pwa_fg = bool(fg_matches_target and not is_chrome and target_hint in {"gemini", "chatgpt", "codex"})
+        bridge_target = None if (fg_matches_target and is_chrome) else (target_hint or None)
+        handled = _try_browser_prompt_input(
+            content,
+            press_enter,
+            target_hint,
+            is_chrome,
+            allow_bridge=not standalone_pwa_fg,
+            bridge_target=bridge_target,
+            foreground_title=title if (fg_matches_target and is_chrome) else "",
+        )
         if handled is not None:
             return handled
 

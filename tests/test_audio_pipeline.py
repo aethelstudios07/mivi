@@ -523,6 +523,7 @@ class TtsLowLatencyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cache_dir = Path(tmp) / "tts_cache"
             with patch.object(config, "TTS_PROVIDER", "edge_tts"), \
+                 patch.object(config, "ROUTINE_CONFIRMATIONS_SILENT", False), \
                  patch.object(config, "TTS_CACHE_ENABLED", True), \
                  patch.object(config, "TTS_CACHE_DIR", cache_dir):
                 player = audio_io.TTSPlayer()

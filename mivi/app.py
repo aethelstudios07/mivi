@@ -1175,6 +1175,14 @@ class MiviController:
 
     def toggle_active_mode(self) -> None:
         """Route F8 strictly on key-down with lock + debounce and full state logging."""
+        # Immediately halt active continuous auto-scroll on F8 press.
+        try:
+            import mivi.tools.auto_scroll as auto_scroll_mod
+
+            if auto_scroll_mod.is_active():
+                auto_scroll_mod.stop("f8")
+        except Exception:
+            pass
         with self._f8_lock:
             now = time.monotonic()
             debounce_s = max(0.0, float(_cfg.F8_DEBOUNCE_MS) / 1000.0)
@@ -1579,10 +1587,10 @@ class MiviController:
         except Exception:
             pass
         with self._lock:
-            if self._f8_held or self._shutting_down:
+            if self._shutting_down:
                 return
-            self._f8_held = True
-        # Run outside the Windows keyboard hook thread so it never blocks
+        # Run outside the Windows hotkey callback thread so it never blocks.
+        # Debouncing is enforced inside toggle_active_mode() via _f8_lock + F8_DEBOUNCE_MS.
         threading.Thread(target=self.toggle_active_mode, daemon=True).start()
 
     def _on_ptt_up(self, event) -> None:
@@ -2006,9 +2014,11 @@ class MiviController:
         with self._lock:
             provider = self._provider
         active_window = get_active_window_context()
+        overlay_fn = getattr(getattr(self, "_number_overlay", None), "is_visible", None)
+        overlay_visible = bool(overlay_fn()) if callable(overlay_fn) else None
         fast_plan = ({"reply": "Journal entry saved.", "actions": [
             {"tool": "log_journal", "args": {"text": transcript}}]}
-            if journal_capture else route_fast(transcript))
+            if journal_capture else route_fast(transcript, number_overlay_visible=overlay_visible))
         from_fast_route = fast_plan is not None
         if fast_plan is not None:
             log.info("[FAST] Matched local route.")
@@ -2135,6 +2145,16 @@ class MiviController:
 
                 tool_name = str(action.get("tool") or "")
                 tool_args = action.get("args") or {}
+                if tool_name == "open_url" and "google.com/search" in str(tool_args.get("url") or "").lower():
+                    from mivi.core.fast_router import is_likely_misheard_short_command
+
+                    if is_likely_misheard_short_command(transcript):
+                        reason = "Skipped Google Search for likely misheard short command."
+                        log.warning("[ROUTER] %s (transcript=%r)", reason, transcript)
+                        failures.append(reason)
+                        last_status = reason
+                        self._pill.state_changed.emit("error", transcript, reason)
+                        continue
                 last_domain = TOOL_TO_DOMAIN.get(tool_name, last_domain)
                 if tool_name in _DESTRUCTIVE_QUESTION_TOOLS and is_interrogative_without_destructive_verb(transcript):
                     reason = f"Blocked '{tool_name}' on an interrogative phrase without a close/delete verb."
@@ -2469,6 +2489,21 @@ class MiviController:
                             log.info("[OVERLAY] Showing %d Chrome DOM badge(s) for hwnd=%s tab=%s", len(entries), hwnd, tab_id)
                             msg = f"Showing {len(entries)} numbers."
                             self._pill.state_changed.emit("speaking", transcript, msg)
+                            if not skip_tts and should_speak_reply(from_text=from_text, untrusted=False):
+                                self._speak_with_barge_in(msg, session_id, cancel_event, allow_barge_in=True)
+                            if not self._is_stale(session_id, cancel_event):
+                                self._pill.collapse_requested.emit(2400)
+                            return
+                        res_text = str(dom_res or "").lower()
+                        restricted_page = (
+                            "not an http(s) webpage" in res_text
+                            or any(s in res_text for s in ("chrome://", "about:", "edge://", "chrome-extension://"))
+                        )
+                        if restricted_page:
+                            msg = "Numbers aren't supported on Chrome system pages; open a website first."
+                            log.info("[OVERLAY] Restricted Chrome page (%s); skipping UIA titlebar fallback", dom_res)
+                            self._pill.emotion_requested.emit("confused", 1800)
+                            self._pill.state_changed.emit("error", transcript, msg)
                             if not skip_tts and should_speak_reply(from_text=from_text, untrusted=False):
                                 self._speak_with_barge_in(msg, session_id, cancel_event, allow_barge_in=True)
                             if not self._is_stale(session_id, cancel_event):

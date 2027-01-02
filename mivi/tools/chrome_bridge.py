@@ -592,7 +592,30 @@ def switch_tab(target_or_id: str | int, timeout: float = 2.5) -> tuple[bool, Any
     return _bridge_instance.call("switch_tab", params, timeout=timeout)
 
 
-def close_tab(target_or_id: str | int, timeout: float = 2.5) -> tuple[bool, Any]:
+def close_all_tabs(
+    foreground_title: str = "",
+    timeout: float = 3.0,
+) -> tuple[bool, Any]:
+    params: dict[str, Any] = {}
+    fg = _active_browser_foreground_title(foreground_title)
+    if fg:
+        params["foreground_title"] = fg
+    return _bridge_instance.call("close_all_tabs", params, timeout=timeout)
+
+
+def close_tab(
+    target_or_id: str | int | None = None,
+    timeout: float = 2.5,
+    *,
+    current: bool = False,
+    foreground_title: str = "",
+) -> tuple[bool, Any]:
+    if current or target_or_id is None:
+        params: dict[str, Any] = {"current": True}
+        fg = _active_browser_foreground_title(foreground_title)
+        if fg:
+            params["foreground_title"] = fg
+        return _bridge_instance.call("close_tab", params, timeout=timeout)
     params = {"id": target_or_id} if isinstance(target_or_id, int) else {"target": str(target_or_id)}
     return _bridge_instance.call("close_tab", params, timeout=timeout)
 
