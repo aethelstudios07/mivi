@@ -1,4 +1,4 @@
-﻿.env
+.env
 .env.*
 !.env.example
 config.yaml
@@ -7,6 +7,7 @@ credentials.json
 token.json
 *client_secret*.json
 notes/
+data/
 logs/
 wa_profile/
 MiviChromeProfile/
@@ -17,3 +18,5 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 *.log
+*.wav
+*.mp4

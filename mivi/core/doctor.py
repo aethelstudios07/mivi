@@ -423,6 +423,63 @@ def _check_plugins_and_bridge() -> None:
         _report("PASS", "Chrome bridge port", f"127.0.0.1:{port} is free and ready")
 
 
+def _build_silent_wav_bytes(seconds: float = 1.0, sample_rate: int = 16000) -> bytes:
+    """Generate a tiny 1-second 16 kHz mono PCM16 WAV buffer for STT diagnostics."""
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    frames = max(1, int(sample_rate * seconds))
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x00\x00" * frames)
+    return buf.getvalue()
+
+
+def _check_stt_chain() -> int:
+    """Probe every configured STT stage in models.stt.order with a 1-second silent WAV."""
+    import mivi.audio.audio_io as audio_io
+    import mivi.core.config as config
+
+    wav_bytes = _build_silent_wav_bytes(seconds=1.0, sample_rate=16000)
+    print("Mivi STT Chain Diagnostics")
+    print("=" * 40)
+    failures = 0
+    for provider in list(getattr(config, "STT_ORDER", None) or []):
+        name = str(provider or "").strip().lower()
+        try:
+            if name == "groq_turbo":
+                text = audio_io._transcribe_groq_provider(
+                    wav_bytes, "groq_turbo", config.STT_GROQ_TURBO_MODEL
+                )
+                detail = f"OK ({config.STT_GROQ_TURBO_MODEL}, text={text!r})"
+            elif name == "groq_large":
+                text = audio_io._transcribe_groq_provider(
+                    wav_bytes, "groq_large", config.STT_GROQ_LARGE_MODEL
+                )
+                detail = f"OK ({config.STT_GROQ_LARGE_MODEL}, text={text!r})"
+            elif name == "gemini_transcribe":
+                text = audio_io._transcribe_gemini_provider(wav_bytes)
+                detail = f"OK ({config.STT_GEMINI_MODEL}, text={text!r})"
+            elif name == "local_whisper":
+                text = audio_io._transcribe_offline_faster_whisper(
+                    wav_bytes, config.STT_LOCAL_MODEL
+                )
+                detail = f"OK ({config.STT_LOCAL_MODEL}, text={text!r})"
+            else:
+                _report("WARN", f"STT {name}", "Unknown provider key")
+                continue
+            _report("PASS", f"STT {name}", detail)
+        except Exception as exc:
+            failures += 1
+            msg = str(exc).strip().splitlines()[0][:180] if str(exc).strip() else type(exc).__name__
+            _report("FAIL", f"STT {name}", msg)
+    print("=" * 40)
+    return 1 if failures else 0
+
+
 def _check_network_services() -> None:
     import requests
     import mivi.core.config as config
@@ -512,7 +569,15 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Non-destructively merge missing keys from config.example.yaml into config.yaml.",
     )
+    parser.add_argument(
+        "--check-stt",
+        action="store_true",
+        help="Probe every configured STT provider in models.stt.order with a 1s WAV buffer.",
+    )
     args = parser.parse_args(argv)
+
+    if args.check_stt:
+        return _check_stt_chain()
 
     if args.sync_config:
         try:

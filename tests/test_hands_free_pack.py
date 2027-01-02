@@ -387,7 +387,8 @@ class DictationTests(unittest.TestCase):
             get_active_window=lambda: win_doc,
             transcribe_fn=lambda *a, **kw: "",
         )
-        with patch("mivi.audio.dictation.pyperclip.paste", side_effect=fake_paste_clip), \
+        with patch("mivi.tools.tools.clipboard_has_non_text", return_value=False), \
+             patch("mivi.audio.dictation.pyperclip.paste", side_effect=fake_paste_clip), \
              patch("mivi.audio.dictation.pyperclip.copy", side_effect=fake_copy_clip), \
              patch("mivi.audio.dictation.pyautogui.hotkey") as hotkey_mock, \
              patch("mivi.audio.dictation.pyautogui.press") as press_mock, \

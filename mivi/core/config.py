@@ -24,6 +24,11 @@ load_dotenv(BASE_DIR / ".env")
 CONFIG_FILE = BASE_DIR / "config.yaml"
 CONFIG_EXAMPLE_FILE = BASE_DIR / "config.example.yaml"
 
+_DEFAULT_STT_PROMPT = (
+    "Open YouTube, open Chrome, focus Gemini, switch to Gemini, switch to Antigravity, "
+    "open WhatsApp, close tab, close Extensions tab, show numbers, hide numbers, press 2, "
+    "keep scrolling, pause scroll, stop scrolling, sleep."
+)
 _DEFAULT_WHISPER_PROMPT = (
     "Open Chrome, close tab, switch tab, what tabs are open, which tabs are open, "
     "switch window, switch to Chrome, scroll to the bottom, paste screenshot, "
@@ -46,10 +51,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "audio": {
         "language": "en",
         "vad_speech_threshold": 0.55,
-        "min_voice_rms": 0.0015,
-        "max_auto_floor": 0.0060,
-        "ambient_multiplier": 2.5,
-        "silence_timeout": 1.1,
+        "min_voice_rms": 0.0012,
+        "ambient_multiplier": 1.4,
+        "post_tts_settle_ms": 300,
+        "silence_timeout": 0.75,
+        "silence_timeout_long": 1.1,
         "no_speech_timeout_seconds": 6.0,
         "max_listen_seconds": 12.0,
         "stt_min_rms": 0.0012,
@@ -59,7 +65,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "wakeword_model": "models/hey_mivi.onnx",
         "wakeword_phrase": "hey mivi",
         "tts_provider": "edge_tts",
+        "edge_tts_timeout_ms": 1500,
+        "routine_confirmations_silent": True,
         "tts_cache_enabled": True,
+        "tts_cache_dir": "data/tts_cache",
         "tts_cache_max_files": 250,
         "piper_model": "models/piper/en_US-amy-medium.onnx",
         "use_elevenlabs": False,
@@ -70,6 +79,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "barge_in_rms_threshold": 0.045,
         "silent_text_replies": True,
         "show_rec_badge": False,
+        "stt_prompt": _DEFAULT_STT_PROMPT,
         "whisper_prompt": _DEFAULT_WHISPER_PROMPT,
     },
     "models": {
@@ -133,6 +143,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "groq_large": "whisper-large-v3",
             "gemini_model": "gemini-transcribe-1",
             "gemini_backup_model": "gemini-3.8-flash",
+            "language_codes": [],
+            "custom_vocabulary": [
+                "show numbers",
+                "hide numbers",
+                "start dictation",
+                "stop dictation",
+                "switch profile",
+                "miniplayer",
+                "theater mode",
+                "auto scroll",
+            ],
             "local_model": "tiny.en",
             "cooldown_seconds_on_429": 900,
         },
@@ -330,11 +351,13 @@ WAKEWORD_ENABLED = True
 WAKEWORD_MODEL = "models/hey_mivi.onnx"
 WAKEWORD_PHRASE = "hey mivi"
 VAD_SPEECH_THRESHOLD = 0.55
-MIN_VOICE_RMS = 0.0015
-MAX_AUTO_FLOOR = 0.0060
-AMBIENT_MULTIPLIER = 2.5
-PROXIMITY_MULTIPLIER = 2.5
-VAD_SILENCE_STOP_SECONDS = 1.1
+MIN_VOICE_RMS = 0.0012
+MAX_AUTO_FLOOR = 0.0060  # retained for backwards compatibility; no longer rigidly clamps adaptive floor
+AMBIENT_MULTIPLIER = 1.4
+PROXIMITY_MULTIPLIER = 1.4
+POST_TTS_SETTLE_MS = 300
+VAD_SILENCE_STOP_SECONDS = 0.75
+VAD_SILENCE_STOP_LONG_SECONDS = 1.1
 NO_SPEECH_TIMEOUT_SECONDS = 6.0
 MAX_LISTEN_SECONDS = 12.0
 STT_MIN_RMS = 0.0012
@@ -348,18 +371,23 @@ STT_ORDER: list[str] = ["groq_turbo", "groq_large", "gemini_transcribe", "local_
 STT_GROQ_TURBO_MODEL = "whisper-large-v3-turbo"
 STT_GROQ_LARGE_MODEL = "whisper-large-v3"
 STT_GEMINI_MODEL = "gemini-transcribe-1"
+STT_LANGUAGE_CODES: list[str] = []
+STT_CUSTOM_VOCABULARY: list[str] = []
 STT_GEMINI_BACKUP_MODEL = "gemini-3.8-flash"
 STT_LOCAL_MODEL = "tiny.en"
 STT_COOLDOWN_SECONDS_ON_429 = 900
 WHISPER_PROMPT = _DEFAULT_WHISPER_PROMPT
-GROQ_STT_PROMPT = WHISPER_PROMPT
+STT_PROMPT = _DEFAULT_STT_PROMPT
+GROQ_STT_PROMPT = STT_PROMPT
 ELEVENLABS_MODEL_ID = "eleven_flash_v2_5"
 ELEVENLABS_DEFAULT_VOICE_ID = "JBFqnCBsd6RMkjVDRZzb"
 EDGE_TTS_VOICE = "en-IN-NeerjaNeural"
 TTS_PROVIDER = "edge_tts"
+EDGE_TTS_TIMEOUT_MS = 1500
+ROUTINE_CONFIRMATIONS_SILENT = True
 TTS_CACHE_ENABLED = True
 TTS_CACHE_MAX_FILES = 250
-TTS_CACHE_DIR = NOTES_DIR / "tts_cache"
+TTS_CACHE_DIR = BASE_DIR / "data" / "tts_cache"
 PIPER_MODEL = "models/piper/en_US-amy-medium.onnx"
 USE_ELEVENLABS = False
 GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -465,14 +493,15 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     global NOTES_DIR, JOURNAL_DIR, LISTS_DIR, WA_PROFILE_DIR
     global STT_LANGUAGE, RECORDING_TAIL_SECONDS, PRE_ROLL_SECONDS
     global WAKEWORD_ENABLED, WAKEWORD_MODEL, WAKEWORD_PHRASE
-    global VAD_SPEECH_THRESHOLD, MIN_VOICE_RMS, MAX_AUTO_FLOOR, AMBIENT_MULTIPLIER, PROXIMITY_MULTIPLIER
-    global VAD_SILENCE_STOP_SECONDS, NO_SPEECH_TIMEOUT_SECONDS, MAX_LISTEN_SECONDS, STT_MIN_RMS
+    global VAD_SPEECH_THRESHOLD, MIN_VOICE_RMS, MAX_AUTO_FLOOR, AMBIENT_MULTIPLIER, PROXIMITY_MULTIPLIER, POST_TTS_SETTLE_MS
+    global VAD_SILENCE_STOP_SECONDS, VAD_SILENCE_STOP_LONG_SECONDS, NO_SPEECH_TIMEOUT_SECONDS, MAX_LISTEN_SECONDS, STT_MIN_RMS
     global BARGE_IN_ENABLED, BARGE_IN_RMS_THRESHOLD, SILENT_TEXT_REPLIES, SHOW_REC_BADGE
-    global GROQ_STT_URL, GROQ_STT_MODEL, WHISPER_PROMPT, GROQ_STT_PROMPT
+    global GROQ_STT_URL, GROQ_STT_MODEL, WHISPER_PROMPT, STT_PROMPT, GROQ_STT_PROMPT
     global STT_ORDER, STT_GROQ_TURBO_MODEL, STT_GROQ_LARGE_MODEL
     global STT_GEMINI_MODEL, STT_GEMINI_BACKUP_MODEL, STT_LOCAL_MODEL, STT_COOLDOWN_SECONDS_ON_429
+    global STT_LANGUAGE_CODES, STT_CUSTOM_VOCABULARY
     global ELEVENLABS_MODEL_ID, ELEVENLABS_DEFAULT_VOICE_ID, EDGE_TTS_VOICE, USE_ELEVENLABS
-    global TTS_PROVIDER, TTS_CACHE_ENABLED, TTS_CACHE_MAX_FILES, TTS_CACHE_DIR, PIPER_MODEL
+    global TTS_PROVIDER, EDGE_TTS_TIMEOUT_MS, ROUTINE_CONFIRMATIONS_SILENT, TTS_CACHE_ENABLED, TTS_CACHE_MAX_FILES, TTS_CACHE_DIR, PIPER_MODEL
     global GEMINI_MODEL, GEMINI_BACKUP_MODEL, GEMINI_LIVE_MODEL
     global GROQ_BASE_URL, GROQ_LLM_MODEL, GROQ_BACKUP_MODEL
     global OPENROUTER_BASE_URL, OPENROUTER_MODEL
@@ -564,7 +593,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     JOURNAL_DIR = NOTES_DIR / "journal"
     LISTS_DIR = NOTES_DIR / "lists"
     WA_PROFILE_DIR = NOTES_DIR / "wa_profile"
-    TTS_CACHE_DIR = NOTES_DIR / "tts_cache"
+    TTS_CACHE_DIR = _resolve_path(audio.get("tts_cache_dir") or "data/tts_cache", BASE_DIR / "data" / "tts_cache")
     RECORDINGS_DIR = _resolve_path(capture.get("recordings_dir") or "notes/recordings", NOTES_DIR / "recordings")
 
     raw_dirs = paths.get("allowed_dirs")
@@ -613,13 +642,18 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     VAD_SPEECH_THRESHOLD = float(
         _env_override("VAD_SPEECH_THRESHOLD", str(audio.get("vad_speech_threshold", 0.55)))
     )
-    MIN_VOICE_RMS = float(audio.get("min_voice_rms", 0.0015))
+    MIN_VOICE_RMS = float(audio.get("min_voice_rms", 0.0012))
     MAX_AUTO_FLOOR = float(audio.get("max_auto_floor", 0.0060))
     AMBIENT_MULTIPLIER = float(
-        audio.get("ambient_multiplier", audio.get("proximity_multiplier", 2.5))
+        audio.get("ambient_multiplier", audio.get("proximity_multiplier", 1.4))
     )
     PROXIMITY_MULTIPLIER = AMBIENT_MULTIPLIER
-    VAD_SILENCE_STOP_SECONDS = float(audio.get("silence_timeout", 1.1))
+    try:
+        POST_TTS_SETTLE_MS = max(0, min(1500, int(audio.get("post_tts_settle_ms", 300))))
+    except (TypeError, ValueError):
+        POST_TTS_SETTLE_MS = 300
+    VAD_SILENCE_STOP_SECONDS = float(audio.get("silence_timeout", 0.75))
+    VAD_SILENCE_STOP_LONG_SECONDS = float(audio.get("silence_timeout_long", 1.1))
     NO_SPEECH_TIMEOUT_SECONDS = float(audio.get("no_speech_timeout_seconds", 6.0))
     MAX_LISTEN_SECONDS = float(audio.get("max_listen_seconds", 12.0))
     STT_MIN_RMS = float(audio.get("stt_min_rms", 0.0012))
@@ -630,7 +664,8 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     SILENT_TEXT_REPLIES = bool(audio.get("silent_text_replies", True))
     SHOW_REC_BADGE = bool(audio.get("show_rec_badge", False))
     WHISPER_PROMPT = str(audio.get("whisper_prompt") or _DEFAULT_WHISPER_PROMPT).strip()
-    GROQ_STT_PROMPT = WHISPER_PROMPT
+    STT_PROMPT = str(audio.get("stt_prompt") or audio.get("whisper_prompt") or _DEFAULT_STT_PROMPT).strip()
+    GROQ_STT_PROMPT = STT_PROMPT
     ELEVENLABS_MODEL_ID = str(audio.get("elevenlabs_model_id") or "eleven_flash_v2_5").strip()
     ELEVENLABS_DEFAULT_VOICE_ID = str(
         audio.get("elevenlabs_default_voice_id") or "JBFqnCBsd6RMkjVDRZzb"
@@ -644,6 +679,11 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     else:
         TTS_PROVIDER = "edge_tts"
     USE_ELEVENLABS = TTS_PROVIDER == "elevenlabs"
+    try:
+        EDGE_TTS_TIMEOUT_MS = max(250, min(15000, int(audio.get("edge_tts_timeout_ms", 1500))))
+    except (TypeError, ValueError):
+        EDGE_TTS_TIMEOUT_MS = 1500
+    ROUTINE_CONFIRMATIONS_SILENT = bool(audio.get("routine_confirmations_silent", True))
     TTS_CACHE_ENABLED = bool(audio.get("tts_cache_enabled", True))
     try:
         TTS_CACHE_MAX_FILES = max(1, min(2000, int(audio.get("tts_cache_max_files", 250))))
@@ -663,6 +703,15 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     STT_GROQ_LARGE_MODEL = str(stt.get("groq_large") or "whisper-large-v3").strip()
     STT_GEMINI_MODEL = str(stt.get("gemini_model") or "gemini-transcribe-1").strip()
     STT_GEMINI_BACKUP_MODEL = str(stt.get("gemini_backup_model") or "gemini-3.8-flash").strip()
+    raw_langs = stt.get("language_codes")
+    STT_LANGUAGE_CODES = [
+        str(code).strip() for code in (raw_langs if isinstance(raw_langs, list) else []) if str(code).strip()
+    ]
+    raw_vocab = stt.get("custom_vocabulary")
+    if isinstance(raw_vocab, list):
+        STT_CUSTOM_VOCABULARY = [str(term).strip() for term in raw_vocab if str(term).strip()]
+    else:
+        STT_CUSTOM_VOCABULARY = list(DEFAULT_CONFIG["models"]["stt"]["custom_vocabulary"])
     STT_LOCAL_MODEL = str(stt.get("local_model") or "tiny.en").strip()
     try:
         STT_COOLDOWN_SECONDS_ON_429 = max(1, int(stt.get("cooldown_seconds_on_429", 900)))

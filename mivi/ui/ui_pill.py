@@ -6,6 +6,7 @@ import ctypes
 import math
 import os
 import random
+import sys
 import time
 from collections import deque
 from typing import Callable
@@ -638,6 +639,7 @@ class MiviPill(QWidget):
     dictating_indicator_requested = pyqtSignal(bool)
     auto_scroll_indicator_requested = pyqtSignal(bool, str, int, bool)
     stop_scroll_requested = pyqtSignal()
+    hotkey_triggered = pyqtSignal(int)
     stop_recording_requested = pyqtSignal()
     record_toggled = pyqtSignal()
 
@@ -1297,6 +1299,8 @@ class MiviPill(QWidget):
         if os.name != "nt":
             return
         state = ctypes.windll.user32.GetAsyncKeyState
+        state.argtypes = [ctypes.c_int]
+        state.restype = ctypes.c_short
         buttons = (1 if state(0x01) & 0x8000 else 0) | (2 if state(0x02) & 0x8000 else 0)
         esc_pressed = bool(state(0x1B) & 0x8000)
         outside_click = bool(buttons & ~self._outside_buttons) and not self.geometry().contains(QCursor.pos())

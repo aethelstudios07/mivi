@@ -14,10 +14,11 @@ hotkeys:
 audio:
   language: "en"
   vad_speech_threshold: 0.55
-  min_voice_rms: 0.0015
-  max_auto_floor: 0.0060
-  ambient_multiplier: 2.5
-  silence_timeout: 1.1
+  min_voice_rms: 0.0012
+  ambient_multiplier: 1.4
+  post_tts_settle_ms: 300
+  silence_timeout: 0.75
+  silence_timeout_long: 1.1
   no_speech_timeout_seconds: 6.0
   max_listen_seconds: 12.0
   stt_min_rms: 0.0012
@@ -27,7 +28,10 @@ audio:
   wakeword_model: "models/hey_mivi.onnx"
   wakeword_phrase: "hey mivi"
   tts_provider: "edge_tts"
+  edge_tts_timeout_ms: 1500
+  routine_confirmations_silent: true
   tts_cache_enabled: true
+  tts_cache_dir: "data/tts_cache"
   tts_cache_max_files: 250
   piper_model: "models/piper/en_US-amy-medium.onnx"
   use_elevenlabs: false
@@ -38,6 +42,7 @@ audio:
   barge_in_rms_threshold: 0.045
   silent_text_replies: true
   show_rec_badge: false
+  stt_prompt: "Open YouTube, open Chrome, focus Gemini, switch to Gemini, switch to Antigravity, open WhatsApp, close tab, close Extensions tab, show numbers, hide numbers, press 2, keep scrolling, pause scroll, stop scrolling, sleep."
   whisper_prompt: >-
     Open Chrome, close tab, switch tab, what tabs are open, which tabs are open,
     switch window, switch to Chrome, scroll to the bottom, paste screenshot,
@@ -93,6 +98,17 @@ models:
     groq_large: "whisper-large-v3"
     gemini_model: "gemini-transcribe-1"
     gemini_backup_model: "gemini-3.8-flash"
+    # Empty list = auto-detect + multilingual / Hinglish code-switching.
+    language_codes: []
+    custom_vocabulary:
+      - "show numbers"
+      - "hide numbers"
+      - "start dictation"
+      - "stop dictation"
+      - "switch profile"
+      - "miniplayer"
+      - "theater mode"
+      - "auto scroll"
     local_model: "tiny.en"
     cooldown_seconds_on_429: 900
   gemini_live:

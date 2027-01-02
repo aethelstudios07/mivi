@@ -14,7 +14,7 @@ log = get_logger("auto_scroll")
 
 SPEED_PROFILES: dict[int, dict[str, float | int]] = {
     1: {"dom_px_per_sec": 28.0, "native_notches": 1, "native_interval": 1.6},
-    2: {"dom_px_per_sec": 55.0, "native_notches": 1, "native_interval": 0.9},
+    2: {"dom_px_per_sec": 55.0, "native_notches": 1, "native_interval": 0.35},
     3: {"dom_px_per_sec": 95.0, "native_notches": 1, "native_interval": 0.5},
     4: {"dom_px_per_sec": 160.0, "native_notches": 1, "native_interval": 0.25},
     5: {"dom_px_per_sec": 260.0, "native_notches": 2, "native_interval": 0.22},
@@ -238,7 +238,7 @@ class AutoScrollManager:
 
         use_dom = False
         tab_id: int | None = None
-        if target_proc == "chrome.exe":
+        if target_proc in {"chrome.exe", "chrome_proxy.exe", "msedge.exe"}:
             use_dom, tab_id = _select_chrome_http_tab(target_title)
 
         if use_dom:

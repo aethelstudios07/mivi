@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
+from typing import Callable
 
 
 def _enable_dpi_awareness() -> None:
@@ -18,14 +19,42 @@ def _enable_dpi_awareness() -> None:
     if os.name != "nt":
         return
     try:
+        from ctypes import wintypes
+
+        set_ctx = ctypes.windll.user32.SetProcessDpiAwarenessContext
+        set_ctx.argtypes = [ctypes.c_void_p]
+        set_ctx.restype = wintypes.BOOL
         # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == -4
-        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        set_ctx(ctypes.c_void_p(-4))
         return
     except Exception:
         pass
     try:
+        set_aware = ctypes.windll.shcore.SetProcessDpiAwareness
+        set_aware.argtypes = [ctypes.c_int]
+        set_aware.restype = ctypes.c_long  # HRESULT
         # PROCESS_PER_MONITOR_DPI_AWARE == 2
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        set_aware(2)
+    except Exception:
+        pass
+
+
+def _configure_hotkey_win32_types() -> None:
+    """Explicitly declare 64-bit-safe argtypes/restype for Win32 hotkey APIs."""
+    if os.name != "nt":
+        return
+    try:
+        from ctypes import wintypes
+
+        reg = ctypes.windll.user32.RegisterHotKey
+        reg.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+        reg.restype = wintypes.BOOL
+        unreg = ctypes.windll.user32.UnregisterHotKey
+        unreg.argtypes = [wintypes.HWND, ctypes.c_int]
+        unreg.restype = wintypes.BOOL
+        gle = ctypes.windll.kernel32.GetLastError
+        gle.argtypes = []
+        gle.restype = wintypes.DWORD
     except Exception:
         pass
 
@@ -39,8 +68,40 @@ log = setup_logging()
 install_crash_hooks(log)
 
 import keyboard
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import QAbstractNativeEventFilter, QTimer
 from PyQt6.QtWidgets import QApplication
+
+_CHROME_BRIDGE_PROCESSES: frozenset[str] = frozenset({
+    "chrome.exe",
+    "chrome_proxy.exe",
+    "msedge.exe",
+})
+
+
+class Win32HotkeyEventFilter(QAbstractNativeEventFilter):
+    """GUI-thread Win32 WM_HOTKEY event filter immune to widget HWND changes."""
+
+    def __init__(self, on_hotkey: Callable[[int], None]) -> None:
+        super().__init__()
+        self._on_hotkey = on_hotkey
+
+    def nativeEventFilter(self, eventType, message):  # noqa: N802
+        if sys.platform == "win32" and eventType in (b"windows_dispatcher_MSG", b"windows_generic_MSG"):
+            try:
+                if message is not None:
+                    addr = int(message)
+                    if addr:
+                        from ctypes import wintypes
+
+                        msg = wintypes.MSG.from_address(addr)
+                        if msg.message == 0x0312:  # WM_HOTKEY
+                            hk_id = int(msg.wParam)
+                            log.info("[HOTKEY] WM_HOTKEY received id=%d", hk_id)
+                            self._on_hotkey(hk_id)
+                            return True, 0
+            except Exception as exc:
+                log.debug("[HOTKEY] nativeEventFilter error: %s", exc)
+        return False, 0
 
 from mivi.audio.audio_io import (
     AudioManager,
@@ -83,6 +144,7 @@ from mivi.ui.number_overlay import (
     DEFAULT_WALK_TIMEOUT_SECONDS,
     NumberOverlayController,
 )
+from mivi.core.safety import SESSION_TAINT_TOOLS
 from mivi.core.session_memory import SessionMemory
 from mivi.core.state_manager import (
     PendingActionStore,
@@ -207,6 +269,70 @@ def release_single_instance_mutex(handle) -> None:
         pass
 
 
+_MOD_ALT = 0x0001
+_MOD_CONTROL = 0x0002
+_MOD_SHIFT = 0x0004
+_MOD_WIN = 0x0008
+_MOD_NOREPEAT = 0x4000
+
+_VK_SPECIAL: dict[str, int] = {
+    "space": 0x20,
+    "enter": 0x0D,
+    "return": 0x0D,
+    "esc": 0x1B,
+    "escape": 0x1B,
+    "tab": 0x09,
+    "backspace": 0x08,
+    "delete": 0x2E,
+    "del": 0x2E,
+    "insert": 0x2D,
+    "home": 0x24,
+    "end": 0x23,
+    "pageup": 0x21,
+    "pagedown": 0x22,
+    "left": 0x25,
+    "up": 0x26,
+    "right": 0x27,
+    "down": 0x28,
+}
+
+
+def parse_win32_hotkey(spec: str) -> tuple[int, int] | None:
+    """Parse a hotkey string (e.g. 'f8', 'shift+f8', 'ctrl+shift+m') to (MOD_*, VK_*)."""
+    raw = str(spec or "").strip().lower()
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.split("+") if p.strip()]
+    if not parts:
+        return None
+    mods = 0
+    key_tok = ""
+    for part in parts:
+        if part in {"ctrl", "control"}:
+            mods |= _MOD_CONTROL
+        elif part == "shift":
+            mods |= _MOD_SHIFT
+        elif part == "alt":
+            mods |= _MOD_ALT
+        elif part in {"win", "windows", "super", "meta"}:
+            mods |= _MOD_WIN
+        elif not key_tok:
+            key_tok = part
+        else:
+            return None
+    if not key_tok:
+        return None
+    if key_tok in _VK_SPECIAL:
+        return mods, _VK_SPECIAL[key_tok]
+    if re.fullmatch(r"f([1-9]|1[0-9]|2[0-4])", key_tok):
+        return mods, 0x6F + int(key_tok[1:])
+    if len(key_tok) == 1 and "a" <= key_tok <= "z":
+        return mods, ord(key_tok.upper())
+    if len(key_tok) == 1 and "0" <= key_tok <= "9":
+        return mods, ord(key_tok)
+    return None
+
+
 class MiviController:
     """Connects global hotkeys, audio I/O, LLM router, tools, and the notch pill UI."""
 
@@ -276,7 +402,12 @@ class MiviController:
         self._pill.reload_config_requested.connect(self.reload_config_and_macros)
         self._pill.stop_recording_requested.connect(self._stop_active_recording)
         self._pill.stop_scroll_requested.connect(self._stop_auto_scroll)
+        self._pill.hotkey_triggered.connect(self._on_win32_hotkey)
         self._pill.record_toggled.connect(self._toggle_screen_recording)
+        self._registered_hotkeys: dict[int, Callable[[], None]] = {}
+        self._hotkey_filter: Win32HotkeyEventFilter | None = None
+        self._hotkey_hwnd = 0
+        self._used_keyboard_fallback = False
         self._pill.set_wake_word_enabled(self._wake_enabled)
         self._pill.set_voice_provider(self._tts.provider)
         self._pill.set_live_mode_enabled(False)
@@ -357,17 +488,68 @@ class MiviController:
         log.info("Right-click pill or tray icon to Quit.")
         log.info("=" * 48)
 
+    def _on_win32_hotkey(self, hk_id: int) -> None:
+        handler = self._registered_hotkeys.get(int(hk_id))
+        if handler is not None:
+            handler()
+
     def _register_hotkeys(self) -> None:
-        try:
-            keyboard.on_press_key(PTT_HOTKEY, self._on_ptt_down, suppress=False)
-            keyboard.on_release_key(PTT_HOTKEY, self._on_ptt_up, suppress=False)
-            if _cfg.CANCEL_SLEEP_HOTKEY:
-                keyboard.add_hotkey(_cfg.CANCEL_SLEEP_HOTKEY, self._on_cancel_sleep_hotkey, suppress=False)
-            keyboard.add_hotkey(KILL_HOTKEY, self._on_kill_hotkey, suppress=False)
-        except Exception as exc:
-            log.error("[ERROR] Failed to register global hotkeys: %s", exc)
-            self._pill.state_changed.emit("error", "", f"Hotkey error: {exc}")
-            self._pill.collapse_requested.emit(4000)
+        specs: list[tuple[int, str, Callable[[], None], bool]] = [
+            (1, PTT_HOTKEY, lambda: self._on_ptt_down(None), True),
+        ]
+        if _cfg.CANCEL_SLEEP_HOTKEY:
+            specs.append((2, _cfg.CANCEL_SLEEP_HOTKEY, self._on_cancel_sleep_hotkey, False))
+        specs.append((3, KILL_HOTKEY, self._on_kill_hotkey, False))
+
+        _configure_hotkey_win32_types()
+        self._hotkey_hwnd = 0
+        self._registered_hotkeys.clear()
+        self._used_keyboard_fallback = False
+
+        if os.name == "nt":
+            app = QApplication.instance()
+            if app is not None and self._hotkey_filter is None:
+                self._hotkey_filter = Win32HotkeyEventFilter(self._pill.hotkey_triggered.emit)
+                app.installNativeEventFilter(self._hotkey_filter)
+
+        for hk_id, raw_spec, handler, _is_ptt in specs:
+            parsed = parse_win32_hotkey(raw_spec)
+            registered_native = False
+            if os.name == "nt" and parsed is not None:
+                mods, vk = parsed
+                try:
+                    ok = bool(ctypes.windll.user32.RegisterHotKey(None, hk_id, mods | _MOD_NOREPEAT, vk))
+                    if ok:
+                        self._registered_hotkeys[hk_id] = handler
+                        registered_native = True
+                        log.info("[HOTKEY] Registered thread-level hotkey '%s' (id=%d).", raw_spec, hk_id)
+                    else:
+                        err_code: object = "unknown"
+                        try:
+                            err_code = int(ctypes.windll.kernel32.GetLastError())
+                        except Exception:
+                            pass
+                        log.warning(
+                            "[HOTKEY] RegisterHotKey failed for '%s' (err=%s); falling back to keyboard",
+                            raw_spec,
+                            err_code,
+                        )
+                except Exception as exc:
+                    log.warning(
+                        "[HOTKEY] RegisterHotKey failed for '%s' (err=%s); falling back to keyboard",
+                        raw_spec,
+                        exc,
+                    )
+
+            if not registered_native:
+                self._used_keyboard_fallback = True
+                try:
+                    keyboard.add_hotkey(raw_spec, handler, suppress=False)
+                    log.info("[HOTKEY] Registered fallback keyboard hook for '%s'.", raw_spec)
+                except Exception as exc:
+                    log.error("[ERROR] Failed to register global hotkey '%s': %s", raw_spec, exc)
+                    self._pill.state_changed.emit("error", "", f"Hotkey error: {exc}")
+                    self._pill.collapse_requested.emit(4000)
 
     def _cleanup_hooks(self) -> None:
         with self._lock:
@@ -405,10 +587,28 @@ class MiviController:
             pass
         cancel_all_timers()
         set_failover_callback(None)
-        try:
-            keyboard.unhook_all()
-        except Exception:
-            pass
+        if os.name == "nt" and self._registered_hotkeys:
+            _configure_hotkey_win32_types()
+            for hk_id in list(self._registered_hotkeys):
+                try:
+                    ctypes.windll.user32.UnregisterHotKey(None, hk_id)
+                except Exception:
+                    pass
+            self._registered_hotkeys.clear()
+        if self._hotkey_filter is not None:
+            try:
+                app = QApplication.instance()
+                if app is not None:
+                    app.removeNativeEventFilter(self._hotkey_filter)
+            except Exception:
+                pass
+            self._hotkey_filter = None
+        if self._used_keyboard_fallback:
+            try:
+                keyboard.unhook_all()
+            except Exception:
+                pass
+            self._used_keyboard_fallback = False
         self._recorder.cancel()
         self._tts.stop()
         shutdown_edge_tts_loop()
@@ -918,8 +1118,9 @@ class MiviController:
             ready = self._recording_ready = threading.Event()
             self._busy = True
 
-        flush_preroll = is_wake
-        settle_ms = 250 if is_wake else 0
+        is_continue = src == "session_continue"
+        flush_preroll = is_wake or is_continue
+        settle_ms = 250 if is_wake else (int(getattr(_cfg, "POST_TTS_SETTLE_MS", 300)) if is_continue else 0)
         if am is not None:
             if hasattr(am, "clear_capture_events"):
                 am.clear_capture_events()
@@ -974,6 +1175,14 @@ class MiviController:
 
     def toggle_active_mode(self) -> None:
         """Route F8 strictly on key-down with lock + debounce and full state logging."""
+        # Immediately halt active continuous auto-scroll on F8 press.
+        try:
+            import mivi.tools.auto_scroll as auto_scroll_mod
+
+            if auto_scroll_mod.is_active():
+                auto_scroll_mod.stop("f8")
+        except Exception:
+            pass
         with self._f8_lock:
             now = time.monotonic()
             debounce_s = max(0.0, float(_cfg.F8_DEBOUNCE_MS) / 1000.0)
@@ -1378,10 +1587,10 @@ class MiviController:
         except Exception:
             pass
         with self._lock:
-            if self._f8_held or self._shutting_down:
+            if self._shutting_down:
                 return
-            self._f8_held = True
-        # Run outside the Windows keyboard hook thread so it never blocks
+        # Run outside the Windows hotkey callback thread so it never blocks.
+        # Debouncing is enforced inside toggle_active_mode() via _f8_lock + F8_DEBOUNCE_MS.
         threading.Thread(target=self.toggle_active_mode, daemon=True).start()
 
     def _on_ptt_up(self, event) -> None:
@@ -1805,16 +2014,16 @@ class MiviController:
         with self._lock:
             provider = self._provider
         active_window = get_active_window_context()
+        overlay_fn = getattr(getattr(self, "_number_overlay", None), "is_visible", None)
+        overlay_visible = bool(overlay_fn()) if callable(overlay_fn) else None
         fast_plan = ({"reply": "Journal entry saved.", "actions": [
             {"tool": "log_journal", "args": {"text": transcript}}]}
-            if journal_capture else route_fast(transcript))
+            if journal_capture else route_fast(transcript, number_overlay_visible=overlay_visible))
         from_fast_route = fast_plan is not None
         if fast_plan is not None:
             log.info("[FAST] Matched local route.")
             plan = fast_plan
         else:
-            if isinstance(active_window, dict) and str(active_window.get("title") or "").strip():
-                self._memory.mark_tainted(f"window:{active_window.get('process') or 'external'}")
             plan = route_command(
                 transcript,
                 cancel_event=cancel_event,
@@ -1912,6 +2121,7 @@ class MiviController:
         displayed = []
         failures: list[str] = []
         turn_saw_untrusted = False
+        turn_tainted_session = False
         enable_voice_stop_wake = (
             _cfg.is_feature_enabled("voice_stop")
             and bool(actions)
@@ -1935,6 +2145,16 @@ class MiviController:
 
                 tool_name = str(action.get("tool") or "")
                 tool_args = action.get("args") or {}
+                if tool_name == "open_url" and "google.com/search" in str(tool_args.get("url") or "").lower():
+                    from mivi.core.fast_router import is_likely_misheard_short_command
+
+                    if is_likely_misheard_short_command(transcript):
+                        reason = "Skipped Google Search for likely misheard short command."
+                        log.warning("[ROUTER] %s (transcript=%r)", reason, transcript)
+                        failures.append(reason)
+                        last_status = reason
+                        self._pill.state_changed.emit("error", transcript, reason)
+                        continue
                 last_domain = TOOL_TO_DOMAIN.get(tool_name, last_domain)
                 if tool_name in _DESTRUCTIVE_QUESTION_TOOLS and is_interrogative_without_destructive_verb(transcript):
                     reason = f"Blocked '{tool_name}' on an interrogative phrase without a close/delete verb."
@@ -1984,8 +2204,12 @@ class MiviController:
                 reason = str(getattr(action_result, "reason", "") or status)
                 if tool_name in UNTRUSTED_TOOLS or getattr(action_result, "untrusted", False):
                     turn_saw_untrusted = True
-                    self._memory.mark_tainted(tool_name)
-                    log.info("[TOOL] Marked turn & session tainted after '%s'", tool_name)
+                    if tool_name in SESSION_TAINT_TOOLS:
+                        turn_tainted_session = True
+                        self._memory.mark_tainted(tool_name)
+                        log.info("[TOOL] Marked turn & session tainted after '%s'", tool_name)
+                    else:
+                        log.info("[TOOL] Marked turn untrusted (session clean) after '%s'", tool_name)
                 if tool_name == "quit_assistant" and effective_ok:
                     return
                 if tool_name in {
@@ -2091,6 +2315,7 @@ class MiviController:
             tool_summary=last_status,
             untrusted=turn_saw_untrusted,
             domain=last_domain,
+            taint_session=turn_tainted_session,
         )
         silent_scroll_adj = (
             not failures
@@ -2225,13 +2450,35 @@ class MiviController:
         proc = str((active_window or {}).get("process") or "").strip().lower()
 
         if tool_name == "show_numbers":
-            # Prefer real DOM numbering on Chrome http(s) webpages when the bridge is connected.
-            if proc == "chrome.exe":
-                try:
-                    import mivi.tools.chrome_bridge as chrome_bridge
+            fg_title = str((active_window or {}).get("title") or "").strip().replace("\n", " ")[:120]
+            bridge_connected = False
+            chrome_bridge_mod = None
+            try:
+                import mivi.tools.chrome_bridge as chrome_bridge_mod
 
-                    if chrome_bridge.is_connected():
-                        ok, dom_res = chrome_bridge.show_dom_numbers(limit=DEFAULT_OVERLAY_LIMIT)
+                bridge_connected = bool(chrome_bridge_mod.is_connected())
+            except Exception as exc:
+                log.debug("[OVERLAY] Failed checking chrome_bridge connection state: %s", exc)
+            is_browser_proc = proc in _CHROME_BRIDGE_PROCESSES
+            trying_path = "chrome_dom" if (is_browser_proc and bridge_connected) else "uia"
+            log.info(
+                "[OVERLAY] show_numbers | fg_proc=%s fg_title='%s' bridge_connected=%s -> trying=%s",
+                proc or "unknown",
+                fg_title,
+                bridge_connected,
+                trying_path,
+            )
+
+            # Prefer real DOM numbering on Chrome/PWA/Edge http(s) windows when the bridge is connected.
+            if is_browser_proc:
+                if not bridge_connected or chrome_bridge_mod is None:
+                    log.info("[OVERLAY] chrome_dom skipped/failed: bridge not connected; falling back to UIA")
+                else:
+                    try:
+                        ok, dom_res = chrome_bridge_mod.show_dom_numbers(
+                            limit=DEFAULT_OVERLAY_LIMIT,
+                            foreground_title=fg_title,
+                        )
                         if ok and isinstance(dom_res, dict) and dom_res.get("ok") and int(dom_res.get("count") or 0) > 0:
                             tab_id = dom_res.get("tabId")
                             entries = self._number_overlay.set_dom_overlay(
@@ -2247,20 +2494,40 @@ class MiviController:
                             if not self._is_stale(session_id, cancel_event):
                                 self._pill.collapse_requested.emit(2400)
                             return
-                        log.info("[OVERLAY] Chrome DOM numbering unavailable (%s); falling back to UIA.", dom_res)
-                except Exception as exc:
-                    log.info("[OVERLAY] Chrome DOM numbering error (%s); falling back to UIA.", exc)
+                        res_text = str(dom_res or "").lower()
+                        restricted_page = (
+                            "not an http(s) webpage" in res_text
+                            or any(s in res_text for s in ("chrome://", "about:", "edge://", "chrome-extension://"))
+                        )
+                        if restricted_page:
+                            msg = "Numbers aren't supported on Chrome system pages; open a website first."
+                            log.info("[OVERLAY] Restricted Chrome page (%s); skipping UIA titlebar fallback", dom_res)
+                            self._pill.emotion_requested.emit("confused", 1800)
+                            self._pill.state_changed.emit("error", transcript, msg)
+                            if not skip_tts and should_speak_reply(from_text=from_text, untrusted=False):
+                                self._speak_with_barge_in(msg, session_id, cancel_event, allow_barge_in=True)
+                            if not self._is_stale(session_id, cancel_event):
+                                self._pill.collapse_requested.emit(2400)
+                            return
+                        log.info("[OVERLAY] chrome_dom skipped/failed: %s; falling back to UIA", dom_res)
+                    except Exception as exc:
+                        log.info("[OVERLAY] chrome_dom skipped/failed: %s; falling back to UIA", exc)
 
             import mivi.tools.uia_tools as uia_tools
 
             items = uia_tools.uia_list_elements(
-                max_depth=5,
+                max_depth=10,
                 limit=DEFAULT_OVERLAY_LIMIT,
                 hwnd=hwnd,
                 timeout_seconds=DEFAULT_WALK_TIMEOUT_SECONDS,
             )
             if not items:
-                msg = "No clickable elements found."
+                if proc in {"gemini.exe", "chrome.exe", "chrome_proxy.exe", "msedge.exe", "codex.exe", "chatgpt.exe"} or (
+                    hasattr(uia_tools, "last_walk_was_chromium_blocked") and uia_tools.last_walk_was_chromium_blocked()
+                ):
+                    msg = "This app blocks UI accessibility; use Chrome for numbered clicking."
+                else:
+                    msg = "No clickable elements found."
                 self._pill.emotion_requested.emit("confused", 1800)
                 self._pill.state_changed.emit("error", transcript, msg)
             else:

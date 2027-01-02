@@ -18,7 +18,7 @@ import wave
 from collections import OrderedDict, deque
 import math
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 # Stub optional verifier training helper before openWakeWord is imported so sklearn (~130-145 MB) isn't loaded.
 if "openwakeword.custom_verifier_model" not in sys.modules:
@@ -116,13 +116,24 @@ def update_ambient_from_speech(rms: float, is_speech: bool, vad_prob: float | No
     return get_proximity_floor()
 
 
+def update_idle_ambient_ema(rms: float, vad_prob: float | None = None, alpha: float = 0.02) -> float:
+    """Slowly track ambient noise during quiet IDLE_WAKE frames when Silero VAD confirms non-speech."""
+    if vad_prob is None or float(vad_prob) >= 0.25:
+        return get_ambient_rms()
+    val = max(0.0005, min(0.08, float(rms)))
+    rate = max(0.001, min(0.2, float(alpha)))
+    with _ambient_lock:
+        global _ambient_rms
+        _ambient_rms = max(0.0005, min(0.08, _ambient_rms * (1.0 - rate) + val * rate))
+        return _ambient_rms
+
+
 def get_proximity_floor() -> float:
-    """Return min(max_auto_floor, max(min_voice_rms, ambient_rms * ambient_multiplier))."""
-    raw_floor = max(
+    """Return adaptive floor max(min_voice_rms, ambient_rms * ambient_multiplier) without rigid 0.0060 cap."""
+    return max(
         float(_cfg.MIN_VOICE_RMS),
         get_ambient_rms() * float(_cfg.AMBIENT_MULTIPLIER),
     )
-    return min(float(_cfg.MAX_AUTO_FLOOR), raw_floor)
 
 
 def calibrate_ambient_noise(duration: float = AMBIENT_CALIBRATE_STARTUP_SECONDS) -> float:
@@ -523,12 +534,48 @@ _offline_whisper_models: dict[str, object] = {}
 _offline_whisper_lock = threading.Lock()
 _stt_cooldowns: dict[str, float] = {}
 _stt_cooldown_lock = threading.Lock()
+_GROQ_RPM_SOFT_LIMIT = 8
+_GROQ_RPM_WINDOW_SECONDS = 60.0
+_groq_rpm_lock = threading.Lock()
+_groq_req_times: dict[str, deque[float]] = {
+    "groq_turbo": deque(),
+    "groq_large": deque(),
+}
+
+
+def reset_groq_rpm_windows() -> None:
+    """Clear sliding 60-second Groq STT request timestamp windows (for tests)."""
+    with _groq_rpm_lock:
+        for dq in _groq_req_times.values():
+            dq.clear()
+
+
+def _prune_groq_window_locked(provider: str, now: float) -> deque[float]:
+    dq = _groq_req_times.setdefault(provider, deque())
+    cutoff = now - _GROQ_RPM_WINDOW_SECONDS
+    while dq and dq[0] <= cutoff:
+        dq.popleft()
+    return dq
+
+
+def _groq_rpm_count(provider: str, now: float | None = None) -> int:
+    ts = time.monotonic() if now is None else float(now)
+    with _groq_rpm_lock:
+        return len(_prune_groq_window_locked(provider, ts))
+
+
+def _record_groq_request(provider: str, now: float | None = None) -> None:
+    ts = time.monotonic() if now is None else float(now)
+    with _groq_rpm_lock:
+        dq = _prune_groq_window_locked(provider, ts)
+        dq.append(ts)
 
 
 def reset_stt_cooldowns() -> None:
-    """Clear in-memory STT provider 429 cooldowns (useful for tests or manual retry)."""
+    """Clear in-memory STT provider 429 cooldowns and Groq RPM windows (for tests)."""
     with _stt_cooldown_lock:
         _stt_cooldowns.clear()
+    reset_groq_rpm_windows()
 
 
 def _stt_cooldown_remaining(provider: str) -> float:
@@ -649,13 +696,15 @@ def _transcribe_groq_provider(wav_bytes: bytes, provider_key: str, model_name: s
         raise _SttProviderError("missing GROQ_API_KEY")
 
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
+    stt_prompt = str(getattr(_cfg, "STT_PROMPT", "") or getattr(_cfg, "GROQ_STT_PROMPT", "") or "").strip()
     data = {
         "model": model_name,
         "response_format": "json",
         "language": _cfg.STT_LANGUAGE,
-        "prompt": _cfg.GROQ_STT_PROMPT,
+        "prompt": stt_prompt,
     }
     files = {"file": ("command.wav", wav_bytes, "audio/wav")}
+    _record_groq_request(provider_key)
     log.info(
         "[AUDIO] STT request -> url=%s model=%s lang=%s wav_bytes=%d",
         _cfg.GROQ_STT_URL,
@@ -695,58 +744,123 @@ def _transcribe_groq_provider(wav_bytes: bytes, provider_key: str, model_name: s
     return (payload.get("text") or "").strip()
 
 
+_gemini_stt_lock = threading.Lock()
+_gemini_stt_clients: dict[str, Any] = {}
+
+
+def _get_gemini_stt_client(api_key: str) -> Any:
+    """Reuse persistent google-genai Client instances keyed by API key."""
+    with _gemini_stt_lock:
+        existing = _gemini_stt_clients.get(api_key)
+        if existing is not None:
+            return existing
+        from google import genai
+        from google.genai import types
+
+        http_opts = types.HttpOptions(timeout=20_000, api_version="v1beta")
+        client = genai.Client(api_key=api_key, http_options=http_opts)
+        _gemini_stt_clients[api_key] = client
+        return client
+
+
 def _transcribe_gemini_provider(wav_bytes: bytes) -> str:
-    """Send inline WAV bytes to Google Gemini for exact verbatim transcription."""
+    """Send inline WAV bytes to Google Gemini STT with AudioTranscriptionConfig & fallbacks."""
+    import base64
+
     api_key = _cfg.GEMINI_API_KEY
     if not is_configured_key(api_key):
         raise _SttProviderError("missing GEMINI_API_KEY")
 
-    from google import genai
     from google.genai import types
 
-    client = genai.Client(
-        api_key=api_key,
-        http_options=types.HttpOptions(timeout=20_000),
-    )
-    models = tuple(
-        m for m in dict.fromkeys((
-            str(_cfg.STT_GEMINI_MODEL or "").strip(),
-            str(_cfg.STT_GEMINI_BACKUP_MODEL or "").strip(),
-        )) if m
-    )
-    if not models:
+    client = _get_gemini_stt_client(api_key)
+    primary_model = str(_cfg.STT_GEMINI_MODEL or "gemini-transcribe-1").strip()
+    backup_model = str(_cfg.STT_GEMINI_BACKUP_MODEL or "").strip()
+    lang_codes = list(getattr(_cfg, "STT_LANGUAGE_CODES", None) or [])
+    custom_vocab = list(getattr(_cfg, "STT_CUSTOM_VOCABULARY", None) or [])
+
+    if not primary_model and not backup_model:
         raise _SttProviderError("no Gemini STT models configured")
 
     audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
-    prompt = "Return the exact verbatim transcription of this audio only. No commentary, quotes, or extra text."
     last_exc: Exception | None = None
-    for idx, model_name in enumerate(models):
+
+    def _check_429(exc: Exception) -> None:
+        msg = str(exc)
+        if "429" in msg or "RESOURCE_EXHAUSTED" in msg.upper():
+            wait_s = _parse_retry_after_seconds(
+                None, msg, float(_cfg.STT_COOLDOWN_SECONDS_ON_429)
+            )
+            _set_stt_cooldown("gemini_transcribe", wait_s)
+            raise _SttProviderError("HTTP 429", status_code=429) from exc
+
+    # 1. Primary: generate_content with AudioTranscriptionConfig (when supported by SDK).
+    if primary_model and hasattr(types, "AudioTranscriptionConfig"):
+        tc_kwargs: dict[str, Any] = {}
+        if lang_codes:
+            tc_kwargs["language_codes"] = lang_codes
+        if custom_vocab:
+            tc_kwargs["custom_vocabulary"] = custom_vocab
+        try:
+            gen_cfg = types.GenerateContentConfig(
+                audio_transcription_config=types.AudioTranscriptionConfig(**tc_kwargs)
+            )
+            response = client.models.generate_content(
+                model=primary_model,
+                contents=[audio_part],
+                config=gen_cfg,
+            )
+            return (getattr(response, "text", None) or "").strip()
+        except Exception as exc:
+            _check_429(exc)
+            last_exc = exc
+            log.warning(
+                "[AUDIO] Gemini STT primary generate_content (%s) failed (%s); trying compatibility fallback",
+                primary_model,
+                type(exc).__name__,
+            )
+
+    # 2. Compatibility fallback: interactions.create API.
+    if primary_model and hasattr(client, "interactions"):
+        b64_wav = base64.b64encode(wav_bytes).decode("ascii")
+        trans_cfg: dict[str, Any] = {}
+        if lang_codes:
+            trans_cfg["language_codes"] = lang_codes
+        if custom_vocab:
+            trans_cfg["custom_vocabulary"] = custom_vocab
+        try:
+            interaction = client.interactions.create(
+                model=primary_model,
+                input=[{"type": "audio", "data": b64_wav, "mime_type": "audio/wav"}],
+                generation_config={"transcription_config": trans_cfg},
+            )
+            text = (getattr(interaction, "output_text", None) or "").strip()
+            log.info("[AUDIO] Gemini STT succeeded via interactions API (%s)", primary_model)
+            return text
+        except Exception as exc:
+            _check_429(exc)
+            last_exc = exc
+            log.warning(
+                "[AUDIO] Gemini STT interactions fallback (%s) failed (%s); trying backup model",
+                primary_model,
+                type(exc).__name__,
+            )
+
+    # 3. Backup multimodal prompt model.
+    if backup_model and backup_model != primary_model:
+        prompt = "Return the exact verbatim transcription of this audio only. No commentary, quotes, or extra text."
         try:
             response = client.models.generate_content(
-                model=model_name,
+                model=backup_model,
                 contents=[prompt, audio_part],
                 config=types.GenerateContentConfig(temperature=0.0),
             )
-            text = (response.text or "").strip()
-            if idx:
-                log.info("[AUDIO] Gemini STT succeeded with backup %s", model_name)
-            return text
+            log.info("[AUDIO] Gemini STT succeeded with backup %s", backup_model)
+            return (getattr(response, "text", None) or "").strip()
         except Exception as exc:
+            _check_429(exc)
             last_exc = exc
-            msg = str(exc)
-            if "429" in msg or "RESOURCE_EXHAUSTED" in msg.upper():
-                wait_s = _parse_retry_after_seconds(
-                    None, msg, float(_cfg.STT_COOLDOWN_SECONDS_ON_429)
-                )
-                _set_stt_cooldown("gemini_transcribe", wait_s)
-                raise _SttProviderError("HTTP 429", status_code=429) from exc
-            if idx + 1 < len(models):
-                log.warning(
-                    "[AUDIO] Gemini STT model %s failed (%s); trying backup %s",
-                    model_name,
-                    type(exc).__name__,
-                    models[idx + 1],
-                )
+
     detail = str(last_exc).strip().splitlines()[0][:140] if last_exc else "Gemini STT failed"
     raise _SttProviderError(detail)
 
@@ -856,6 +970,19 @@ def transcribe_audio(
             saw_rate_limit = True
             continue
 
+        if provider in {"groq_turbo", "groq_large"} and idx + 1 < len(chain):
+            rpm_used = _groq_rpm_count(provider)
+            if rpm_used >= _GROQ_RPM_SOFT_LIMIT:
+                next_name = chain[idx + 1]
+                log.info(
+                    "[AUDIO] STT provider %s reached %d req/60s soft limit (>=%d) -> proactively routing to %s",
+                    provider,
+                    rpm_used,
+                    _GROQ_RPM_SOFT_LIMIT,
+                    next_name,
+                )
+                continue
+
         try:
             if provider == "groq_turbo":
                 text = _transcribe_groq_provider(wav_bytes, provider, _cfg.STT_GROQ_TURBO_MODEL)
@@ -944,6 +1071,7 @@ class AudioManager:
 
         # IDLE_WAKE accumulator (512 -> 1280 samples for openWakeWord).
         self._wake_buf = np.empty((0,), dtype=np.int16)
+        self._idle_ema_counter = 0
         self._wake_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=32)
         self._wake_thread: threading.Thread | None = None
         self._wake_enabled = False
@@ -1443,6 +1571,7 @@ class AudioManager:
         if skip_main:
             return
 
+        sample_idle_ema = False
         with self._lock:
             # Maintain 0.3s rolling pre-roll ring buffer across active modes.
             max_samples = round(PRE_ROLL_SECONDS * self._sample_rate)
@@ -1478,6 +1607,8 @@ class AudioManager:
                     while self._wake_buf.size >= WAKEWORD_FRAME_SAMPLES:
                         wake_frames.append(self._wake_buf[:WAKEWORD_FRAME_SAMPLES].copy())
                         self._wake_buf = self._wake_buf[WAKEWORD_FRAME_SAMPLES:].copy()
+                    self._idle_ema_counter += 1
+                    sample_idle_ema = (self._idle_ema_counter % 10 == 0)
             elif mode == AudioMode.CAPTURING:
                 self._level = norm_level
 
@@ -1488,7 +1619,13 @@ class AudioManager:
                 pass
         elif fire_barge_cb is not None:
             threading.Thread(target=fire_barge_cb, daemon=True).start()
-        elif wake_frames:
+        elif mode == AudioMode.IDLE_WAKE:
+            if sample_idle_ema and chunk.size == VAD_CHUNK_SAMPLES:
+                try:
+                    prob = self._get_gate()._vad.probability(chunk)
+                    update_idle_ambient_ema(rms, vad_prob=prob, alpha=0.02)
+                except Exception:
+                    pass
             for wf in wake_frames:
                 try:
                     self._wake_queue.put_nowait(wf)
@@ -1711,6 +1848,7 @@ class AudioManager:
                 no_speech_start = self._cap_no_speech_start
                 last_voice = self._cap_last_voice
                 speech_started = self._cap_speech_started
+                speech_start = self._cap_speech_start
                 max_vad = self._cap_max_vad_prob
             now = time.monotonic()
             elapsed = now - started
@@ -1735,7 +1873,11 @@ class AudioManager:
                     f"{max_vad:.3f}" if max_vad is not None else "none",
                 )
                 return False
-            if speech_started and last_voice and now - last_voice >= float(_cfg.VAD_SILENCE_STOP_SECONDS):
+            utt_len = max(0.0, now - speech_start) if (speech_started and speech_start) else 0.0
+            silence_limit = float(_cfg.VAD_SILENCE_STOP_SECONDS)
+            if utt_len >= 4.0:
+                silence_limit = max(silence_limit, float(getattr(_cfg, "VAD_SILENCE_STOP_LONG_SECONDS", 1.1)))
+            if speech_started and last_voice and now - last_voice >= silence_limit:
                 with self._lock:
                     self._cap_exit_reason = "silence_auto_submit"
                 log.info(
@@ -2309,11 +2451,22 @@ _elevenlabs_cooldown_until = 0.0
 
 TTS_PREWARM_PHRASES: tuple[str, ...] = (
     "Done.",
+    "Clicked 1.",
+    "Clicked 2.",
+    "Clicked 3.",
+    "Scrolled down.",
+    "Scrolled up.",
+    "Scrolling stopped.",
+    "Opened Chrome.",
+    "Opened Gemini.",
+    "Closed tab.",
+    "Closed Chrome.",
     "Switched to Chrome.",
     "Switched to Notepad.",
     "Switched window.",
     "Screenshot saved.",
     "Pasted.",
+    "Sleeping.",
     "Going to sleep.",
     "Listening.",
     "Cancelled.",
@@ -2325,6 +2478,119 @@ TTS_PREWARM_PHRASES: tuple[str, ...] = (
     "Muted.",
     "Unmuted.",
 )
+_ROUTINE_EXACT_PHRASES: frozenset[str] = frozenset({
+    "done",
+    "ok",
+    "okay",
+    "listening",
+    "sleeping",
+    "going to sleep",
+    "going back to sleep",
+    "cancelled",
+    "canceled",
+    "confirmed",
+    "numbers hidden",
+    "showing numbers",
+    "scrolled down",
+    "scrolled up",
+    "scrolled left",
+    "scrolled right",
+    "scrolling stopped",
+    "scrolling paused",
+    "scrolling resumed",
+    "closed tab",
+    "closed chrome tab",
+    "closed all tabs",
+    "opened new chrome tab",
+    "opened chrome",
+    "opened gemini",
+    "closed chrome",
+    "pasted",
+    "screenshot saved",
+    "muted",
+    "unmuted",
+    "switched window",
+    "recording started",
+    "recording stopped",
+})
+_ROUTINE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:clicked|pressed|selected)\s+\d+$"),
+    re.compile(r"^showing\s+\d+\s+numbers?$"),
+    re.compile(r"^(?:opened|closed|switched to)\s+[a-z0-9 ]{1,24}(?:\s+tab|\s+window\(s\))?$"),
+    re.compile(r"^closed\s+\d+\s+[a-z0-9 ]{1,20}\s+(?:tab|window)\(s\)$"),
+    re.compile(r"^done\s*[—-]\s*.{1,32}(?:opened|focused|closed)$"),
+    re.compile(r"^auto-scrolling\s+(?:up|down)(?:\s+at speed\s+[1-5])?$"),
+)
+_EARCON_PCM: np.ndarray | None = None
+
+
+def is_routine_confirmation(text: str) -> bool:
+    """Return True for short routine confirmations that must never block on network edge-tts."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip().lower()).rstrip(".!?")
+    if not cleaned or len(cleaned) > 56:
+        return False
+    if cleaned in _ROUTINE_EXACT_PHRASES:
+        return True
+    return any(pat.fullmatch(cleaned) for pat in _ROUTINE_PATTERNS)
+
+
+def _get_earcon_pcm() -> np.ndarray:
+    global _EARCON_PCM
+    if _EARCON_PCM is None:
+        sr = 24000
+        n = int(sr * 0.014)  # 14ms subtle confirmation tick
+        t = np.linspace(0.0, 0.014, n, endpoint=False, dtype=np.float32)
+        env = np.hanning(n).astype(np.float32)
+        _EARCON_PCM = (np.sin(2.0 * np.pi * 880.0 * t) * env * 0.06).reshape(-1, 1)
+    return _EARCON_PCM
+
+
+def _play_earcon_nonblocking() -> None:
+    if is_test_run():
+        return
+
+    def _run() -> None:
+        try:
+            sd.play(_get_earcon_pcm(), samplerate=24000, blocking=False)
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, name="MiviEarcon", daemon=True).start()
+
+
+def _synthesize_sapi_wav(text: str) -> bytes | None:
+    """Best-effort local Windows SAPI fallback returning WAV bytes (never blocks on network)."""
+    if os.name != "nt" or is_test_run():
+        return None
+    temp_path: Path | None = None
+    try:
+        import pythoncom
+        import win32com.client
+
+        pythoncom.CoInitialize()
+        try:
+            fd, raw_path = tempfile.mkstemp(suffix=".wav", prefix="mivi_sapi_")
+            os.close(fd)
+            temp_path = Path(raw_path)
+            stream = win32com.client.Dispatch("SAPI.SpFileStream")
+            voice = win32com.client.Dispatch("SAPI.SpVoice")
+            stream.Open(str(temp_path), 3)  # SSFMCreateForWrite
+            voice.AudioOutputStream = stream
+            voice.Speak(text)
+            stream.Close()
+            data = temp_path.read_bytes()
+            return data if data else None
+        finally:
+            pythoncom.CoUninitialize()
+    except Exception as exc:
+        log.debug("[AUDIO] Local SAPI fallback unavailable: %s", exc)
+        return None
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 _TTS_CACHE_MAX_MEM_ENTRIES = 64
 _TTS_CACHE_MAX_TEXT_LEN = 140
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
@@ -2377,12 +2643,18 @@ def split_tts_sentences(text: str) -> list[str]:
 
 
 def _tts_disk_cache_allowed(cache_dir: Path) -> bool:
-    """Prevent unit tests from writing into the user's real notes/tts_cache/ directory."""
+    """Prevent unit tests from writing into real data/tts_cache/ or notes/tts_cache/."""
     if not is_test_run():
         return True
     try:
-        real_default = (_cfg.BASE_DIR / "notes" / "tts_cache").resolve()
-        return cache_dir.resolve() != real_default
+        resolved = cache_dir.resolve()
+        for protected in (
+            (_cfg.BASE_DIR / "data" / "tts_cache").resolve(),
+            (_cfg.BASE_DIR / "notes" / "tts_cache").resolve(),
+        ):
+            if resolved == protected:
+                return False
+        return True
     except OSError:
         return False
 
@@ -2537,6 +2809,49 @@ _edge_tts_loop = _EdgeTTSLoop()
 def shutdown_edge_tts_loop() -> None:
     """Stop the persistent background edge-tts event loop cleanly on exit."""
     _edge_tts_loop.shutdown()
+
+
+def _decode_audio_pcm(audio_bytes: bytes, fmt: str = "mp3") -> tuple[np.ndarray, int] | None:
+    """Decode MP3/WAV bytes in memory to (float32 samples [N, C], samplerate)."""
+    del fmt
+    if not audio_bytes:
+        return None
+    try:
+        samples, sr = sf.read(io.BytesIO(audio_bytes), dtype="float32", always_2d=True)
+        if samples.size > 0 and sr > 0:
+            return samples, int(sr)
+    except Exception:
+        pass
+    # Optional fallback decoders if soundfile cannot decode a specific stream.
+    try:
+        av = importlib.import_module("av")
+        container = av.open(io.BytesIO(audio_bytes))
+        try:
+            resampler = None
+            chunks: list[np.ndarray] = []
+            sr_out = 24000
+            for frame in container.decode(audio=0):
+                sr_out = int(frame.sample_rate or sr_out)
+                if resampler is None:
+                    resampler = av.audio.resampler.AudioResampler(format="flt", layout=frame.layout, rate=sr_out)
+                for res_frame in resampler.resample(frame):
+                    arr = res_frame.to_ndarray()
+                    chunks.append(arr.T.astype(np.float32, copy=False))
+            if chunks:
+                return np.concatenate(chunks, axis=0), sr_out
+        finally:
+            container.close()
+    except Exception:
+        pass
+    try:
+        miniaudio = importlib.import_module("miniaudio")
+        decoded = miniaudio.decode(audio_bytes, output_format=miniaudio.SampleFormat.FLOAT32)
+        arr = np.frombuffer(decoded.samples, dtype=np.float32).reshape(-1, int(decoded.nchannels))
+        if arr.size > 0 and decoded.sample_rate > 0:
+            return arr.copy(), int(decoded.sample_rate)
+    except Exception:
+        pass
+    return None
 
 
 class TTSPlayer:
@@ -2734,19 +3049,25 @@ class TTSPlayer:
         return buf.getvalue()
 
     def _synthesize_edge_tts(
-        self, text: str, cancel_event: threading.Event | None
+        self, text: str, cancel_event: threading.Event | None, *, timeout_s: float | None = None
     ) -> bytes | None:
+        raw_ms = float(getattr(_cfg, "EDGE_TTS_TIMEOUT_MS", 1500))
+        limit_s = max(0.2, float(timeout_s) if timeout_s is not None else (raw_ms / 1000.0))
         try:
             mp3_bytes = _edge_tts_loop.run_coro(
                 self._edge_tts_collect(text, cancel_event),
-                timeout=20.0,
+                timeout=limit_s,
             )
             if not mp3_bytes:
                 return None
             log.info("[AUDIO] TTS synthesized via edge-tts (%s)", _cfg.EDGE_TTS_VOICE)
             return mp3_bytes
         except Exception as exc:
-            log.error("[AUDIO] edge-tts error: %s", exc)
+            log.warning(
+                "[AUDIO] edge-tts timed out/failed after %.2fs (%s); falling back to local SAPI/silent pill",
+                limit_s,
+                type(exc).__name__,
+            )
             return None
 
     def _synthesize_cached(
@@ -2810,6 +3131,11 @@ class TTSPlayer:
             audio_bytes = self._synthesize_edge_tts(clean, cancel_event)
             used_provider = "edge_tts"
             fmt = "mp3"
+            if not audio_bytes and not self._is_aborted(cancel_event):
+                sapi_wav = _synthesize_sapi_wav(clean)
+                if sapi_wav:
+                    log.info("[AUDIO] TTS synthesized via local Windows SAPI fallback")
+                    return sapi_wav, "wav", "sapi_local", False
 
         if not audio_bytes or self._is_aborted(cancel_event):
             return None
@@ -2823,11 +3149,13 @@ class TTSPlayer:
         self,
         phrases: tuple[str, ...] = TTS_PREWARM_PHRASES,
         cancel_event: threading.Event | None = None,
+        cache_dir: Path | None = None,
     ) -> int:
-        """Background-friendly pre-warm of frequent short confirmations (never uses ElevenLabs)."""
+        """Load cached confirmations from disk; only synthesize missing phrases via edge-tts/piper."""
         if not _cfg.TTS_CACHE_ENABLED or self.muted:
             return 0
         target_provider = "piper_local" if self._provider == "piper_local" else "edge_tts"
+        loaded_from_disk = 0
         warmed = 0
         for phrase in phrases:
             if self._is_aborted(cancel_event) or self.muted:
@@ -2836,9 +3164,15 @@ class TTSPlayer:
             if not clean or len(clean) > _TTS_CACHE_MAX_TEXT_LEN:
                 continue
             key = tts_cache_key(target_provider, self._voice_for_provider(target_provider), "default", clean)
-            if _tts_cache_get(key) is not None:
+            if _tts_cache_get(key, cache_dir=cache_dir) is not None:
+                loaded_from_disk += 1
                 continue
-            res = self._synthesize_cached(clean, cancel_event, provider_override=target_provider)
+            res = self._synthesize_cached(
+                clean,
+                cancel_event,
+                provider_override=target_provider,
+                cache_dir=cache_dir,
+            )
             if res is not None and not res[3]:
                 warmed += 1
             if cancel_event is not None:
@@ -2846,9 +3180,50 @@ class TTSPlayer:
                     break
             else:
                 time.sleep(0.05)
-        if warmed:
-            log.info("[AUDIO] TTS cache pre-warmed %d phrase(s).", warmed)
+        if loaded_from_disk or warmed:
+            log.info(
+                "[AUDIO] TTS cache loaded %d phrase(s) from disk; pre-warmed %d missing phrase(s).",
+                loaded_from_disk,
+                warmed,
+            )
         return warmed
+
+    def _play_pcm_sounddevice(
+        self,
+        samples: np.ndarray,
+        samplerate: int,
+        cancel_event: threading.Event | None,
+        on_start: Callable[[], None] | None = None,
+    ) -> bool:
+        """Stream decoded float32 PCM via sounddevice.OutputStream with <25ms barge-in response."""
+        try:
+            arr = np.asarray(samples, dtype=np.float32)
+            if arr.ndim == 1:
+                arr = arr.reshape(-1, 1)
+            channels = max(1, int(arr.shape[1]))
+            block = max(256, min(1024, int(samplerate * 0.025)))
+            with sd.OutputStream(samplerate=int(samplerate), channels=channels, dtype="float32") as out_stream:
+                if on_start is not None:
+                    try:
+                        on_start()
+                    except Exception:
+                        pass
+                total = int(arr.shape[0])
+                offset = 0
+                while offset < total:
+                    if self._is_aborted(cancel_event):
+                        try:
+                            out_stream.abort()
+                        except Exception:
+                            pass
+                        return True
+                    end = min(total, offset + block)
+                    out_stream.write(arr[offset:end])
+                    offset = end
+            return True
+        except Exception as exc:
+            log.debug("[AUDIO] sounddevice PCM playback unavailable (%s); using temp-file pygame fallback", exc)
+            return False
 
     def _play_audio_bytes(
         self,
@@ -2859,28 +3234,29 @@ class TTSPlayer:
     ) -> None:
         if not audio_bytes or self._is_aborted(cancel_event):
             return
+
+        clean_fmt = "wav" if fmt == "wav" else "mp3"
+        decoded = _decode_audio_pcm(audio_bytes, clean_fmt)
+        if decoded is not None:
+            samples, sr = decoded
+            if self._play_pcm_sounddevice(samples, sr, cancel_event, on_start=on_start):
+                return
+
         if not self._ensure_mixer():
             return
 
-        clean_fmt = "wav" if fmt == "wav" else "mp3"
+        # Temp-file fallback only — never pass raw BytesIO into pygame.mixer.music.load on Windows.
         temp_path: Path | None = None
         try:
-            stream = io.BytesIO(audio_bytes)
+            fd, raw_path = tempfile.mkstemp(suffix=f".{clean_fmt}", prefix="mivi_")
+            os.close(fd)
+            temp_path = Path(raw_path)
+            temp_path.write_bytes(audio_bytes)
             with self._mixer_lock:
                 if self._is_aborted(cancel_event):
                     return
-                try:
-                    self._active_stream = stream
-                    pygame.mixer.music.load(stream, clean_fmt)
-                except pygame.error:
-                    # Fallback only for SDL_mixer builds that reject file-like buffers.
-                    self._active_stream = None
-                    fd, raw_path = tempfile.mkstemp(suffix=f".{clean_fmt}", prefix="mivi_")
-                    os.close(fd)
-                    temp_path = Path(raw_path)
-                    temp_path.write_bytes(audio_bytes)
-                    pygame.mixer.music.load(str(temp_path))
-
+                self._active_stream = None
+                pygame.mixer.music.load(str(temp_path))
                 pygame.mixer.music.play()
             if on_start is not None:
                 try:
@@ -2954,6 +3330,29 @@ class TTSPlayer:
 
             sentences = split_tts_sentences(spoken)
             if not sentences:
+                return
+
+            # Never block on networked edge-tts for short routine confirmations.
+            if bool(getattr(_cfg, "ROUTINE_CONFIRMATIONS_SILENT", True)) and is_routine_confirmation(spoken):
+                use_cache = bool(_cfg.TTS_CACHE_ENABLED) and len(spoken) <= _TTS_CACHE_MAX_TEXT_LEN
+                cached_hit: tuple[bytes, str] | None = None
+                if use_cache:
+                    for prov in (self._provider, "edge_tts"):
+                        key = tts_cache_key(prov, self._voice_for_provider(prov), "default", spoken)
+                        cached_hit = _tts_cache_get(key)
+                        if cached_hit is not None:
+                            break
+                if cached_hit is not None:
+                    log.info("[AUDIO] TTS routine confirmation instant cache hit (<20ms)")
+                    self._play_segment(cached_hit[0], cached_hit[1], cancel_event, on_start=on_playback_start)
+                    return
+                log.info("[AUDIO] Routine confirmation bypassed network edge-tts (pill text only): %r", spoken)
+                _play_earcon_nonblocking()
+                if on_playback_start is not None:
+                    try:
+                        on_playback_start()
+                    except Exception:
+                        pass
                 return
 
             t0 = time.monotonic()

@@ -20,6 +20,17 @@ UNTRUSTED_TOOLS: frozenset[str] = frozenset({
     "get_page_summary_text",
 })
 
+# Only tools that ingest external page/body content taint SessionMemory across turns.
+SESSION_TAINT_TOOLS: frozenset[str] = frozenset({
+    "describe_screen",
+    "get_page_summary_text",
+    "read_and_summarize_file",
+    "gmail_list_unread",
+    "gmail_read",
+    "wa_read_messages",
+    "listen_system_audio",
+})
+
 SENSITIVE_WRITE_TOOLS: frozenset[str] = frozenset({
     "trash_file",
     "empty_recycle_bin",
@@ -58,8 +69,6 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset({
 
 STATE_CHANGING_EXFIL_TOOLS: frozenset[str] = frozenset({
     "open_url",
-    "type_text",
-    "type_in_page",
     "click_dom_target",
     "click_dom_number",
     "look_and_click",
@@ -324,10 +333,14 @@ def requires_pending_confirmation(
         return True, "dangerous_hotkey"
     if tool_name == "open_file" and is_executable_file(str(safe_args.get("path") or "")):
         return True, "executable_file"
-    if tool_name == "type_text" and bool(safe_args.get("press_enter", False)) and bool(_cfg.SAFETY_CONFIRM_TERMINAL_ENTER):
+    if tool_name in {"type_text", "type_in_page"}:
         explicit_target = str(safe_args.get("target") or "").strip().lower()
-        if is_terminal_or_run_dialog(active_window) or explicit_target in {"terminal", "powershell", "pwsh", "cmd", "run"}:
-            return True, "terminal_enter"
+        if bool(safe_args.get("press_enter", False)) and bool(_cfg.SAFETY_CONFIRM_TERMINAL_ENTER):
+            if is_terminal_or_run_dialog(active_window) or explicit_target in {"terminal", "powershell", "pwsh", "cmd", "run"}:
+                return True, "terminal_enter"
+        if explicit_target and is_risky_target(explicit_target):
+            return True, "risky_click"
+        return False, ""
     if is_tainted and not from_fast_route and requires_untrusted_confirmation(tool_name, safe_args):
         return True, "untrusted_content"
     return False, ""

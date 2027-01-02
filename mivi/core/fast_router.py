@@ -117,6 +117,14 @@ def _canonical(text):
     return cleaned
 
 
+_OVERLAY_HOMOPHONES = {
+    "won": 1, "to": 2, "too": 2, "for": 4, "ate": 8,
+}
+_MISHEARD_SHORT_COMMANDS = frozenset({
+    "height numbers", "height number", "high numbers", "high number",
+    "hi numbers", "hi number", "connect tab", "the connect tab",
+    "close connect", "close connect tab",
+})
 _SHOW_NUMBERS_PHRASES = frozenset({
     "show numbers",
     "show number",
@@ -129,12 +137,35 @@ _SHOW_NUMBERS_PHRASES = frozenset({
     "number the screen",
     "label screen",
 })
-_HIDE_NUMBERS_PHRASES = frozenset({
+_HIDE_NUMBERS_CANONICAL = frozenset({
     "hide numbers",
     "hide number",
     "clear numbers",
     "remove numbers",
 })
+_HIDE_NUMBERS_PHONETIC = frozenset({
+    "height numbers",
+    "height number",
+    "high numbers",
+    "high number",
+    "hi numbers",
+    "hi number",
+    "close numbers",
+    "exit numbers",
+})
+_HIDE_NUMBERS_PHRASES = _HIDE_NUMBERS_CANONICAL | _HIDE_NUMBERS_PHONETIC
+
+
+def _parse_overlay_number(token: str) -> int | None:
+    low = (token or "").strip().lower()
+    if low in _OVERLAY_HOMOPHONES:
+        return _OVERLAY_HOMOPHONES[low]
+    return _parse_ordinal_or_int(low)
+
+
+def is_likely_misheard_short_command(text: str) -> bool:
+    cleaned = re.sub(r"\s+", " ", (text or "").strip().lower()).rstrip(".!?")
+    return cleaned in _MISHEARD_SHORT_COMMANDS
 
 
 def _is_number_overlay_visible(explicit: bool | None) -> bool:
@@ -188,13 +219,20 @@ def route_fast(
         else:
             scrolling_on = bool(auto_scroll_active)
 
-        if scrolling_on and text in {"stop", "cancel"}:
-            return {"reply": "Scrolling stopped.", "actions": [{"tool": "auto_scroll", "args": {"action": "stop"}}]}
-        if text in {"stop scrolling", "stop auto scroll", "end scrolling"}:
+        if scrolling_on and text in {"stop", "cancel", "pause"}:
+            return {
+                "reply": "Scrolling stopped.",
+                "actions": [{"tool": "auto_scroll", "args": {"action": "stop"}}],
+            }
+        if text in {"stop scrolling", "stop scroll", "stop auto scroll", "end scrolling", "pause scrolling", "pause scroll"}:
             return plan("auto_scroll", action="stop")
-        if text in {"auto scroll", "start auto scroll", "start scrolling", "scroll automatically", "auto scroll down"}:
+        if text in {
+            "auto scroll", "start auto scroll", "start scrolling", "scroll automatically",
+            "auto scroll down", "keep scrolling", "keep scrolling down",
+            "scroll continuously", "continuous scroll",
+        }:
             return plan("auto_scroll", action="start", direction="down")
-        if text == "auto scroll up":
+        if text in {"auto scroll up", "keep scrolling up"}:
             return plan("auto_scroll", action="start", direction="up")
         if text == "auto scroll slow":
             return plan("auto_scroll", action="start", direction="down", speed=1)
@@ -237,26 +275,37 @@ def route_fast(
         if text in {"stop dictation", "end dictation", "exit dictation"}:
             return {"reply": "Dictation stopped.", "actions": [{"tool": "stop_dictation", "args": {}}]}
 
-    # Optional Show Numbers overlay routes (zero LLM call; click/press/select only when visible).
+    # Optional Show Numbers overlay routes (zero LLM call; phonetic near-misses caught before LLM/search).
     if _cfg.is_feature_enabled("show_numbers"):
+        overlay_on = _is_number_overlay_visible(number_overlay_visible)
         if text in _SHOW_NUMBERS_PHRASES:
             return plan("show_numbers")
-        if text in _HIDE_NUMBERS_PHRASES:
+        if text in _HIDE_NUMBERS_CANONICAL or (overlay_on and text in _HIDE_NUMBERS_PHONETIC):
             return plan("hide_numbers")
-        if _is_number_overlay_visible(number_overlay_visible):
-            num_match = re.fullmatch(r"(?:click|press|select) (?:number )?(\d{1,3}|[a-z]+)", text)
+        if overlay_on:
+            num_match = re.fullmatch(
+                r"(?:click|press|tap|select|open)(?: on)? (?:number )?(\d{1,3}|[a-z]+)",
+                text,
+            )
             if num_match:
-                num = _parse_ordinal_or_int(num_match[1])
+                num = _parse_overlay_number(num_match[1])
                 if num is not None:
                     return plan("click_number", index=num)
 
     # Browser tab, site-open, URL-navigation, and YouTube controls ALWAYS precede generic open_app/vision.
     if enabled("browser"):
-        # (a) Tab actions FIRST
+        # (a) Tab actions FIRST (strictly before generic close_app!)
         if re.fullmatch(r"(?:open (?:a )?)?new tab(?: in (?:google )?chrome)?", text):
             return plan("chrome_tab_action", action="new")
-        tabs = {"next tab": "next", "previous tab": "prev", "new tab": "new",
-                "close tab": "close", "reopen tab": "reopen"}
+        if re.fullmatch(r"close (?:all|every)(?: open)? tabs?(?: in (?:google )?chrome)?", text):
+            return plan("chrome_tab_action", action="close_all")
+        if re.fullmatch(
+            r"close (?:the )?(?:current(?: open)?|this|connect) tab(?: in (?:google )?chrome)?|close tab|close the tab",
+            text,
+        ):
+            return plan("chrome_tab_action", action="close_current")
+        tabs = {"switch tab": "next", "next tab": "next", "previous tab": "prev",
+                "prev tab": "prev", "new tab": "new", "reopen tab": "reopen"}
         if text in tabs:
             return plan("chrome_tab_action", action=tabs[text])
         if text in {"list chrome tabs", "show chrome tabs"} or re.fullmatch(
@@ -711,27 +760,39 @@ def route_fast(
         match = re.fullmatch(r"volume (\d{1,3})(?: percent|%)?", text)
         if match and 0 <= int(match[1]) <= 100:
             return plan("set_volume", level=int(match[1]))
-        match = re.fullmatch(r"(open|close|switch to|focus|minimize|maximize|snap left|snap right) (.+)", text)
+        match = re.fullmatch(r"(open|close|switch to|switch|focus|minimize|maximize|snap left|snap right) (.+)", text)
         if match:
             verb, target_raw = match[1], match[2].strip()
             name = _canonical(re.sub(r"^(?:the|my)\s+", "", target_raw))
-            if verb in {"focus", "switch to"} and name in {"window", "app", "this", "that", "it", "active window"}:
+            if verb in {"focus", "switch to", "switch"} and name in {"window", "app", "this", "that", "it", "active window"}:
                 return {"reply": "Which app should I focus?", "actions": []}
             if verb == "focus" and not re.search(r"\b(?:and|then)\b", name):
                 return plan("focus_window", name=name)
             if enabled("browser") and name in WEBSITES and name not in _DUAL_NATIVE_SITES:
                 if verb == "open":
                     return plan("open_url", url=WEBSITES[name])
-                if verb in {"close", "switch to"}:
+                if verb in {"close", "switch to", "switch"}:
                     return plan("chrome_tab_action", action="close" if verb == "close" else "switch", target=name)
             if enabled("browser") and verb == "close" and (
-                name.endswith(" tab") or name in {"tab", "this tab", "current tab"}
+                name.endswith(" tab")
+                or name.endswith(" tabs")
+                or name in {
+                    "tab", "this tab", "current tab", "current open tab",
+                    "the tab", "all tabs", "all open tabs", "connect tab", "the connect tab",
+                }
             ):
-                tab_target = re.sub(r"\s*tab$", "", name).strip()
-                if not tab_target or tab_target in {"this", "current"}:
-                    return plan("chrome_tab_action", action="close")
+                if name in {"all tabs", "all open tabs", "every tab"}:
+                    return plan("chrome_tab_action", action="close_all")
+                tab_target = re.sub(r"\s*tabs?$", "", name).strip()
+                if not tab_target or tab_target in {"this", "current", "current open", "the", "connect", "the connect"}:
+                    return plan("chrome_tab_action", action="close_current")
                 return plan("chrome_tab_action", action="close", target=tab_target)
             if verb in {"open", "close"}:
+                if verb == "close" and name in {
+                    "all tabs", "all open tabs", "current tab", "current open tab",
+                    "this tab", "the tab", "connect tab", "the connect tab",
+                }:
+                    return {"reply": "Which Chrome tab should I close?", "actions": []}
                 if re.search(r"\b(?:and|then)\b", name) or name.startswith(("http://", "https://")):
                     return None
                 if enabled("browser") and verb == "close" and re.fullmatch(r"[a-z0-9-]+\.[a-z]{2,}(?:/.*)?", name):
@@ -746,7 +807,7 @@ def route_fast(
                 return plan("open_app" if verb == "open" else "close_app", name=name)
             if name not in APPS:
                 return None
-            if verb == "switch to":
+            if verb in {"switch to", "switch"}:
                 return plan("switch_app", name=name)
             if verb.startswith("snap "):
                 return plan("snap_window", name=name, side=verb.split()[-1])

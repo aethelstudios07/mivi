@@ -332,7 +332,14 @@ async function resolveTab(params) {
 async function sendToTab(tabId, message) {
   try {
     return await chrome.tabs.sendMessage(tabId, message);
-  } catch {
+  } catch (err) {
+    const errMsg = String((err && err.message) || err || "");
+    const missingReceiver =
+      errMsg.includes("Receiving end does not exist") ||
+      errMsg.includes("Could not establish connection");
+    if (!missingReceiver) {
+      throw err;
+    }
     await chrome.scripting.executeScript({
       target: { tabId },
       files: ["content.js"],
@@ -341,7 +348,58 @@ async function sendToTab(tabId, message) {
   }
 }
 
-async function getActiveTab() {
+function normalizeWindowTitle(title) {
+  return String(title || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s*[-–—]\s*(google chrome|microsoft edge)\s*$/i, "")
+    .trim();
+}
+
+async function getActiveTab(foregroundTitle = "") {
+  const windowTypes = ["normal", "app", "popup"];
+  const needle = normalizeWindowTitle(foregroundTitle);
+
+  if (needle && chrome.windows && typeof chrome.windows.getAll === "function") {
+    try {
+      const wins = await chrome.windows.getAll({ populate: true, windowTypes });
+      const allTabs = [];
+      for (const w of wins || []) {
+        for (const t of (w && w.tabs) || []) {
+          if (t && typeof t.id === "number") {
+            allTabs.push(t);
+          }
+        }
+      }
+      const activeFirst = [
+        ...allTabs.filter((t) => t.active),
+        ...allTabs.filter((t) => !t.active),
+      ];
+      const exact = activeFirst.find((t) => normalizeWindowTitle(t.title) === needle);
+      if (exact) return exact;
+      const partial = activeFirst.find((t) => {
+        const tn = normalizeWindowTitle(t.title);
+        return tn && (tn.includes(needle) || needle.includes(tn));
+      });
+      if (partial) return partial;
+    } catch {
+      // Fall through to getLastFocused.
+    }
+  }
+
+  if (chrome.windows && typeof chrome.windows.getLastFocused === "function") {
+    try {
+      const win = await chrome.windows.getLastFocused({ populate: true, windowTypes });
+      const winTabs = (win && win.tabs) || [];
+      const activeTab = winTabs.find((t) => t && t.active && typeof t.id === "number");
+      if (activeTab) return activeTab;
+      const firstTab = winTabs.find((t) => t && typeof t.id === "number");
+      if (firstTab) return firstTab;
+    } catch {
+      // Fall through to tabs.query.
+    }
+  }
+
   const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   if (!tabs.length || typeof tabs[0].id !== "number") {
     throw new Error("No active Chrome tab found.");
@@ -369,18 +427,48 @@ async function handleRpc(method, params) {
     }
     return { id: after.id, title: after.title || tab.title, url: after.url || tab.url, verified: true };
   }
-  if (method === "close_tab") {
-    const resolved = await resolveTab(params);
-    if (!resolved.ok) {
-      return resolved;
+  if (method === "close_all_tabs") {
+    let winTabs = [];
+    if (chrome.windows && typeof chrome.windows.getLastFocused === "function") {
+      try {
+        const win = await chrome.windows.getLastFocused({
+          populate: true,
+          windowTypes: ["normal", "app", "popup"],
+        });
+        winTabs = (win && win.tabs) || [];
+      } catch {
+        winTabs = [];
+      }
     }
-    const tab = resolved.tab;
+    if (!winTabs.length) {
+      const active = await getActiveTab(params.foreground_title || "");
+      const all = await chrome.tabs.query({ windowId: active.windowId });
+      winTabs = all || [];
+    }
+    const ids = winTabs.map((t) => t && t.id).filter((id) => typeof id === "number");
+    if (!ids.length) {
+      return { ok: false, reason: "No open tabs found in active Chrome window." };
+    }
+    await chrome.tabs.remove(ids);
+    return { ok: true, closed: ids.length, verified: true };
+  }
+  if (method === "close_tab") {
+    let tab;
+    if (params.current === true) {
+      tab = await getActiveTab(params.foreground_title || "");
+    } else {
+      const resolved = await resolveTab(params);
+      if (!resolved.ok) {
+        return resolved;
+      }
+      tab = resolved.tab;
+    }
     await chrome.tabs.remove(tab.id);
     const remaining = await chrome.tabs.query({});
     if (remaining.some((t) => t.id === tab.id)) {
       return { ok: false, reason: `Tab '${tab.title}' remained open after close request.` };
     }
-    return { id: tab.id, title: tab.title, url: tab.url, verified: true };
+    return { ok: true, id: tab.id, title: tab.title, url: tab.url, verified: true };
   }
   if (method === "new_tab") {
     const rawUrl = String(params.url || "").trim();
@@ -518,7 +606,7 @@ async function handleRpc(method, params) {
       }
       await new Promise((r) => setTimeout(r, 150));
     } else {
-      tab = await getActiveTab();
+      tab = await getActiveTab(params.foreground_title || "");
     }
     const payload =
       method === "focus_input"
@@ -562,10 +650,10 @@ async function handleRpc(method, params) {
     if (params.id) {
       tab = await chrome.tabs.get(params.id);
     } else {
-      tab = await getActiveTab();
+      tab = await getActiveTab(params.foreground_title || "");
     }
     if (!tab || !isHttpUrl(tab.url || "")) {
-      return { ok: false, reason: "Active Chrome tab is not an http(s) webpage." };
+      return { ok: false, reason: "Active Chrome tab is not an http(s) webpage.", url: (tab && tab.url) || "" };
     }
     const res = await sendToTab(tab.id, {
       action: "show_dom_numbers",
@@ -581,7 +669,7 @@ async function handleRpc(method, params) {
     if (params.id) {
       tab = { id: params.id };
     } else {
-      tab = await getActiveTab();
+      tab = await getActiveTab(params.foreground_title || "");
     }
     const res = await sendToTab(tab.id, {
       action: "click_dom_number",
@@ -602,7 +690,7 @@ async function handleRpc(method, params) {
       }
     } else {
       try {
-        tab = await getActiveTab();
+        tab = await getActiveTab(params.foreground_title || "");
       } catch {
         return { ok: true, hidden: true };
       }

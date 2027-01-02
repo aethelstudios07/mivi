@@ -43,9 +43,9 @@ class AudioPipelineTests(unittest.TestCase):
                 self.assertLessEqual(floor, 0.0030)
                 self.assertAlmostEqual(floor, 0.0015, places=4)
 
-                # High ambient must cap cleanly at max_auto_floor (0.0060).
-                capped = audio_io.set_ambient_rms(0.01)
-                self.assertAlmostEqual(capped, 0.0060, places=4)
+                # Adaptive ambient floor scales freely without the old rigid 0.0060 cap.
+                adapted = audio_io.set_ambient_rms(0.01)
+                self.assertAlmostEqual(adapted, 0.025, places=4)
 
                 audio_io.set_ambient_rms(0.0002)
                 fake_vad = Mock()
@@ -523,6 +523,7 @@ class TtsLowLatencyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cache_dir = Path(tmp) / "tts_cache"
             with patch.object(config, "TTS_PROVIDER", "edge_tts"), \
+                 patch.object(config, "ROUTINE_CONFIRMATIONS_SILENT", False), \
                  patch.object(config, "TTS_CACHE_ENABLED", True), \
                  patch.object(config, "TTS_CACHE_DIR", cache_dir):
                 player = audio_io.TTSPlayer()

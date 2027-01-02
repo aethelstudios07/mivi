@@ -1,10 +1,40 @@
 "use strict";
 
 (() => {
-  if (window.__miviBridgeInstalled) {
+  if (window.__miviContentLoaded) {
     return;
   }
-  window.__miviBridgeInstalled = true;
+  window.__miviContentLoaded = true;
+
+  function querySelectorAllDeep(root, selector, _visited, _depth) {
+    const out = [];
+    if (!root || !selector) return out;
+    const visited = _visited || new Set();
+    const depth = _depth || 0;
+    if (depth > 12 || visited.has(root)) return out;
+    visited.add(root);
+    try {
+      if (root.querySelectorAll) {
+        const direct = root.querySelectorAll(selector);
+        for (let i = 0; i < direct.length; i += 1) {
+          out.push(direct[i]);
+        }
+        const all = root.querySelectorAll("*");
+        for (let i = 0; i < all.length; i += 1) {
+          const el = all[i];
+          if (el && el.shadowRoot) {
+            const nested = querySelectorAllDeep(el.shadowRoot, selector, visited, depth + 1);
+            for (let j = 0; j < nested.length; j += 1) {
+              out.push(nested[j]);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore closed/inaccessible DOM roots.
+    }
+    return out;
+  }
 
   function isVisible(el) {
     if (!el) return false;
@@ -83,7 +113,7 @@
     }
 
     for (const sel of prioritySelectors) {
-      const matches = Array.from(document.querySelectorAll(sel)).filter(
+      const matches = querySelectorAllDeep(document, sel).filter(
         (el) => isVisible(el) && !el.disabled && !el.readOnly && !isSensitiveInput(el)
       );
       if (matches.length > 0) {
@@ -92,10 +122,9 @@
     }
 
     // Fallback: score all visible editable inputs, preferring large bottom-anchored composers.
-    const generic = Array.from(
-      document.querySelectorAll(
-        '[contenteditable="true"][role="textbox"], textarea, [contenteditable="true"], input[type="text"], input[type="search"], input:not([type])'
-      )
+    const generic = querySelectorAllDeep(
+      document,
+      '[contenteditable="true"][role="textbox"], textarea, [contenteditable="true"], input[type="text"], input[type="search"], input:not([type])'
     ).filter((el) => isVisible(el) && !el.disabled && !el.readOnly && !isSensitiveInput(el));
 
     if (!generic.length) {
@@ -320,7 +349,7 @@
     ];
 
     const byKey = new Map();
-    const cards = Array.from(document.querySelectorAll(cardSelector));
+    const cards = querySelectorAllDeep(document, cardSelector);
     for (const card of cards) {
       if (
         card.closest(
@@ -848,7 +877,7 @@
     const maxItems = Math.max(1, Math.min(80, Number(limit || 40)));
     const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
     const vh = window.innerHeight || document.documentElement.clientHeight || 720;
-    const nodes = Array.from(document.querySelectorAll(NUMBER_SELECTOR));
+    const nodes = querySelectorAllDeep(document, NUMBER_SELECTOR);
     const candidates = [];
 
     for (const el of nodes) {
@@ -864,8 +893,8 @@
       if (isElementCovered(el, rect, vw, vh)) continue;
 
       const label = elementLabel(el).slice(0, 120);
-      const bx = Math.max(4, Math.min(vw - 28, Math.round(rect.left)));
-      const by = Math.max(4, Math.min(vh - 24, Math.round(rect.top)));
+      const bx = Math.max(0, Math.min(Math.max(0, vw - 24), Math.round(rect.left)));
+      const by = Math.max(0, Math.min(Math.max(0, vh - 20), Math.round(rect.top)));
       candidates.push({
         el,
         bx,
@@ -912,10 +941,14 @@
       return { ok: true, count: 0, items: [] };
     }
 
+    const rootEl = document.documentElement;
+    if (!rootEl) {
+      return { ok: false, reason: "Document root not available." };
+    }
     const host = document.createElement("div");
     host.id = OVERLAY_ROOT_ID;
     host.style.cssText =
-      "position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483647;margin:0;padding:0;border:0;background:transparent;";
+      "position:fixed;top:0;left:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483647;margin:0;padding:0;border:0;background:transparent;";
     const shadow = host.attachShadow({ mode: "open" });
 
     const items = [];
@@ -928,9 +961,9 @@
       badge.style.cssText =
         `position:fixed;left:${entry.bx}px;top:${entry.by}px;min-width:24px;height:20px;padding:0 5px;` +
         "display:flex;align-items:center;justify-content:center;box-sizing:border-box;" +
-        "background:rgba(13,14,18,0.92);color:#FFFFFF;border:1.5px solid #F5F7FA;" +
-        "border-radius:6px;font:700 11px/1 'Segoe UI',system-ui,sans-serif;" +
-        "pointer-events:none;box-shadow:0 1px 4px rgba(0,0,0,0.45);";
+        "background:#FFE600;color:#000000;border:2px solid #000000;" +
+        "border-radius:4px;font:800 12px/1 'Segoe UI',system-ui,sans-serif;" +
+        "pointer-events:none;box-shadow:0 1px 3px rgba(0,0,0,0.5);";
       shadow.appendChild(badge);
       items.push({
         index,
@@ -939,7 +972,7 @@
         href: entry.href,
       });
     }
-    (document.documentElement || document.body).appendChild(host);
+    rootEl.appendChild(host);
 
     const onScrollOrResize = () => hideDomNumbers();
     const onKeyDown = (ev) => {
