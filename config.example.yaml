@@ -93,6 +93,17 @@ models:
     groq_large: "whisper-large-v3"
     gemini_model: "gemini-transcribe-1"
     gemini_backup_model: "gemini-3.8-flash"
+    # Empty list = auto-detect + multilingual / Hinglish code-switching.
+    language_codes: []
+    custom_vocabulary:
+      - "show numbers"
+      - "hide numbers"
+      - "start dictation"
+      - "stop dictation"
+      - "switch profile"
+      - "miniplayer"
+      - "theater mode"
+      - "auto scroll"
     local_model: "tiny.en"
     cooldown_seconds_on_429: 900
   gemini_live:

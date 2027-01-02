@@ -706,58 +706,123 @@ def _transcribe_groq_provider(wav_bytes: bytes, provider_key: str, model_name: s
     return (payload.get("text") or "").strip()
 
 
+_gemini_stt_lock = threading.Lock()
+_gemini_stt_clients: dict[str, Any] = {}
+
+
+def _get_gemini_stt_client(api_key: str) -> Any:
+    """Reuse persistent google-genai Client instances keyed by API key."""
+    with _gemini_stt_lock:
+        existing = _gemini_stt_clients.get(api_key)
+        if existing is not None:
+            return existing
+        from google import genai
+        from google.genai import types
+
+        http_opts = types.HttpOptions(timeout=20_000, api_version="v1beta")
+        client = genai.Client(api_key=api_key, http_options=http_opts)
+        _gemini_stt_clients[api_key] = client
+        return client
+
+
 def _transcribe_gemini_provider(wav_bytes: bytes) -> str:
-    """Send inline WAV bytes to Google Gemini for exact verbatim transcription."""
+    """Send inline WAV bytes to Google Gemini STT with AudioTranscriptionConfig & fallbacks."""
+    import base64
+
     api_key = _cfg.GEMINI_API_KEY
     if not is_configured_key(api_key):
         raise _SttProviderError("missing GEMINI_API_KEY")
 
-    from google import genai
     from google.genai import types
 
-    client = genai.Client(
-        api_key=api_key,
-        http_options=types.HttpOptions(timeout=20_000),
-    )
-    models = tuple(
-        m for m in dict.fromkeys((
-            str(_cfg.STT_GEMINI_MODEL or "").strip(),
-            str(_cfg.STT_GEMINI_BACKUP_MODEL or "").strip(),
-        )) if m
-    )
-    if not models:
+    client = _get_gemini_stt_client(api_key)
+    primary_model = str(_cfg.STT_GEMINI_MODEL or "gemini-transcribe-1").strip()
+    backup_model = str(_cfg.STT_GEMINI_BACKUP_MODEL or "").strip()
+    lang_codes = list(getattr(_cfg, "STT_LANGUAGE_CODES", None) or [])
+    custom_vocab = list(getattr(_cfg, "STT_CUSTOM_VOCABULARY", None) or [])
+
+    if not primary_model and not backup_model:
         raise _SttProviderError("no Gemini STT models configured")
 
     audio_part = types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav")
-    prompt = "Return the exact verbatim transcription of this audio only. No commentary, quotes, or extra text."
     last_exc: Exception | None = None
-    for idx, model_name in enumerate(models):
+
+    def _check_429(exc: Exception) -> None:
+        msg = str(exc)
+        if "429" in msg or "RESOURCE_EXHAUSTED" in msg.upper():
+            wait_s = _parse_retry_after_seconds(
+                None, msg, float(_cfg.STT_COOLDOWN_SECONDS_ON_429)
+            )
+            _set_stt_cooldown("gemini_transcribe", wait_s)
+            raise _SttProviderError("HTTP 429", status_code=429) from exc
+
+    # 1. Primary: generate_content with AudioTranscriptionConfig (when supported by SDK).
+    if primary_model and hasattr(types, "AudioTranscriptionConfig"):
+        tc_kwargs: dict[str, Any] = {}
+        if lang_codes:
+            tc_kwargs["language_codes"] = lang_codes
+        if custom_vocab:
+            tc_kwargs["custom_vocabulary"] = custom_vocab
+        try:
+            gen_cfg = types.GenerateContentConfig(
+                audio_transcription_config=types.AudioTranscriptionConfig(**tc_kwargs)
+            )
+            response = client.models.generate_content(
+                model=primary_model,
+                contents=[audio_part],
+                config=gen_cfg,
+            )
+            return (getattr(response, "text", None) or "").strip()
+        except Exception as exc:
+            _check_429(exc)
+            last_exc = exc
+            log.warning(
+                "[AUDIO] Gemini STT primary generate_content (%s) failed (%s); trying compatibility fallback",
+                primary_model,
+                type(exc).__name__,
+            )
+
+    # 2. Compatibility fallback: interactions.create API.
+    if primary_model and hasattr(client, "interactions"):
+        b64_wav = base64.b64encode(wav_bytes).decode("ascii")
+        trans_cfg: dict[str, Any] = {}
+        if lang_codes:
+            trans_cfg["language_codes"] = lang_codes
+        if custom_vocab:
+            trans_cfg["custom_vocabulary"] = custom_vocab
+        try:
+            interaction = client.interactions.create(
+                model=primary_model,
+                input=[{"type": "audio", "data": b64_wav, "mime_type": "audio/wav"}],
+                generation_config={"transcription_config": trans_cfg},
+            )
+            text = (getattr(interaction, "output_text", None) or "").strip()
+            log.info("[AUDIO] Gemini STT succeeded via interactions API (%s)", primary_model)
+            return text
+        except Exception as exc:
+            _check_429(exc)
+            last_exc = exc
+            log.warning(
+                "[AUDIO] Gemini STT interactions fallback (%s) failed (%s); trying backup model",
+                primary_model,
+                type(exc).__name__,
+            )
+
+    # 3. Backup multimodal prompt model.
+    if backup_model and backup_model != primary_model:
+        prompt = "Return the exact verbatim transcription of this audio only. No commentary, quotes, or extra text."
         try:
             response = client.models.generate_content(
-                model=model_name,
+                model=backup_model,
                 contents=[prompt, audio_part],
                 config=types.GenerateContentConfig(temperature=0.0),
             )
-            text = (response.text or "").strip()
-            if idx:
-                log.info("[AUDIO] Gemini STT succeeded with backup %s", model_name)
-            return text
+            log.info("[AUDIO] Gemini STT succeeded with backup %s", backup_model)
+            return (getattr(response, "text", None) or "").strip()
         except Exception as exc:
+            _check_429(exc)
             last_exc = exc
-            msg = str(exc)
-            if "429" in msg or "RESOURCE_EXHAUSTED" in msg.upper():
-                wait_s = _parse_retry_after_seconds(
-                    None, msg, float(_cfg.STT_COOLDOWN_SECONDS_ON_429)
-                )
-                _set_stt_cooldown("gemini_transcribe", wait_s)
-                raise _SttProviderError("HTTP 429", status_code=429) from exc
-            if idx + 1 < len(models):
-                log.warning(
-                    "[AUDIO] Gemini STT model %s failed (%s); trying backup %s",
-                    model_name,
-                    type(exc).__name__,
-                    models[idx + 1],
-                )
+
     detail = str(last_exc).strip().splitlines()[0][:140] if last_exc else "Gemini STT failed"
     raise _SttProviderError(detail)
 

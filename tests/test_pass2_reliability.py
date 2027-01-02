@@ -129,5 +129,75 @@ class Task2PostTtsSettleAndAdaptiveVadTests(unittest.TestCase):
             audio_io.set_ambient_rms(old_amb)
 
 
+class Task3GeminiTranscribeAndDoctorCheckSttTests(unittest.TestCase):
+    def test_config_exposes_stt_language_codes_and_custom_vocabulary(self) -> None:
+        import mivi.core.config as config
+
+        stt_cfg = config.DEFAULT_CONFIG["models"]["stt"]
+        self.assertEqual(stt_cfg["language_codes"], [])
+        self.assertIsInstance(stt_cfg["custom_vocabulary"], list)
+        for term in ("show numbers", "hide numbers", "start dictation", "auto scroll"):
+            self.assertIn(term, stt_cfg["custom_vocabulary"])
+
+    def test_gemini_transcribe_uses_cached_client_vocab_and_interactions_fallback(self) -> None:
+        import types as py_types
+        from unittest.mock import Mock, patch
+        import mivi.core.config as config
+
+        audio_io._gemini_stt_clients.clear()
+        calls: list[dict] = []
+
+        class _FakeModels:
+            def generate_content(self, **kwargs):
+                calls.append({"path": "generate_content", **kwargs})
+                if kwargs.get("model") == "gemini-transcribe-1":
+                    raise RuntimeError("unsupported audio_transcription_config")
+                return py_types.SimpleNamespace(text="hello from backup")
+
+        class _FakeInteractions:
+            def create(self, **kwargs):
+                calls.append({"path": "interactions", **kwargs})
+                return py_types.SimpleNamespace(output_text="hello from interactions")
+
+        fake_client = py_types.SimpleNamespace(models=_FakeModels(), interactions=_FakeInteractions())
+        factory = Mock(return_value=fake_client)
+
+        with patch.object(config, "GEMINI_API_KEY", "AIzaFakeKeyForUnitTest123456"), \
+             patch.object(config, "STT_GEMINI_MODEL", "gemini-transcribe-1"), \
+             patch.object(config, "STT_GEMINI_BACKUP_MODEL", "gemini-3.8-flash"), \
+             patch.object(config, "STT_LANGUAGE_CODES", ["en", "hi"]), \
+             patch.object(config, "STT_CUSTOM_VOCABULARY", ["auto scroll", "miniplayer"]), \
+             patch("google.genai.Client", factory):
+            out1 = audio_io._transcribe_gemini_provider(b"RIFF\x00\x00\x00\x00WAVEfmt ")
+            out2 = audio_io._transcribe_gemini_provider(b"RIFF\x00\x00\x00\x00WAVEfmt ")
+
+        self.assertEqual(out1, "hello from interactions")
+        self.assertEqual(out2, "hello from interactions")
+        self.assertEqual(factory.call_count, 1)  # persistent client reused
+        inter_call = next(c for c in calls if c["path"] == "interactions")
+        tc = inter_call["generation_config"]["transcription_config"]
+        self.assertEqual(tc["language_codes"], ["en", "hi"])
+        self.assertEqual(tc["custom_vocabulary"], ["auto scroll", "miniplayer"])
+
+    def test_doctor_check_stt_runs_all_configured_providers(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        import mivi.core.config as config
+        import mivi.core.doctor as doctor
+
+        buf = io.StringIO()
+        with patch.object(config, "STT_ORDER", ["groq_turbo", "gemini_transcribe"]), \
+             patch.object(audio_io, "_transcribe_groq_provider", return_value=""), \
+             patch.object(audio_io, "_transcribe_gemini_provider", side_effect=RuntimeError("HTTP 429")), \
+             redirect_stdout(buf):
+            rc = doctor.main(["--check-stt"])
+        out = buf.getvalue()
+        self.assertIn("groq_turbo", out)
+        self.assertIn("gemini_transcribe", out)
+        self.assertIn("HTTP 429", out)
+        self.assertEqual(rc, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

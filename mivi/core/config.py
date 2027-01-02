@@ -133,6 +133,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "groq_large": "whisper-large-v3",
             "gemini_model": "gemini-transcribe-1",
             "gemini_backup_model": "gemini-3.8-flash",
+            "language_codes": [],
+            "custom_vocabulary": [
+                "show numbers",
+                "hide numbers",
+                "start dictation",
+                "stop dictation",
+                "switch profile",
+                "miniplayer",
+                "theater mode",
+                "auto scroll",
+            ],
             "local_model": "tiny.en",
             "cooldown_seconds_on_429": 900,
         },
@@ -349,6 +360,8 @@ STT_ORDER: list[str] = ["groq_turbo", "groq_large", "gemini_transcribe", "local_
 STT_GROQ_TURBO_MODEL = "whisper-large-v3-turbo"
 STT_GROQ_LARGE_MODEL = "whisper-large-v3"
 STT_GEMINI_MODEL = "gemini-transcribe-1"
+STT_LANGUAGE_CODES: list[str] = []
+STT_CUSTOM_VOCABULARY: list[str] = []
 STT_GEMINI_BACKUP_MODEL = "gemini-3.8-flash"
 STT_LOCAL_MODEL = "tiny.en"
 STT_COOLDOWN_SECONDS_ON_429 = 900
@@ -472,6 +485,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     global GROQ_STT_URL, GROQ_STT_MODEL, WHISPER_PROMPT, GROQ_STT_PROMPT
     global STT_ORDER, STT_GROQ_TURBO_MODEL, STT_GROQ_LARGE_MODEL
     global STT_GEMINI_MODEL, STT_GEMINI_BACKUP_MODEL, STT_LOCAL_MODEL, STT_COOLDOWN_SECONDS_ON_429
+    global STT_LANGUAGE_CODES, STT_CUSTOM_VOCABULARY
     global ELEVENLABS_MODEL_ID, ELEVENLABS_DEFAULT_VOICE_ID, EDGE_TTS_VOICE, USE_ELEVENLABS
     global TTS_PROVIDER, TTS_CACHE_ENABLED, TTS_CACHE_MAX_FILES, TTS_CACHE_DIR, PIPER_MODEL
     global GEMINI_MODEL, GEMINI_BACKUP_MODEL, GEMINI_LIVE_MODEL
@@ -668,6 +682,15 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     STT_GROQ_LARGE_MODEL = str(stt.get("groq_large") or "whisper-large-v3").strip()
     STT_GEMINI_MODEL = str(stt.get("gemini_model") or "gemini-transcribe-1").strip()
     STT_GEMINI_BACKUP_MODEL = str(stt.get("gemini_backup_model") or "gemini-3.8-flash").strip()
+    raw_langs = stt.get("language_codes")
+    STT_LANGUAGE_CODES = [
+        str(code).strip() for code in (raw_langs if isinstance(raw_langs, list) else []) if str(code).strip()
+    ]
+    raw_vocab = stt.get("custom_vocabulary")
+    if isinstance(raw_vocab, list):
+        STT_CUSTOM_VOCABULARY = [str(term).strip() for term in raw_vocab if str(term).strip()]
+    else:
+        STT_CUSTOM_VOCABULARY = list(DEFAULT_CONFIG["models"]["stt"]["custom_vocabulary"])
     STT_LOCAL_MODEL = str(stt.get("local_model") or "tiny.en").strip()
     try:
         STT_COOLDOWN_SECONDS_ON_429 = max(1, int(stt.get("cooldown_seconds_on_429", 900)))
