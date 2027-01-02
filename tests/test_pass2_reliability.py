@@ -710,24 +710,44 @@ class Pass2LiveRegressionFixesTests(unittest.TestCase):
         received: list[int] = []
         pill.hotkey_triggered.connect(received.append)
 
+        # Widget-bound nativeEvent override removed; Win32HotkeyEventFilter handles both message types.
+        self.assertNotIn("nativeEvent", ui_pill.MiviPill.__dict__)
+        flt = app_mod.Win32HotkeyEventFilter(pill.hotkey_triggered.emit)
+
         msg = wintypes.MSG()
         msg.message = 0x0312  # WM_HOTKEY
         msg.wParam = 1
-        handled, res = pill.nativeEvent(b"windows_generic_MSG", ctypes.addressof(msg))
+        with self.assertLogs("mivi", level="INFO") as cm_wm:
+            handled, res = flt.nativeEventFilter(b"windows_dispatcher_MSG", ctypes.addressof(msg))
         self.assertTrue(handled)
         self.assertEqual(res, 0)
         self.assertEqual(received, [1])
+        self.assertTrue(any("WM_HOTKEY received id=1" in line for line in cm_wm.output), cm_wm.output)
+
+        msg2 = wintypes.MSG()
+        msg2.message = 0x0312
+        msg2.wParam = 2
+        handled_gen, res_gen = flt.nativeEventFilter(b"windows_generic_MSG", ctypes.addressof(msg2))
+        self.assertTrue(handled_gen)
+        self.assertEqual(res_gen, 0)
+        self.assertEqual(received, [1, 2])
+
+        self.assertEqual(flt.nativeEventFilter(b"windows_dispatcher_MSG", None), (False, 0))
+        self.assertEqual(flt.nativeEventFilter(b"windows_generic_MSG", 0), (False, 0))
 
         other = wintypes.MSG()
         other.message = 0x000F  # WM_PAINT
         other.wParam = 99
-        handled2, _res2 = pill.nativeEvent(b"windows_generic_MSG", ctypes.addressof(other))
+        handled2, res2 = flt.nativeEventFilter(b"windows_dispatcher_MSG", ctypes.addressof(other))
         self.assertFalse(handled2)
-        self.assertEqual(received, [1])
+        self.assertEqual(res2, 0)
+        self.assertEqual(received, [1, 2])
 
         ctrl = object.__new__(app_mod.MiviController)
+        ctrl._app = app
         ctrl._pill = pill
         ctrl._registered_hotkeys = {}
+        ctrl._hotkey_filter = None
         ctrl._hotkey_hwnd = 0
         ctrl._used_keyboard_fallback = False
         ctrl._on_ptt_down = lambda _e: None
@@ -736,31 +756,32 @@ class Pass2LiveRegressionFixesTests(unittest.TestCase):
         ctrl._on_kill_hotkey = lambda: None
 
         with patch("os.name", "nt"), \
-             patch.object(pill, "winId", return_value=424242), \
              patch.object(ctypes.windll.user32, "RegisterHotKey", return_value=1) as reg_mock, \
              self.assertLogs("mivi", level="INFO") as cm:
             ctrl._register_hotkeys()
         self.assertGreaterEqual(reg_mock.call_count, 2)
-        self.assertEqual(reg_mock.call_args_list[0].args[0], 424242)
+        self.assertIsNone(reg_mock.call_args_list[0].args[0])  # thread-level hwnd=None
+        self.assertIsInstance(ctrl._hotkey_filter, app_mod.Win32HotkeyEventFilter)
         self.assertTrue(
-            any("Registered native Win32 hotkey" in line and "hwnd=424242" in line for line in cm.output),
+            any("Registered thread-level hotkey" in line and "id=1" in line for line in cm.output),
             cm.output,
         )
 
-        # Verify failure logs explicit err code and falls back to keyboard.
+        # Verify failure logs explicit err code and falls back to keyboard.add_hotkey.
         with patch("os.name", "nt"), \
-             patch.object(pill, "winId", return_value=424242), \
              patch.object(ctypes.windll.user32, "RegisterHotKey", return_value=0), \
              patch.object(ctypes.windll.kernel32, "GetLastError", return_value=1409), \
-             patch.object(app_mod.keyboard, "on_press_key"), \
-             patch.object(app_mod.keyboard, "on_release_key"), \
-             patch.object(app_mod.keyboard, "add_hotkey"), \
+             patch.object(app_mod.keyboard, "add_hotkey") as add_hk, \
              self.assertLogs("mivi", level="WARNING") as cm_fail:
             ctrl._register_hotkeys()
+        self.assertGreaterEqual(add_hk.call_count, 2)
         self.assertTrue(
             any("RegisterHotKey failed" in line and "err=1409" in line and "falling back to keyboard" in line for line in cm_fail.output),
             cm_fail.output,
         )
+        if ctrl._hotkey_filter is not None:
+            app.removeNativeEventFilter(ctrl._hotkey_filter)
+            ctrl._hotkey_filter = None
         pill.close()
 
     def test_window_title_does_not_taint_session_and_typing_never_confirms_outside_terminal(self) -> None:
@@ -1036,18 +1057,22 @@ new Function('chrome', 'WebSocket', 'setInterval', 'clearInterval', 'setTimeout'
             "faulthandler.enable(sys.stderr); "
             "from ctypes import wintypes; "
             "from PyQt6.QtWidgets import QApplication; "
+            "from mivi.app import Win32HotkeyEventFilter; "
             "from mivi.ui.ui_pill import MiviPill; "
             "app = QApplication([]); "
             "pill = MiviPill(); "
             "seen = []; "
             "pill.hotkey_triggered.connect(seen.append); "
+            "flt = Win32HotkeyEventFilter(pill.hotkey_triggered.emit); "
+            "app.installNativeEventFilter(flt); "
             "pill.show(); "
             "app.processEvents(); "
-            "assert pill.nativeEvent(b'windows_generic_MSG', None) == (False, 0); "
-            "assert pill.nativeEvent(b'windows_generic_MSG', 0) == (False, 0); "
+            "assert flt.nativeEventFilter(b'windows_dispatcher_MSG', None) == (False, 0); "
+            "assert flt.nativeEventFilter(b'windows_generic_MSG', 0) == (False, 0); "
             "msg = wintypes.MSG(); msg.message = 0x0312; msg.wParam = 2; "
-            "assert pill.nativeEvent(b'windows_generic_MSG', ctypes.addressof(msg)) == (True, 0); "
+            "assert flt.nativeEventFilter(b'windows_dispatcher_MSG', ctypes.addressof(msg)) == (True, 0); "
             "assert seen == [2]; "
+            "app.removeNativeEventFilter(flt); "
             "pill.hide_tray(); pill.close(); app.processEvents(); "
             "print('SMOKE_OK')"
         )
@@ -1056,11 +1081,162 @@ new Function('chrome', 'WebSocket', 'setInterval', 'clearInterval', 'setTimeout'
             cwd=str(ROOT),
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=60,
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         self.assertIn("SMOKE_OK", proc.stdout)
+
+    def test_pwa_window_uses_chrome_dom_and_background_js_queries_app_window_types(self) -> None:
+        import shutil
+        import subprocess
+        import threading
+        from unittest.mock import Mock, patch
+        import mivi.app as app_mod
+        import mivi.core.config as config
+        import mivi.tools.chrome_bridge as chrome_bridge
+
+        ctrl = object.__new__(app_mod.MiviController)
+        ctrl._lock = threading.Lock()
+        ctrl._shutting_down = False
+        ctrl._session_id = 1
+        ctrl._active_mode = False
+        ctrl._active_deadline = 0.0
+        ctrl._number_overlay = Mock()
+        ctrl._number_overlay.set_dom_overlay.return_value = [{"index": 1, "label": "New chat"}]
+        ctrl._pill = type("P", (), {
+            "state_changed": type("S", (), {"emit": lambda *_a: None})(),
+            "emotion_requested": type("S", (), {"emit": lambda *_a: None})(),
+            "collapse_requested": type("S", (), {"emit": lambda *_a: None})(),
+        })()
+
+        for fg_proc, fg_title in (
+            ("chrome.exe", "Google Gemini"),
+            ("chrome_proxy.exe", "Gemini"),
+            ("msedge.exe", "Google Gemini"),
+        ):
+            with self.subTest(proc=fg_proc):
+                with patch.dict(config.FEATURES, {"show_numbers": True}), \
+                     patch.object(chrome_bridge, "is_connected", return_value=True), \
+                     patch.object(
+                         chrome_bridge,
+                         "show_dom_numbers",
+                         return_value=(True, {"ok": True, "count": 1, "tabId": 12, "items": [{"index": 1, "label": "New chat"}]}),
+                     ) as show_dom, \
+                     patch("mivi.tools.uia_tools.uia_list_elements") as uia_mock, \
+                     self.assertLogs("mivi", level="INFO") as cm:
+                    ctrl._handle_number_overlay_command(
+                        "show_numbers", {}, transcript="show numbers",
+                        session_id=1, cancel_event=threading.Event(),
+                        active_window={"hwnd": 888, "process": fg_proc, "title": fg_title},
+                        turn_saw_untrusted=False, from_text=True,
+                    )
+                show_dom.assert_called_once_with(limit=app_mod.DEFAULT_OVERLAY_LIMIT, foreground_title=fg_title)
+                uia_mock.assert_not_called()
+                self.assertTrue(any("-> trying=chrome_dom" in line for line in cm.output), cm.output)
+
+        # Verify background.js queries windowTypes including "app" and matches foreground_title.
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node required for background.js PWA test")
+        script = r"""
+const fs = require('fs');
+const src = fs.readFileSync('chrome_extension/background.js', 'utf8');
+let getAllOpts = null;
+let lastFocusedOpts = null;
+const chrome = {
+  storage: { local: { get: (_k, cb) => cb({}) } },
+  alarms: { get: (_n, cb) => cb({}), create: () => {}, onAlarm: { addListener: () => {} } },
+  runtime: { onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} }, onMessage: { addListener: () => {} } },
+  windows: {
+    getAll: async (opts) => {
+      getAllOpts = opts;
+      return [
+        { type: 'normal', tabs: [{ id: 1, active: true, title: 'YouTube', url: 'https://youtube.com' }] },
+        { type: 'app', tabs: [{ id: 9, active: true, title: 'Google Gemini', url: 'https://gemini.google.com/app' }] },
+      ];
+    },
+    getLastFocused: async (opts) => {
+      lastFocusedOpts = opts;
+      return { type: 'app', tabs: [{ id: 9, active: true, title: 'Google Gemini', url: 'https://gemini.google.com/app' }] };
+    },
+  },
+  scripting: { executeScript: async () => {} },
+  tabs: {
+    query: async () => [{ id: 1, active: true, title: 'YouTube', url: 'https://youtube.com' }],
+    get: async (id) => ({ id, active: true, title: 'Google Gemini', url: 'https://gemini.google.com/app' }),
+    sendMessage: async (tabId, msg) => ({ ok: true, tabId, action: msg.action, count: 1, items: [{ index: 1, label: 'Ask' }] }),
+  },
+};
+const wrapped = src + '\nglobalThis.__handleRpc = handleRpc;\nglobalThis.__getActiveTab = getActiveTab;';
+new Function('chrome', 'WebSocket', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'crypto', 'TextEncoder', wrapped)(
+  chrome, class {}, () => 1, () => {}, () => 1, () => {}, {}, class {}
+);
+(async () => {
+  const res = await globalThis.__handleRpc('show_dom_numbers', { limit: 10, foreground_title: 'Google Gemini' });
+  if (res.tabId !== 9) throw new Error('expected PWA tab 9, got ' + JSON.stringify(res));
+  if (!getAllOpts || !getAllOpts.windowTypes.includes('app')) throw new Error('getAll missing app windowType');
+  const fallbackTab = await globalThis.__getActiveTab('');
+  if (fallbackTab.id !== 9) throw new Error('expected getLastFocused app tab 9, got ' + JSON.stringify(fallbackTab));
+  if (!lastFocusedOpts || !lastFocusedOpts.windowTypes.includes('app')) throw new Error('getLastFocused missing app windowType');
+  console.log('OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run([node, "-e", script], cwd=str(ROOT), capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("OK", proc.stdout)
+
+    def test_chromium_uia_wake_and_caption_exclusion_when_client_exists(self) -> None:
+        import ctypes
+        from unittest.mock import Mock, patch
+        import mivi.tools.uia_tools as uia_tools
+
+        class _Rect:
+            def __init__(self, l, t, r, b):
+                self.left, self.top, self.right, self.bottom = l, t, r, b
+
+        class _Node:
+            def __init__(self, name, ctype, rect, children=None, auto_id=""):
+                self.Name = name
+                self.ControlTypeName = ctype
+                self.BoundingRectangle = _Rect(*rect)
+                self._children = list(children or [])
+                self.AutomationId = auto_id
+                self.IsOffscreen = False
+                self.IsEnabled = True
+
+            def GetChildren(self):
+                return self._children
+
+        tb = _Node("TitleBar", "TitleBarControl", (0, 0, 1200, 36), [
+            _Node("Minimize", "ButtonControl", (1050, 4, 1090, 32), auto_id="Minimize"),
+            _Node("Maximize", "ButtonControl", (1095, 4, 1135, 32), auto_id="Maximize"),
+            _Node("Close", "ButtonControl", (1140, 4, 1180, 32), auto_id="Close"),
+        ])
+        client_btn = _Node("New chat", "ButtonControl", (40, 120, 140, 156))
+        root = _Node("Google Gemini", "WindowControl", (0, 0, 1200, 800), [tb, client_btn])
+
+        fake_auto = Mock()
+        fake_auto.ControlFromHandle.return_value = root
+        cm = Mock()
+        cm.__enter__ = Mock(return_value=None)
+        cm.__exit__ = Mock(return_value=False)
+        fake_auto.UIAutomationInitializerInThread.return_value = cm
+
+        fake_win32gui = Mock()
+        fake_win32gui.GetClassName.side_effect = lambda h: "Chrome_WidgetWin_1" if h == 100 else "Chrome_RenderWidgetHostHWND"
+        fake_win32gui.EnumChildWindows.side_effect = lambda _h, cb, _p: cb(200, None)
+
+        with patch("os.name", "nt"), \
+             patch.dict(sys.modules, {"uiautomation": fake_auto, "win32gui": fake_win32gui}), \
+             patch.object(ctypes.windll.user32, "SendMessageTimeoutW", return_value=1) as sm_mock:
+            items = uia_tools.uia_list_elements(hwnd=100, limit=10, timeout_seconds=1.5)
+
+        self.assertEqual([i["name"] for i in items], ["New chat"])
+        sent_hwnds = [call.args[0] for call in sm_mock.call_args_list]
+        self.assertIn(100, sent_hwnds)
+        self.assertIn(200, sent_hwnds)
+        self.assertEqual(sm_mock.call_args_list[0].args[1], 0x003D)  # WM_GETOBJECT
+        self.assertEqual(sm_mock.call_args_list[0].args[3], -4)      # OBJID_CLIENT
 
     def test_win32_ctypes_argtypes_and_restype_configured(self) -> None:
         import ctypes

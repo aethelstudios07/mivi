@@ -27,8 +27,25 @@ from mivi.core.logger_setup import get_logger
 log = get_logger("chrome_bridge")
 
 _STRICT_EXTENSION_ORIGIN_RE = re.compile(r"^chrome-extension://([a-p]{32})$")
+_BROWSER_PROCESSES: frozenset[str] = frozenset({"chrome.exe", "chrome_proxy.exe", "msedge.exe"})
 AUTH_TIMEOUT_SECONDS = 5.0
 AUTH_CLOSE_CODE = 4001
+
+
+def _active_browser_foreground_title(explicit_title: str = "") -> str:
+    """Return explicit title, or current foreground browser window title if Chrome/PWA/Edge."""
+    clean = str(explicit_title or "").strip()
+    if clean:
+        return clean
+    try:
+        import mivi.tools.tools as _tools
+
+        ctx = _tools.get_active_window_context()
+        if str(ctx.get("process") or "").strip().lower() in _BROWSER_PROCESSES:
+            return str(ctx.get("title") or "").strip()
+    except Exception:
+        pass
+    return ""
 
 
 def get_mivi_appdata_dir() -> Path:
@@ -227,16 +244,7 @@ class ChromeBridgeServer:
             return len(self._clients) if self._clients else (1 if self._client is not None else 0)
 
     def _select_connection(self, target_title: str = "") -> _BridgeConn | None:
-        title_hint = str(target_title or "").strip().lower()
-        if not title_hint:
-            try:
-                import mivi.tools.tools as _tools
-
-                ctx = _tools.get_active_window_context()
-                if str(ctx.get("process") or "").strip().lower() == "chrome.exe":
-                    title_hint = str(ctx.get("title") or "").strip().lower()
-            except Exception:
-                title_hint = ""
+        title_hint = _active_browser_foreground_title(target_title).lower()
         with self._lock:
             if self._clients:
                 conns = list(self._clients.values())
@@ -464,7 +472,7 @@ class ChromeBridgeServer:
             self._release_client(ws, conn_id)
 
     async def _send_rpc(self, method: str, params: dict[str, Any], timeout: float) -> Any:
-        conn = self._select_connection()
+        conn = self._select_connection(target_title=str(params.get("foreground_title") or ""))
         if conn is None or conn.ws is None:
             raise RuntimeError("Chrome extension bridge is not connected.")
         ws = conn.ws
@@ -614,10 +622,17 @@ def get_page_summary_text(max_chars: int = 4000, timeout: float = 3.5) -> tuple[
     )
 
 
-def focus_input(target: str | None = None, timeout: float = 3.0) -> tuple[bool, Any]:
+def focus_input(
+    target: str | None = None,
+    timeout: float = 3.0,
+    foreground_title: str = "",
+) -> tuple[bool, Any]:
     params: dict[str, Any] = {}
     if target:
         params["target"] = str(target)
+    fg = str(foreground_title or "").strip() or ("" if target else _active_browser_foreground_title())
+    if fg:
+        params["foreground_title"] = fg
     return _bridge_instance.call("focus_input", params, timeout=timeout)
 
 
@@ -626,6 +641,7 @@ def type_in_page(
     press_enter: bool = False,
     target: str | None = None,
     timeout: float = 4.0,
+    foreground_title: str = "",
 ) -> tuple[bool, Any]:
     params: dict[str, Any] = {
         "text": str(text or ""),
@@ -633,6 +649,9 @@ def type_in_page(
     }
     if target:
         params["target"] = str(target)
+    fg = str(foreground_title or "").strip() or ("" if target else _active_browser_foreground_title())
+    if fg:
+        params["foreground_title"] = fg
     return _bridge_instance.call("type_in_page", params, timeout=timeout)
 
 
@@ -677,10 +696,14 @@ def show_dom_numbers(
     limit: int = 40,
     tab_id: int | None = None,
     timeout: float = 3.5,
+    foreground_title: str = "",
 ) -> tuple[bool, Any]:
     params: dict[str, Any] = {"limit": max(1, min(80, int(limit)))}
     if tab_id is not None:
         params["id"] = int(tab_id)
+    fg = _active_browser_foreground_title(foreground_title)
+    if fg:
+        params["foreground_title"] = fg
     return _bridge_instance.call("show_dom_numbers", params, timeout=timeout)
 
 
@@ -688,20 +711,28 @@ def click_dom_number(
     index: int,
     tab_id: int | None = None,
     timeout: float = 3.5,
+    foreground_title: str = "",
 ) -> tuple[bool, Any]:
     params: dict[str, Any] = {"index": int(index)}
     if tab_id is not None:
         params["id"] = int(tab_id)
+    fg = _active_browser_foreground_title(foreground_title)
+    if fg:
+        params["foreground_title"] = fg
     return _bridge_instance.call("click_dom_number", params, timeout=timeout)
 
 
 def hide_dom_numbers(
     tab_id: int | None = None,
     timeout: float = 2.0,
+    foreground_title: str = "",
 ) -> tuple[bool, Any]:
     params: dict[str, Any] = {}
     if tab_id is not None:
         params["id"] = int(tab_id)
+    fg = _active_browser_foreground_title(foreground_title)
+    if fg:
+        params["foreground_title"] = fg
     return _bridge_instance.call("hide_dom_numbers", params, timeout=timeout)
 
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 import math
 import os
 import random
@@ -2359,25 +2358,3 @@ class MiviPill(QWidget):
                 painter.drawPath(lid)
 
         painter.restore()
-
-    def nativeEvent(self, eventType, message):  # noqa: N802
-        if sys.platform == "win32" and eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
-            try:
-                if message is not None:
-                    addr = int(message)
-                    if addr:
-                        msg = wintypes.MSG.from_address(addr)
-                        if msg.message == 0x0312:  # WM_HOTKEY
-                            self.hotkey_triggered.emit(int(msg.wParam))
-                            return True, 0
-            except Exception:
-                pass
-        try:
-            ret = super().nativeEvent(eventType, message)
-            if isinstance(ret, tuple) and len(ret) == 2:
-                handled, result = ret
-                # PyQt6 6.12.2 / Qt 6.12.0 returns (False, None); returning None for qintptr crashes SIP.
-                return bool(handled), (0 if result is None else int(result))
-        except Exception:
-            pass
-        return False, 0

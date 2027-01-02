@@ -68,8 +68,40 @@ log = setup_logging()
 install_crash_hooks(log)
 
 import keyboard
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import QAbstractNativeEventFilter, QTimer
 from PyQt6.QtWidgets import QApplication
+
+_CHROME_BRIDGE_PROCESSES: frozenset[str] = frozenset({
+    "chrome.exe",
+    "chrome_proxy.exe",
+    "msedge.exe",
+})
+
+
+class Win32HotkeyEventFilter(QAbstractNativeEventFilter):
+    """GUI-thread Win32 WM_HOTKEY event filter immune to widget HWND changes."""
+
+    def __init__(self, on_hotkey: Callable[[int], None]) -> None:
+        super().__init__()
+        self._on_hotkey = on_hotkey
+
+    def nativeEventFilter(self, eventType, message):  # noqa: N802
+        if sys.platform == "win32" and eventType in (b"windows_dispatcher_MSG", b"windows_generic_MSG"):
+            try:
+                if message is not None:
+                    addr = int(message)
+                    if addr:
+                        from ctypes import wintypes
+
+                        msg = wintypes.MSG.from_address(addr)
+                        if msg.message == 0x0312:  # WM_HOTKEY
+                            hk_id = int(msg.wParam)
+                            log.info("[HOTKEY] WM_HOTKEY received id=%d", hk_id)
+                            self._on_hotkey(hk_id)
+                            return True, 0
+            except Exception as exc:
+                log.debug("[HOTKEY] nativeEventFilter error: %s", exc)
+        return False, 0
 
 from mivi.audio.audio_io import (
     AudioManager,
@@ -373,6 +405,7 @@ class MiviController:
         self._pill.hotkey_triggered.connect(self._on_win32_hotkey)
         self._pill.record_toggled.connect(self._toggle_screen_recording)
         self._registered_hotkeys: dict[int, Callable[[], None]] = {}
+        self._hotkey_filter: Win32HotkeyEventFilter | None = None
         self._hotkey_hwnd = 0
         self._used_keyboard_fallback = False
         self._pill.set_wake_word_enabled(self._wake_enabled)
@@ -469,64 +502,49 @@ class MiviController:
         specs.append((3, KILL_HOTKEY, self._on_kill_hotkey, False))
 
         _configure_hotkey_win32_types()
-        hwnd = 0
-        if os.name == "nt":
-            try:
-                hwnd = int(self._pill.winId())
-            except Exception:
-                hwnd = 0
-        self._hotkey_hwnd = hwnd
+        self._hotkey_hwnd = 0
         self._registered_hotkeys.clear()
         self._used_keyboard_fallback = False
 
-        for hk_id, raw_spec, handler, is_ptt in specs:
+        if os.name == "nt":
+            app = QApplication.instance()
+            if app is not None and self._hotkey_filter is None:
+                self._hotkey_filter = Win32HotkeyEventFilter(self._pill.hotkey_triggered.emit)
+                app.installNativeEventFilter(self._hotkey_filter)
+
+        for hk_id, raw_spec, handler, _is_ptt in specs:
             parsed = parse_win32_hotkey(raw_spec)
             registered_native = False
             if os.name == "nt" and parsed is not None:
-                if not hwnd:
-                    log.warning(
-                        "[HOTKEY] RegisterHotKey failed for '%s' (err=no_hwnd); falling back to keyboard",
-                        raw_spec,
-                    )
-                else:
-                    mods, vk = parsed
-                    try:
-                        ok = bool(ctypes.windll.user32.RegisterHotKey(hwnd, hk_id, mods | _MOD_NOREPEAT, vk))
-                        if ok:
-                            self._registered_hotkeys[hk_id] = handler
-                            registered_native = True
-                            log.info(
-                                "[HOTKEY] Registered native Win32 hotkey '%s' (id=%d, hwnd=%s).",
-                                raw_spec,
-                                hk_id,
-                                hwnd,
-                            )
-                        else:
-                            err_code: object = "unknown"
-                            try:
-                                err_code = int(ctypes.windll.kernel32.GetLastError())
-                            except Exception:
-                                pass
-                            log.warning(
-                                "[HOTKEY] RegisterHotKey failed for '%s' (err=%s); falling back to keyboard",
-                                raw_spec,
-                                err_code,
-                            )
-                    except Exception as exc:
+                mods, vk = parsed
+                try:
+                    ok = bool(ctypes.windll.user32.RegisterHotKey(None, hk_id, mods | _MOD_NOREPEAT, vk))
+                    if ok:
+                        self._registered_hotkeys[hk_id] = handler
+                        registered_native = True
+                        log.info("[HOTKEY] Registered thread-level hotkey '%s' (id=%d).", raw_spec, hk_id)
+                    else:
+                        err_code: object = "unknown"
+                        try:
+                            err_code = int(ctypes.windll.kernel32.GetLastError())
+                        except Exception:
+                            pass
                         log.warning(
                             "[HOTKEY] RegisterHotKey failed for '%s' (err=%s); falling back to keyboard",
                             raw_spec,
-                            exc,
+                            err_code,
                         )
+                except Exception as exc:
+                    log.warning(
+                        "[HOTKEY] RegisterHotKey failed for '%s' (err=%s); falling back to keyboard",
+                        raw_spec,
+                        exc,
+                    )
 
             if not registered_native:
                 self._used_keyboard_fallback = True
                 try:
-                    if is_ptt:
-                        keyboard.on_press_key(raw_spec, self._on_ptt_down, suppress=False)
-                        keyboard.on_release_key(raw_spec, self._on_ptt_up, suppress=False)
-                    else:
-                        keyboard.add_hotkey(raw_spec, handler, suppress=False)
+                    keyboard.add_hotkey(raw_spec, handler, suppress=False)
                     log.info("[HOTKEY] Registered fallback keyboard hook for '%s'.", raw_spec)
                 except Exception as exc:
                     log.error("[ERROR] Failed to register global hotkey '%s': %s", raw_spec, exc)
@@ -569,14 +587,22 @@ class MiviController:
             pass
         cancel_all_timers()
         set_failover_callback(None)
-        if os.name == "nt" and self._hotkey_hwnd and self._registered_hotkeys:
+        if os.name == "nt" and self._registered_hotkeys:
             _configure_hotkey_win32_types()
             for hk_id in list(self._registered_hotkeys):
                 try:
-                    ctypes.windll.user32.UnregisterHotKey(self._hotkey_hwnd, hk_id)
+                    ctypes.windll.user32.UnregisterHotKey(None, hk_id)
                 except Exception:
                     pass
             self._registered_hotkeys.clear()
+        if self._hotkey_filter is not None:
+            try:
+                app = QApplication.instance()
+                if app is not None:
+                    app.removeNativeEventFilter(self._hotkey_filter)
+            except Exception:
+                pass
+            self._hotkey_filter = None
         if self._used_keyboard_fallback:
             try:
                 keyboard.unhook_all()
@@ -2413,7 +2439,8 @@ class MiviController:
                 bridge_connected = bool(chrome_bridge_mod.is_connected())
             except Exception as exc:
                 log.debug("[OVERLAY] Failed checking chrome_bridge connection state: %s", exc)
-            trying_path = "chrome_dom" if (proc == "chrome.exe" and bridge_connected) else "uia"
+            is_browser_proc = proc in _CHROME_BRIDGE_PROCESSES
+            trying_path = "chrome_dom" if (is_browser_proc and bridge_connected) else "uia"
             log.info(
                 "[OVERLAY] show_numbers | fg_proc=%s fg_title='%s' bridge_connected=%s -> trying=%s",
                 proc or "unknown",
@@ -2422,13 +2449,16 @@ class MiviController:
                 trying_path,
             )
 
-            # Prefer real DOM numbering on Chrome http(s) webpages when the bridge is connected.
-            if proc == "chrome.exe":
+            # Prefer real DOM numbering on Chrome/PWA/Edge http(s) windows when the bridge is connected.
+            if is_browser_proc:
                 if not bridge_connected or chrome_bridge_mod is None:
                     log.info("[OVERLAY] chrome_dom skipped/failed: bridge not connected; falling back to UIA")
                 else:
                     try:
-                        ok, dom_res = chrome_bridge_mod.show_dom_numbers(limit=DEFAULT_OVERLAY_LIMIT)
+                        ok, dom_res = chrome_bridge_mod.show_dom_numbers(
+                            limit=DEFAULT_OVERLAY_LIMIT,
+                            foreground_title=fg_title,
+                        )
                         if ok and isinstance(dom_res, dict) and dom_res.get("ok") and int(dom_res.get("count") or 0) > 0:
                             tab_id = dom_res.get("tabId")
                             entries = self._number_overlay.set_dom_overlay(
