@@ -18,7 +18,7 @@ import wave
 from collections import OrderedDict, deque
 import math
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 # Stub optional verifier training helper before openWakeWord is imported so sklearn (~130-145 MB) isn't loaded.
 if "openwakeword.custom_verifier_model" not in sys.modules:
