@@ -918,8 +918,9 @@ class MiviController:
             ready = self._recording_ready = threading.Event()
             self._busy = True
 
-        flush_preroll = is_wake
-        settle_ms = 250 if is_wake else 0
+        is_continue = src == "session_continue"
+        flush_preroll = is_wake or is_continue
+        settle_ms = 250 if is_wake else (int(getattr(_cfg, "POST_TTS_SETTLE_MS", 300)) if is_continue else 0)
         if am is not None:
             if hasattr(am, "clear_capture_events"):
                 am.clear_capture_events()

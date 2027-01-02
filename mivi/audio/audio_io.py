@@ -116,13 +116,24 @@ def update_ambient_from_speech(rms: float, is_speech: bool, vad_prob: float | No
     return get_proximity_floor()
 
 
+def update_idle_ambient_ema(rms: float, vad_prob: float | None = None, alpha: float = 0.02) -> float:
+    """Slowly track ambient noise during quiet IDLE_WAKE frames when Silero VAD confirms non-speech."""
+    if vad_prob is None or float(vad_prob) >= 0.25:
+        return get_ambient_rms()
+    val = max(0.0005, min(0.08, float(rms)))
+    rate = max(0.001, min(0.2, float(alpha)))
+    with _ambient_lock:
+        global _ambient_rms
+        _ambient_rms = max(0.0005, min(0.08, _ambient_rms * (1.0 - rate) + val * rate))
+        return _ambient_rms
+
+
 def get_proximity_floor() -> float:
-    """Return min(max_auto_floor, max(min_voice_rms, ambient_rms * ambient_multiplier))."""
-    raw_floor = max(
+    """Return adaptive floor max(min_voice_rms, ambient_rms * ambient_multiplier) without rigid 0.0060 cap."""
+    return max(
         float(_cfg.MIN_VOICE_RMS),
         get_ambient_rms() * float(_cfg.AMBIENT_MULTIPLIER),
     )
-    return min(float(_cfg.MAX_AUTO_FLOOR), raw_floor)
 
 
 def calibrate_ambient_noise(duration: float = AMBIENT_CALIBRATE_STARTUP_SECONDS) -> float:
@@ -944,6 +955,7 @@ class AudioManager:
 
         # IDLE_WAKE accumulator (512 -> 1280 samples for openWakeWord).
         self._wake_buf = np.empty((0,), dtype=np.int16)
+        self._idle_ema_counter = 0
         self._wake_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=32)
         self._wake_thread: threading.Thread | None = None
         self._wake_enabled = False
@@ -1443,6 +1455,7 @@ class AudioManager:
         if skip_main:
             return
 
+        sample_idle_ema = False
         with self._lock:
             # Maintain 0.3s rolling pre-roll ring buffer across active modes.
             max_samples = round(PRE_ROLL_SECONDS * self._sample_rate)
@@ -1478,6 +1491,8 @@ class AudioManager:
                     while self._wake_buf.size >= WAKEWORD_FRAME_SAMPLES:
                         wake_frames.append(self._wake_buf[:WAKEWORD_FRAME_SAMPLES].copy())
                         self._wake_buf = self._wake_buf[WAKEWORD_FRAME_SAMPLES:].copy()
+                    self._idle_ema_counter += 1
+                    sample_idle_ema = (self._idle_ema_counter % 10 == 0)
             elif mode == AudioMode.CAPTURING:
                 self._level = norm_level
 
@@ -1488,7 +1503,13 @@ class AudioManager:
                 pass
         elif fire_barge_cb is not None:
             threading.Thread(target=fire_barge_cb, daemon=True).start()
-        elif wake_frames:
+        elif mode == AudioMode.IDLE_WAKE:
+            if sample_idle_ema and chunk.size == VAD_CHUNK_SAMPLES:
+                try:
+                    prob = self._get_gate()._vad.probability(chunk)
+                    update_idle_ambient_ema(rms, vad_prob=prob, alpha=0.02)
+                except Exception:
+                    pass
             for wf in wake_frames:
                 try:
                     self._wake_queue.put_nowait(wf)

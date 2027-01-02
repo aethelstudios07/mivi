@@ -46,9 +46,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "audio": {
         "language": "en",
         "vad_speech_threshold": 0.55,
-        "min_voice_rms": 0.0015,
-        "max_auto_floor": 0.0060,
-        "ambient_multiplier": 2.5,
+        "min_voice_rms": 0.0012,
+        "ambient_multiplier": 1.4,
+        "post_tts_settle_ms": 300,
         "silence_timeout": 1.1,
         "no_speech_timeout_seconds": 6.0,
         "max_listen_seconds": 12.0,
@@ -330,10 +330,11 @@ WAKEWORD_ENABLED = True
 WAKEWORD_MODEL = "models/hey_mivi.onnx"
 WAKEWORD_PHRASE = "hey mivi"
 VAD_SPEECH_THRESHOLD = 0.55
-MIN_VOICE_RMS = 0.0015
-MAX_AUTO_FLOOR = 0.0060
-AMBIENT_MULTIPLIER = 2.5
-PROXIMITY_MULTIPLIER = 2.5
+MIN_VOICE_RMS = 0.0012
+MAX_AUTO_FLOOR = 0.0060  # retained for backwards compatibility; no longer rigidly clamps adaptive floor
+AMBIENT_MULTIPLIER = 1.4
+PROXIMITY_MULTIPLIER = 1.4
+POST_TTS_SETTLE_MS = 300
 VAD_SILENCE_STOP_SECONDS = 1.1
 NO_SPEECH_TIMEOUT_SECONDS = 6.0
 MAX_LISTEN_SECONDS = 12.0
@@ -465,7 +466,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     global NOTES_DIR, JOURNAL_DIR, LISTS_DIR, WA_PROFILE_DIR
     global STT_LANGUAGE, RECORDING_TAIL_SECONDS, PRE_ROLL_SECONDS
     global WAKEWORD_ENABLED, WAKEWORD_MODEL, WAKEWORD_PHRASE
-    global VAD_SPEECH_THRESHOLD, MIN_VOICE_RMS, MAX_AUTO_FLOOR, AMBIENT_MULTIPLIER, PROXIMITY_MULTIPLIER
+    global VAD_SPEECH_THRESHOLD, MIN_VOICE_RMS, MAX_AUTO_FLOOR, AMBIENT_MULTIPLIER, PROXIMITY_MULTIPLIER, POST_TTS_SETTLE_MS
     global VAD_SILENCE_STOP_SECONDS, NO_SPEECH_TIMEOUT_SECONDS, MAX_LISTEN_SECONDS, STT_MIN_RMS
     global BARGE_IN_ENABLED, BARGE_IN_RMS_THRESHOLD, SILENT_TEXT_REPLIES, SHOW_REC_BADGE
     global GROQ_STT_URL, GROQ_STT_MODEL, WHISPER_PROMPT, GROQ_STT_PROMPT
@@ -613,12 +614,16 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     VAD_SPEECH_THRESHOLD = float(
         _env_override("VAD_SPEECH_THRESHOLD", str(audio.get("vad_speech_threshold", 0.55)))
     )
-    MIN_VOICE_RMS = float(audio.get("min_voice_rms", 0.0015))
+    MIN_VOICE_RMS = float(audio.get("min_voice_rms", 0.0012))
     MAX_AUTO_FLOOR = float(audio.get("max_auto_floor", 0.0060))
     AMBIENT_MULTIPLIER = float(
-        audio.get("ambient_multiplier", audio.get("proximity_multiplier", 2.5))
+        audio.get("ambient_multiplier", audio.get("proximity_multiplier", 1.4))
     )
     PROXIMITY_MULTIPLIER = AMBIENT_MULTIPLIER
+    try:
+        POST_TTS_SETTLE_MS = max(0, min(1500, int(audio.get("post_tts_settle_ms", 300))))
+    except (TypeError, ValueError):
+        POST_TTS_SETTLE_MS = 300
     VAD_SILENCE_STOP_SECONDS = float(audio.get("silence_timeout", 1.1))
     NO_SPEECH_TIMEOUT_SECONDS = float(audio.get("no_speech_timeout_seconds", 6.0))
     MAX_LISTEN_SECONDS = float(audio.get("max_listen_seconds", 12.0))

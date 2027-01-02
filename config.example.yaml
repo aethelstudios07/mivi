@@ -14,9 +14,9 @@ hotkeys:
 audio:
   language: "en"
   vad_speech_threshold: 0.55
-  min_voice_rms: 0.0015
-  max_auto_floor: 0.0060
-  ambient_multiplier: 2.5
+  min_voice_rms: 0.0012
+  ambient_multiplier: 1.4
+  post_tts_settle_ms: 300
   silence_timeout: 1.1
   no_speech_timeout_seconds: 6.0
   max_listen_seconds: 12.0
