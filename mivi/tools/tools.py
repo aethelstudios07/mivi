@@ -498,17 +498,74 @@ def _title_matches_target(fg_title: str, name: str) -> bool:
     return any(hint and hint in title_l for hint in hints)
 
 
-def _confirm_app_foreground(name: str, verb: str = "opened") -> tuple[bool, str]:
-    """Wait 0.4s after an action and honestly report foreground window state."""
-    time.sleep(0.4)
-    fg = _foreground_window_title()
+def _confirm_app_foreground(
+    name: str, verb: str = "opened", timeout_s: float = 2.5
+) -> tuple[bool, str]:
+    """Poll up to ``timeout_s`` for target foreground focus and report honestly."""
     label = _canonical_app_name(name).title() or name
-    if _title_matches_target(fg, name):
-        return True, f"Done — {label} is {verb} and focused."
+    deadline = time.monotonic() + max(0.2, float(timeout_s))
+    fg = ""
+    while True:
+        fg = _foreground_window_title()
+        if _title_matches_target(fg, name):
+            return True, f"Done — {label} is {verb} and focused."
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.2)
     if verb == "switched to":
         current = fg or "another window"
         return False, f"Tried to switch to {label}, but {current} is still focused."
-    return True, f"{label} opened, but it isn't focused yet."
+    return ToolResult(
+        False,
+        f"{label} {verb}, but it isn't focused yet.",
+        verified=False,
+        reason=f"{label} {verb}, but foreground stayed '{fg or 'unknown'}'.",
+    )
+
+
+def _focus_existing_app_window(name: str, timeout_s: float = 2.5) -> tuple[bool, str] | None:
+    """If ``name`` already has a visible window, focus it via _unlock_and_focus_hwnd and verify up to 2.5s."""
+    app_key = _canonical_app_name(name)
+    if not app_key:
+        return None
+    if os.name == "nt":
+        try:
+            import win32gui
+
+            best = _find_best_hwnd(app_key)
+            if best is None:
+                return None
+            hwnd, title = best
+            _unlock_and_focus_hwnd(hwnd)
+            deadline = time.monotonic() + max(0.4, float(timeout_s))
+            retried = False
+            fg_title = ""
+            while True:
+                fg_hwnd = int(win32gui.GetForegroundWindow() or 0)
+                fg_title = (win32gui.GetWindowText(fg_hwnd) or "").strip() if fg_hwnd else ""
+                if fg_hwnd == hwnd or _title_matches_target(fg_title, app_key):
+                    label = app_key.title() if len(app_key) <= 14 else title[:24]
+                    return ToolResult(True, f"Done — {label} is opened and focused.", verified=True)
+                now = time.monotonic()
+                if now >= deadline:
+                    break
+                if not retried and (deadline - now) <= (timeout_s * 0.5):
+                    _unlock_and_focus_hwnd(hwnd)
+                    retried = True
+                time.sleep(0.2)
+            label = app_key.title() if len(app_key) <= 14 else title[:24]
+            reason = f"Tried to focus {label}, but '{fg_title or 'another window'}' stayed focused."
+            return ToolResult(False, reason, verified=False, reason=reason)
+        except Exception:
+            return None
+    wins = _find_matching_windows(app_key)
+    if not wins:
+        return None
+    try:
+        _force_foreground(wins[0])
+    except Exception:
+        return None
+    return _confirm_app_foreground(app_key, "opened", timeout_s=timeout_s)
 
 
 def _find_matching_windows(name: str) -> list[Any]:
@@ -1193,6 +1250,11 @@ def open_app(name: str) -> tuple[bool, str]:
             return False, f"Couldn't open {raw}: {exc}"
 
     app_key = _canonical_app_name(raw)
+    # Focus existing window first (e.g., gemini.exe already open) and verify up to 2.5s.
+    if app_key != "chrome" or not CHROME_DEBUG_ENABLED:
+        existing_res = _focus_existing_app_window(app_key, timeout_s=2.5)
+        if existing_res is not None:
+            return existing_res
     if app_key in APP_MAP:
         if app_key in APP_FALLBACK_URLS:
             if app_key != "youtube":

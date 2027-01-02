@@ -212,7 +212,7 @@ new Function('chrome', 'WebSocket', 'setInterval', 'clearInterval', 'setTimeout'
                 )
             self.assertEqual(
                 fast_router.route_fast("pause", auto_scroll_active=True)["actions"],
-                [{"tool": "auto_scroll", "args": {"action": "pause"}}],
+                [{"tool": "auto_scroll", "args": {"action": "stop"}}],
             )
             self.assertEqual(
                 fast_router.route_fast("stop", auto_scroll_active=True)["actions"],

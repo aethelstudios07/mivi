@@ -24,6 +24,11 @@ load_dotenv(BASE_DIR / ".env")
 CONFIG_FILE = BASE_DIR / "config.yaml"
 CONFIG_EXAMPLE_FILE = BASE_DIR / "config.example.yaml"
 
+_DEFAULT_STT_PROMPT = (
+    "Open YouTube, open Chrome, focus Gemini, switch to Gemini, switch to Antigravity, "
+    "open WhatsApp, close tab, close Extensions tab, show numbers, hide numbers, press 2, "
+    "keep scrolling, pause scroll, stop scrolling, sleep."
+)
 _DEFAULT_WHISPER_PROMPT = (
     "Open Chrome, close tab, switch tab, what tabs are open, which tabs are open, "
     "switch window, switch to Chrome, scroll to the bottom, paste screenshot, "
@@ -63,6 +68,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "edge_tts_timeout_ms": 1500,
         "routine_confirmations_silent": True,
         "tts_cache_enabled": True,
+        "tts_cache_dir": "data/tts_cache",
         "tts_cache_max_files": 250,
         "piper_model": "models/piper/en_US-amy-medium.onnx",
         "use_elevenlabs": False,
@@ -73,6 +79,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "barge_in_rms_threshold": 0.045,
         "silent_text_replies": True,
         "show_rec_badge": False,
+        "stt_prompt": _DEFAULT_STT_PROMPT,
         "whisper_prompt": _DEFAULT_WHISPER_PROMPT,
     },
     "models": {
@@ -370,7 +377,8 @@ STT_GEMINI_BACKUP_MODEL = "gemini-3.8-flash"
 STT_LOCAL_MODEL = "tiny.en"
 STT_COOLDOWN_SECONDS_ON_429 = 900
 WHISPER_PROMPT = _DEFAULT_WHISPER_PROMPT
-GROQ_STT_PROMPT = WHISPER_PROMPT
+STT_PROMPT = _DEFAULT_STT_PROMPT
+GROQ_STT_PROMPT = STT_PROMPT
 ELEVENLABS_MODEL_ID = "eleven_flash_v2_5"
 ELEVENLABS_DEFAULT_VOICE_ID = "JBFqnCBsd6RMkjVDRZzb"
 EDGE_TTS_VOICE = "en-IN-NeerjaNeural"
@@ -379,7 +387,7 @@ EDGE_TTS_TIMEOUT_MS = 1500
 ROUTINE_CONFIRMATIONS_SILENT = True
 TTS_CACHE_ENABLED = True
 TTS_CACHE_MAX_FILES = 250
-TTS_CACHE_DIR = NOTES_DIR / "tts_cache"
+TTS_CACHE_DIR = BASE_DIR / "data" / "tts_cache"
 PIPER_MODEL = "models/piper/en_US-amy-medium.onnx"
 USE_ELEVENLABS = False
 GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -488,7 +496,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     global VAD_SPEECH_THRESHOLD, MIN_VOICE_RMS, MAX_AUTO_FLOOR, AMBIENT_MULTIPLIER, PROXIMITY_MULTIPLIER, POST_TTS_SETTLE_MS
     global VAD_SILENCE_STOP_SECONDS, VAD_SILENCE_STOP_LONG_SECONDS, NO_SPEECH_TIMEOUT_SECONDS, MAX_LISTEN_SECONDS, STT_MIN_RMS
     global BARGE_IN_ENABLED, BARGE_IN_RMS_THRESHOLD, SILENT_TEXT_REPLIES, SHOW_REC_BADGE
-    global GROQ_STT_URL, GROQ_STT_MODEL, WHISPER_PROMPT, GROQ_STT_PROMPT
+    global GROQ_STT_URL, GROQ_STT_MODEL, WHISPER_PROMPT, STT_PROMPT, GROQ_STT_PROMPT
     global STT_ORDER, STT_GROQ_TURBO_MODEL, STT_GROQ_LARGE_MODEL
     global STT_GEMINI_MODEL, STT_GEMINI_BACKUP_MODEL, STT_LOCAL_MODEL, STT_COOLDOWN_SECONDS_ON_429
     global STT_LANGUAGE_CODES, STT_CUSTOM_VOCABULARY
@@ -585,7 +593,7 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     JOURNAL_DIR = NOTES_DIR / "journal"
     LISTS_DIR = NOTES_DIR / "lists"
     WA_PROFILE_DIR = NOTES_DIR / "wa_profile"
-    TTS_CACHE_DIR = NOTES_DIR / "tts_cache"
+    TTS_CACHE_DIR = _resolve_path(audio.get("tts_cache_dir") or "data/tts_cache", BASE_DIR / "data" / "tts_cache")
     RECORDINGS_DIR = _resolve_path(capture.get("recordings_dir") or "notes/recordings", NOTES_DIR / "recordings")
 
     raw_dirs = paths.get("allowed_dirs")
@@ -656,7 +664,8 @@ def reload_config(config_path: Path | None = None) -> dict[str, Any]:
     SILENT_TEXT_REPLIES = bool(audio.get("silent_text_replies", True))
     SHOW_REC_BADGE = bool(audio.get("show_rec_badge", False))
     WHISPER_PROMPT = str(audio.get("whisper_prompt") or _DEFAULT_WHISPER_PROMPT).strip()
-    GROQ_STT_PROMPT = WHISPER_PROMPT
+    STT_PROMPT = str(audio.get("stt_prompt") or audio.get("whisper_prompt") or _DEFAULT_STT_PROMPT).strip()
+    GROQ_STT_PROMPT = STT_PROMPT
     ELEVENLABS_MODEL_ID = str(audio.get("elevenlabs_model_id") or "eleven_flash_v2_5").strip()
     ELEVENLABS_DEFAULT_VOICE_ID = str(
         audio.get("elevenlabs_default_voice_id") or "JBFqnCBsd6RMkjVDRZzb"

@@ -534,12 +534,48 @@ _offline_whisper_models: dict[str, object] = {}
 _offline_whisper_lock = threading.Lock()
 _stt_cooldowns: dict[str, float] = {}
 _stt_cooldown_lock = threading.Lock()
+_GROQ_RPM_SOFT_LIMIT = 8
+_GROQ_RPM_WINDOW_SECONDS = 60.0
+_groq_rpm_lock = threading.Lock()
+_groq_req_times: dict[str, deque[float]] = {
+    "groq_turbo": deque(),
+    "groq_large": deque(),
+}
+
+
+def reset_groq_rpm_windows() -> None:
+    """Clear sliding 60-second Groq STT request timestamp windows (for tests)."""
+    with _groq_rpm_lock:
+        for dq in _groq_req_times.values():
+            dq.clear()
+
+
+def _prune_groq_window_locked(provider: str, now: float) -> deque[float]:
+    dq = _groq_req_times.setdefault(provider, deque())
+    cutoff = now - _GROQ_RPM_WINDOW_SECONDS
+    while dq and dq[0] <= cutoff:
+        dq.popleft()
+    return dq
+
+
+def _groq_rpm_count(provider: str, now: float | None = None) -> int:
+    ts = time.monotonic() if now is None else float(now)
+    with _groq_rpm_lock:
+        return len(_prune_groq_window_locked(provider, ts))
+
+
+def _record_groq_request(provider: str, now: float | None = None) -> None:
+    ts = time.monotonic() if now is None else float(now)
+    with _groq_rpm_lock:
+        dq = _prune_groq_window_locked(provider, ts)
+        dq.append(ts)
 
 
 def reset_stt_cooldowns() -> None:
-    """Clear in-memory STT provider 429 cooldowns (useful for tests or manual retry)."""
+    """Clear in-memory STT provider 429 cooldowns and Groq RPM windows (for tests)."""
     with _stt_cooldown_lock:
         _stt_cooldowns.clear()
+    reset_groq_rpm_windows()
 
 
 def _stt_cooldown_remaining(provider: str) -> float:
@@ -660,13 +696,15 @@ def _transcribe_groq_provider(wav_bytes: bytes, provider_key: str, model_name: s
         raise _SttProviderError("missing GROQ_API_KEY")
 
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
+    stt_prompt = str(getattr(_cfg, "STT_PROMPT", "") or getattr(_cfg, "GROQ_STT_PROMPT", "") or "").strip()
     data = {
         "model": model_name,
         "response_format": "json",
         "language": _cfg.STT_LANGUAGE,
-        "prompt": _cfg.GROQ_STT_PROMPT,
+        "prompt": stt_prompt,
     }
     files = {"file": ("command.wav", wav_bytes, "audio/wav")}
+    _record_groq_request(provider_key)
     log.info(
         "[AUDIO] STT request -> url=%s model=%s lang=%s wav_bytes=%d",
         _cfg.GROQ_STT_URL,
@@ -931,6 +969,19 @@ def transcribe_audio(
             errors.append(f"{provider}: HTTP 429 cooldown ({remaining:.0f}s)")
             saw_rate_limit = True
             continue
+
+        if provider in {"groq_turbo", "groq_large"} and idx + 1 < len(chain):
+            rpm_used = _groq_rpm_count(provider)
+            if rpm_used >= _GROQ_RPM_SOFT_LIMIT:
+                next_name = chain[idx + 1]
+                log.info(
+                    "[AUDIO] STT provider %s reached %d req/60s soft limit (>=%d) -> proactively routing to %s",
+                    provider,
+                    rpm_used,
+                    _GROQ_RPM_SOFT_LIMIT,
+                    next_name,
+                )
+                continue
 
         try:
             if provider == "groq_turbo":
@@ -2592,12 +2643,18 @@ def split_tts_sentences(text: str) -> list[str]:
 
 
 def _tts_disk_cache_allowed(cache_dir: Path) -> bool:
-    """Prevent unit tests from writing into the user's real notes/tts_cache/ directory."""
+    """Prevent unit tests from writing into real data/tts_cache/ or notes/tts_cache/."""
     if not is_test_run():
         return True
     try:
-        real_default = (_cfg.BASE_DIR / "notes" / "tts_cache").resolve()
-        return cache_dir.resolve() != real_default
+        resolved = cache_dir.resolve()
+        for protected in (
+            (_cfg.BASE_DIR / "data" / "tts_cache").resolve(),
+            (_cfg.BASE_DIR / "notes" / "tts_cache").resolve(),
+        ):
+            if resolved == protected:
+                return False
+        return True
     except OSError:
         return False
 
@@ -3092,11 +3149,13 @@ class TTSPlayer:
         self,
         phrases: tuple[str, ...] = TTS_PREWARM_PHRASES,
         cancel_event: threading.Event | None = None,
+        cache_dir: Path | None = None,
     ) -> int:
-        """Background-friendly pre-warm of frequent short confirmations (never uses ElevenLabs)."""
+        """Load cached confirmations from disk; only synthesize missing phrases via edge-tts/piper."""
         if not _cfg.TTS_CACHE_ENABLED or self.muted:
             return 0
         target_provider = "piper_local" if self._provider == "piper_local" else "edge_tts"
+        loaded_from_disk = 0
         warmed = 0
         for phrase in phrases:
             if self._is_aborted(cancel_event) or self.muted:
@@ -3105,9 +3164,15 @@ class TTSPlayer:
             if not clean or len(clean) > _TTS_CACHE_MAX_TEXT_LEN:
                 continue
             key = tts_cache_key(target_provider, self._voice_for_provider(target_provider), "default", clean)
-            if _tts_cache_get(key) is not None:
+            if _tts_cache_get(key, cache_dir=cache_dir) is not None:
+                loaded_from_disk += 1
                 continue
-            res = self._synthesize_cached(clean, cancel_event, provider_override=target_provider)
+            res = self._synthesize_cached(
+                clean,
+                cancel_event,
+                provider_override=target_provider,
+                cache_dir=cache_dir,
+            )
             if res is not None and not res[3]:
                 warmed += 1
             if cancel_event is not None:
@@ -3115,8 +3180,12 @@ class TTSPlayer:
                     break
             else:
                 time.sleep(0.05)
-        if warmed:
-            log.info("[AUDIO] TTS cache pre-warmed %d phrase(s).", warmed)
+        if loaded_from_disk or warmed:
+            log.info(
+                "[AUDIO] TTS cache loaded %d phrase(s) from disk; pre-warmed %d missing phrase(s).",
+                loaded_from_disk,
+                warmed,
+            )
         return warmed
 
     def _play_pcm_sounddevice(

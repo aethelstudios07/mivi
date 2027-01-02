@@ -2522,7 +2522,12 @@ class MiviController:
                 timeout_seconds=DEFAULT_WALK_TIMEOUT_SECONDS,
             )
             if not items:
-                msg = "No clickable elements found."
+                if proc in {"gemini.exe", "chrome.exe", "chrome_proxy.exe", "msedge.exe", "codex.exe", "chatgpt.exe"} or (
+                    hasattr(uia_tools, "last_walk_was_chromium_blocked") and uia_tools.last_walk_was_chromium_blocked()
+                ):
+                    msg = "This app blocks UI accessibility; use Chrome for numbered clicking."
+                else:
+                    msg = "No clickable elements found."
                 self._pill.emotion_requested.emit("confused", 1800)
                 self._pill.state_changed.emit("error", transcript, msg)
             else:

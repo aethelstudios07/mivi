@@ -126,36 +126,69 @@ def _is_duplicate_rect(rect: list[int], existing_rects: list[list[int]], min_dis
     return False
 
 
-def _wake_chromium_uia(hwnd: int) -> bool:
-    """Send WM_GETOBJECT(OBJID_CLIENT) to Chromium/Electron/WebView2 windows to populate UIA trees."""
+_last_chromium_blocked = False
+
+
+def last_walk_was_chromium_blocked() -> bool:
+    """Return True if the most recent uia_list_elements walk woke Chromium but found 0 client controls."""
+    return bool(_last_chromium_blocked)
+
+
+def _wake_chromium_uia(hwnd: int) -> tuple[int | None, list[str]]:
+    """Locate the deepest Chromium/WebView2 renderer child HWND and send WM_GETOBJECT(OBJID_CLIENT)."""
     if os.name != "nt" or not hwnd:
-        return False
+        return None, []
     try:
         import ctypes
         from ctypes import wintypes
         import win32gui
 
         cls_name = str(win32gui.GetClassName(hwnd) or "")
-        targets: list[int] = []
-        if cls_name in _CHROMIUM_CLASSES:
-            targets.append(int(hwnd))
+        renderers: list[int] = []
+        nested_widgets: list[int] = []
+        child_classes: list[str] = []
 
         def _enum_child(child_hwnd: int, _param: Any) -> bool:
             try:
-                if str(win32gui.GetClassName(child_hwnd) or "") == "Chrome_RenderWidgetHostHWND":
-                    if int(child_hwnd) not in targets:
-                        targets.append(int(child_hwnd))
+                c_cls = str(win32gui.GetClassName(child_hwnd) or "")
+                if c_cls and c_cls not in child_classes and len(child_classes) < 20:
+                    child_classes.append(c_cls)
+                if c_cls == "Chrome_RenderWidgetHostHWND":
+                    renderers.append(int(child_hwnd))
+                elif c_cls == "Chrome_WidgetWin_1":
+                    nested_widgets.append(int(child_hwnd))
             except Exception:
                 pass
-            return len(targets) < 8
+            return (len(renderers) + len(nested_widgets)) < 16
 
         try:
             win32gui.EnumChildWindows(hwnd, _enum_child, None)
         except Exception:
             pass
 
+        def _depth_of(target_hwnd: int) -> int:
+            d = 0
+            cur = target_hwnd
+            while cur and cur != hwnd and d < 16:
+                try:
+                    cur = int(win32gui.GetParent(cur) or 0)
+                except Exception:
+                    break
+                d += 1
+            return d
+
+        candidates = renderers if renderers else nested_widgets
+        best_child: int | None = None
+        if candidates:
+            best_child = max(candidates, key=lambda h: (_depth_of(h), candidates.index(h)))
+
+        targets: list[int] = []
+        if best_child is not None:
+            targets.append(best_child)
+        if cls_name in _CHROMIUM_CLASSES and int(hwnd) not in targets:
+            targets.append(int(hwnd))
         if not targets:
-            return False
+            return None, child_classes
 
         send_msg = ctypes.windll.user32.SendMessageTimeoutW
         send_msg.argtypes = [
@@ -179,11 +212,17 @@ def _wake_chromium_uia(hwnd: int) -> bool:
                 250,
                 ctypes.byref(res),
             )
-        log.debug("[UIA] Sent WM_GETOBJECT wake to %d Chromium hwnd(s) under hwnd=%s", len(targets), hwnd)
-        return True
+        log.debug(
+            "[UIA] Sent WM_GETOBJECT wake to %s under hwnd=%s (best_child=%s classes=%s)",
+            targets,
+            hwnd,
+            best_child,
+            child_classes,
+        )
+        return best_child, child_classes
     except Exception as exc:
         log.debug("[UIA] Chromium UIA wake skipped for hwnd=%s: %s", hwnd, exc)
-        return False
+        return None, []
 
 
 def _is_caption_button(name: str, auto_id: str) -> bool:
@@ -212,12 +251,18 @@ def _walk_controls(
     dedupe_px: float = 0.0,
     prioritize_client: bool = False,
     wake_chromium: bool = False,
+    include_titlebar: bool = False,
 ) -> list[tuple[dict[str, Any], Any]]:
     """Inspect visible interactive controls beneath ``hwnd`` via BFS up to ``max_depth``."""
+    global _last_chromium_blocked
+    if wake_chromium:
+        _last_chromium_blocked = False
     if os.name != "nt" or not hwnd:
         return []
+    renderer_hwnd: int | None = None
+    child_classes: list[str] = []
     if wake_chromium:
-        _wake_chromium_uia(hwnd)
+        renderer_hwnd, child_classes = _wake_chromium_uia(hwnd)
     try:
         import uiautomation as auto
     except ImportError:
@@ -236,8 +281,8 @@ def _walk_controls(
         else None
     )
 
-    def _run() -> None:
-        root = auto.ControlFromHandle(hwnd)
+    def _run_from(start_hwnd: int) -> None:
+        root = auto.ControlFromHandle(start_hwnd)
         if root is None:
             return
         root_rect = _rect_to_list(getattr(root, "BoundingRectangle", None))
@@ -252,7 +297,7 @@ def _walk_controls(
                 log.info(
                     "[UIA] BFS walk hit timeout (%.2fs) on hwnd=%s after %d client / %d chrome element(s)",
                     float(timeout_seconds or 0.0),
-                    hwnd,
+                    start_hwnd,
                     len(client_results),
                     len(other_chrome_results) + len(titlebar_caption_results),
                 )
@@ -283,7 +328,7 @@ def _walk_controls(
                                     node,
                                 )
                                 seen_rects.append(rect)
-                                if prioritize_client and is_tb_node and _is_caption_button(name, auto_id):
+                                if prioritize_client and (is_tb_node and _is_caption_button(name, auto_id)):
                                     titlebar_caption_results.append(item)
                                 elif prioritize_client and (is_tb_node or _is_titlebar_chrome(rect, name, auto_id, win_top)):
                                     other_chrome_results.append(item)
@@ -310,11 +355,30 @@ def _walk_controls(
 
     try:
         with auto.UIAutomationInitializerInThread():
-            _run()
+            if renderer_hwnd is not None and renderer_hwnd != hwnd:
+                # Walk the Chromium/WebView2 renderer child HWND directly first.
+                _run_from(renderer_hwnd)
+                if not client_results and (deadline is None or time.monotonic() < deadline):
+                    _run_from(hwnd)
+            else:
+                _run_from(hwnd)
     except Exception as exc:
         log.debug("[UIA] Walk failed on hwnd=%s: %s", hwnd, exc)
+    is_chromium_window = renderer_hwnd is not None or any(c in _CHROMIUM_CLASSES for c in child_classes)
+    if prioritize_client and not include_titlebar and not client_results:
+        if is_chromium_window or titlebar_caption_results or other_chrome_results:
+            _last_chromium_blocked = bool(is_chromium_window)
+            log.info(
+                "[UIA] No real client controls found on hwnd=%s (renderer=%s child_classes=%s); skipping titlebar-only fallback",
+                hwnd,
+                renderer_hwnd,
+                child_classes,
+            )
+            return []
     # Exclude system caption buttons inside TitleBarControl whenever >=1 client control exists.
-    if prioritize_client and client_results:
+    if prioritize_client and (client_results or not include_titlebar):
+        if is_chromium_window:
+            return client_results[:max_items]
         combined = client_results + other_chrome_results
     else:
         combined = client_results + other_chrome_results + titlebar_caption_results
@@ -327,6 +391,7 @@ def uia_list_elements(
     hwnd: int | None = None,
     timeout_seconds: float | None = None,
     dedupe_px: float = 18.0,
+    include_titlebar: bool = False,
 ) -> list[dict[str, Any]]:
     """Return visible deduplicated interactive controls in the last non-Mivi foreground window."""
     target_hwnd = _get_target_hwnd(hwnd)
@@ -340,6 +405,7 @@ def uia_list_elements(
         dedupe_px=dedupe_px,
         prioritize_client=True,
         wake_chromium=True,
+        include_titlebar=include_titlebar,
     )
     return [meta for meta, _ctrl in items]
 

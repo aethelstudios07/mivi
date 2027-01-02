@@ -220,12 +220,11 @@ def route_fast(
             scrolling_on = bool(auto_scroll_active)
 
         if scrolling_on and text in {"stop", "cancel", "pause"}:
-            action = "pause" if text == "pause" else "stop"
             return {
-                "reply": "Scrolling paused." if action == "pause" else "Scrolling stopped.",
-                "actions": [{"tool": "auto_scroll", "args": {"action": action}}],
+                "reply": "Scrolling stopped.",
+                "actions": [{"tool": "auto_scroll", "args": {"action": "stop"}}],
             }
-        if text in {"stop scrolling", "stop auto scroll", "end scrolling"}:
+        if text in {"stop scrolling", "stop scroll", "stop auto scroll", "end scrolling", "pause scrolling", "pause scroll"}:
             return plan("auto_scroll", action="stop")
         if text in {
             "auto scroll", "start auto scroll", "start scrolling", "scroll automatically",
@@ -305,8 +304,8 @@ def route_fast(
             text,
         ):
             return plan("chrome_tab_action", action="close_current")
-        tabs = {"next tab": "next", "previous tab": "prev", "new tab": "new",
-                "reopen tab": "reopen"}
+        tabs = {"switch tab": "next", "next tab": "next", "previous tab": "prev",
+                "prev tab": "prev", "new tab": "new", "reopen tab": "reopen"}
         if text in tabs:
             return plan("chrome_tab_action", action=tabs[text])
         if text in {"list chrome tabs", "show chrome tabs"} or re.fullmatch(
@@ -761,18 +760,18 @@ def route_fast(
         match = re.fullmatch(r"volume (\d{1,3})(?: percent|%)?", text)
         if match and 0 <= int(match[1]) <= 100:
             return plan("set_volume", level=int(match[1]))
-        match = re.fullmatch(r"(open|close|switch to|focus|minimize|maximize|snap left|snap right) (.+)", text)
+        match = re.fullmatch(r"(open|close|switch to|switch|focus|minimize|maximize|snap left|snap right) (.+)", text)
         if match:
             verb, target_raw = match[1], match[2].strip()
             name = _canonical(re.sub(r"^(?:the|my)\s+", "", target_raw))
-            if verb in {"focus", "switch to"} and name in {"window", "app", "this", "that", "it", "active window"}:
+            if verb in {"focus", "switch to", "switch"} and name in {"window", "app", "this", "that", "it", "active window"}:
                 return {"reply": "Which app should I focus?", "actions": []}
             if verb == "focus" and not re.search(r"\b(?:and|then)\b", name):
                 return plan("focus_window", name=name)
             if enabled("browser") and name in WEBSITES and name not in _DUAL_NATIVE_SITES:
                 if verb == "open":
                     return plan("open_url", url=WEBSITES[name])
-                if verb in {"close", "switch to"}:
+                if verb in {"close", "switch to", "switch"}:
                     return plan("chrome_tab_action", action="close" if verb == "close" else "switch", target=name)
             if enabled("browser") and verb == "close" and (
                 name.endswith(" tab")
@@ -808,7 +807,7 @@ def route_fast(
                 return plan("open_app" if verb == "open" else "close_app", name=name)
             if name not in APPS:
                 return None
-            if verb == "switch to":
+            if verb in {"switch to", "switch"}:
                 return plan("switch_app", name=name)
             if verb.startswith("snap "):
                 return plan("snap_window", name=name, side=verb.split()[-1])

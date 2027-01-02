@@ -290,7 +290,7 @@ class AutoScrollTests(unittest.TestCase):
         )
         self.assertEqual(
             fast_router.route_fast("pause scrolling", auto_scroll_active=True)["actions"],
-            [{"tool": "auto_scroll", "args": {"action": "pause"}}],
+            [{"tool": "auto_scroll", "args": {"action": "stop"}}],
         )
         self.assertEqual(
             fast_router.route_fast("resume scrolling", auto_scroll_active=True)["actions"],
