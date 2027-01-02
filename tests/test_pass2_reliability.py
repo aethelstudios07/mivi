@@ -1027,6 +1027,60 @@ new Function('chrome', 'WebSocket', 'setInterval', 'clearInterval', 'setTimeout'
             cm_ov.output,
         )
 
+    def test_pill_show_and_null_native_event_survive_without_access_violation(self) -> None:
+        import subprocess
+
+        smoke = (
+            "import ctypes, faulthandler, os, sys; "
+            "os.environ['MIVI_TESTING'] = '1'; "
+            "faulthandler.enable(sys.stderr); "
+            "from ctypes import wintypes; "
+            "from PyQt6.QtWidgets import QApplication; "
+            "from mivi.ui.ui_pill import MiviPill; "
+            "app = QApplication([]); "
+            "pill = MiviPill(); "
+            "seen = []; "
+            "pill.hotkey_triggered.connect(seen.append); "
+            "pill.show(); "
+            "app.processEvents(); "
+            "assert pill.nativeEvent(b'windows_generic_MSG', None) == (False, 0); "
+            "assert pill.nativeEvent(b'windows_generic_MSG', 0) == (False, 0); "
+            "msg = wintypes.MSG(); msg.message = 0x0312; msg.wParam = 2; "
+            "assert pill.nativeEvent(b'windows_generic_MSG', ctypes.addressof(msg)) == (True, 0); "
+            "assert seen == [2]; "
+            "pill.hide_tray(); pill.close(); app.processEvents(); "
+            "print('SMOKE_OK')"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", smoke],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("SMOKE_OK", proc.stdout)
+
+    def test_win32_ctypes_argtypes_and_restype_configured(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+        import mivi.app as app_mod
+
+        if sys.platform != "win32":
+            self.skipTest("Windows-only ctypes check")
+        app_mod._enable_dpi_awareness()
+        app_mod._configure_hotkey_win32_types()
+
+        self.assertEqual(ctypes.windll.user32.RegisterHotKey.argtypes, [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT])
+        self.assertIs(ctypes.windll.user32.RegisterHotKey.restype, wintypes.BOOL)
+        self.assertEqual(ctypes.windll.user32.UnregisterHotKey.argtypes, [wintypes.HWND, ctypes.c_int])
+        self.assertIs(ctypes.windll.user32.UnregisterHotKey.restype, wintypes.BOOL)
+        self.assertEqual(ctypes.windll.user32.SetProcessDpiAwarenessContext.argtypes, [ctypes.c_void_p])
+        self.assertIs(ctypes.windll.user32.SetProcessDpiAwarenessContext.restype, wintypes.BOOL)
+        self.assertEqual(ctypes.windll.kernel32.GetLastError.argtypes, [])
+        self.assertIs(ctypes.windll.kernel32.GetLastError.restype, wintypes.DWORD)
+
 
 if __name__ == "__main__":
     unittest.main()

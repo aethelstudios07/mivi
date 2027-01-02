@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import math
 import os
 import random
@@ -1299,6 +1300,8 @@ class MiviPill(QWidget):
         if os.name != "nt":
             return
         state = ctypes.windll.user32.GetAsyncKeyState
+        state.argtypes = [ctypes.c_int]
+        state.restype = ctypes.c_short
         buttons = (1 if state(0x01) & 0x8000 else 0) | (2 if state(0x02) & 0x8000 else 0)
         esc_pressed = bool(state(0x1B) & 0x8000)
         outside_click = bool(buttons & ~self._outside_buttons) and not self.geometry().contains(QCursor.pos())
@@ -2360,13 +2363,21 @@ class MiviPill(QWidget):
     def nativeEvent(self, eventType, message):  # noqa: N802
         if sys.platform == "win32" and eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
             try:
-                import ctypes
-                from ctypes import wintypes
-
-                msg = wintypes.MSG.from_address(int(message))
-                if msg.message == 0x0312:  # WM_HOTKEY
-                    self.hotkey_triggered.emit(int(msg.wParam))
-                    return True, 0
+                if message is not None:
+                    addr = int(message)
+                    if addr:
+                        msg = wintypes.MSG.from_address(addr)
+                        if msg.message == 0x0312:  # WM_HOTKEY
+                            self.hotkey_triggered.emit(int(msg.wParam))
+                            return True, 0
             except Exception:
                 pass
-        return super().nativeEvent(eventType, message)
+        try:
+            ret = super().nativeEvent(eventType, message)
+            if isinstance(ret, tuple) and len(ret) == 2:
+                handled, result = ret
+                # PyQt6 6.12.2 / Qt 6.12.0 returns (False, None); returning None for qintptr crashes SIP.
+                return bool(handled), (0 if result is None else int(result))
+        except Exception:
+            pass
+        return False, 0

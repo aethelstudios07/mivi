@@ -19,14 +19,42 @@ def _enable_dpi_awareness() -> None:
     if os.name != "nt":
         return
     try:
+        from ctypes import wintypes
+
+        set_ctx = ctypes.windll.user32.SetProcessDpiAwarenessContext
+        set_ctx.argtypes = [ctypes.c_void_p]
+        set_ctx.restype = wintypes.BOOL
         # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == -4
-        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        set_ctx(ctypes.c_void_p(-4))
         return
     except Exception:
         pass
     try:
+        set_aware = ctypes.windll.shcore.SetProcessDpiAwareness
+        set_aware.argtypes = [ctypes.c_int]
+        set_aware.restype = ctypes.c_long  # HRESULT
         # PROCESS_PER_MONITOR_DPI_AWARE == 2
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        set_aware(2)
+    except Exception:
+        pass
+
+
+def _configure_hotkey_win32_types() -> None:
+    """Explicitly declare 64-bit-safe argtypes/restype for Win32 hotkey APIs."""
+    if os.name != "nt":
+        return
+    try:
+        from ctypes import wintypes
+
+        reg = ctypes.windll.user32.RegisterHotKey
+        reg.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+        reg.restype = wintypes.BOOL
+        unreg = ctypes.windll.user32.UnregisterHotKey
+        unreg.argtypes = [wintypes.HWND, ctypes.c_int]
+        unreg.restype = wintypes.BOOL
+        gle = ctypes.windll.kernel32.GetLastError
+        gle.argtypes = []
+        gle.restype = wintypes.DWORD
     except Exception:
         pass
 
@@ -440,6 +468,7 @@ class MiviController:
             specs.append((2, _cfg.CANCEL_SLEEP_HOTKEY, self._on_cancel_sleep_hotkey, False))
         specs.append((3, KILL_HOTKEY, self._on_kill_hotkey, False))
 
+        _configure_hotkey_win32_types()
         hwnd = 0
         if os.name == "nt":
             try:
@@ -541,6 +570,7 @@ class MiviController:
         cancel_all_timers()
         set_failover_callback(None)
         if os.name == "nt" and self._hotkey_hwnd and self._registered_hotkeys:
+            _configure_hotkey_win32_types()
             for hk_id in list(self._registered_hotkeys):
                 try:
                     ctypes.windll.user32.UnregisterHotKey(self._hotkey_hwnd, hk_id)
