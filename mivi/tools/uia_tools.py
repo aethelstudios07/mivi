@@ -133,7 +133,7 @@ def _is_titlebar_chrome(rect: list[int], name: str, auto_id: str, win_top: int |
 
 def _walk_controls(
     hwnd: int,
-    max_depth: int = 5,
+    max_depth: int = 10,
     limit: int = 60,
     allowed_types: frozenset[str] | None = None,
     timeout_seconds: float | None = None,
@@ -166,9 +166,10 @@ def _walk_controls(
             return
         root_rect = _rect_to_list(getattr(root, "BoundingRectangle", None))
         win_top = root_rect[1] if root_rect is not None else None
-        queue: deque[tuple[Any, int]] = deque([(root, 0)])
-        # Allow scanning slightly more nodes when prioritizing client controls over titlebar buttons.
-        while queue and (len(client_results) < max_items):
+        # Drain client-area containers completely before inspecting TitleBarControl chrome.
+        client_queue: deque[tuple[Any, int, bool]] = deque([(root, 0, False)])
+        titlebar_queue: deque[tuple[Any, int, bool]] = deque()
+        while (client_queue or titlebar_queue) and (len(client_results) < max_items):
             if not prioritize_client and (len(client_results) + len(chrome_results)) >= max_items:
                 break
             if deadline is not None and time.monotonic() >= deadline:
@@ -180,9 +181,15 @@ def _walk_controls(
                     len(chrome_results),
                 )
                 break
-            node, depth = queue.popleft()
+            if client_queue:
+                node, depth, in_titlebar = client_queue.popleft()
+            else:
+                node, depth, in_titlebar = titlebar_queue.popleft()
+            is_tb_node = in_titlebar
             try:
                 ctype = str(node.ControlTypeName or "")
+                if ctype == "TitleBarControl":
+                    is_tb_node = True
                 if depth > 0 and ctype in wanted:
                     if not getattr(node, "IsOffscreen", False) and getattr(node, "IsEnabled", True) is not False:
                         rect = _rect_to_list(getattr(node, "BoundingRectangle", None))
@@ -200,7 +207,7 @@ def _walk_controls(
                                     node,
                                 )
                                 seen_rects.append(rect)
-                                if prioritize_client and _is_titlebar_chrome(rect, name, auto_id, win_top):
+                                if prioritize_client and (is_tb_node or _is_titlebar_chrome(rect, name, auto_id, win_top)):
                                     chrome_results.append(item)
                                 else:
                                     client_results.append(item)
@@ -213,7 +220,15 @@ def _walk_controls(
             except Exception:
                 children = []
             for child in children:
-                queue.append((child, depth + 1))
+                try:
+                    child_ctype = str(getattr(child, "ControlTypeName", "") or "")
+                except Exception:
+                    child_ctype = ""
+                child_tb = is_tb_node or (child_ctype == "TitleBarControl")
+                if prioritize_client and child_tb:
+                    titlebar_queue.append((child, depth + 1, True))
+                else:
+                    client_queue.append((child, depth + 1, child_tb))
 
     try:
         with auto.UIAutomationInitializerInThread():
@@ -225,7 +240,7 @@ def _walk_controls(
 
 
 def uia_list_elements(
-    max_depth: int = 5,
+    max_depth: int = 10,
     limit: int = 60,
     hwnd: int | None = None,
     timeout_seconds: float | None = None,

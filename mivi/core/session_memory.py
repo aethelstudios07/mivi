@@ -88,6 +88,7 @@ class SessionMemory:
         tool_summary: str = "",
         untrusted: bool = False,
         domain: str = "",
+        taint_session: bool | None = None,
     ) -> None:
         clean_user = re.sub(r"\s+", " ", str(user_text or "")).strip()[:400]
         clean_reply = re.sub(r"\s+", " ", str(reply or "")).strip()[:400]
@@ -101,11 +102,12 @@ class SessionMemory:
             untrusted=bool(untrusted),
             domain=str(domain or "").strip(),
         )
+        should_taint = rec.untrusted if taint_session is None else bool(taint_session)
         with self._lock:
             self._turns.append(rec)
             if rec.domain:
                 self._last_domain = rec.domain
-            if rec.untrusted:
+            if should_taint:
                 self._session_tainted = True
                 src_label = rec.domain or "untrusted_turn"
                 if src_label not in self._taint_sources and len(self._taint_sources) < 20:

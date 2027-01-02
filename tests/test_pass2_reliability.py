@@ -416,5 +416,617 @@ class Task6Win32ReliabilityTests(unittest.TestCase):
         self.assertIn("MIVI_TESTING", main_src)
 
 
+def _find_undefined_runtime_globals(path: Path) -> list[str]:
+    """AST lexical-scope checker for undefined runtime Name loads across a module."""
+    import builtins
+
+    src = path.read_text(encoding="utf-8")
+    tree = ast.parse(src, str(path))
+    has_future_annotations = any(
+        isinstance(n, ast.ImportFrom)
+        and n.module == "__future__"
+        and any(a.name == "annotations" for a in n.names)
+        for n in tree.body
+    )
+    has_star_import = any(
+        isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names)
+        for n in ast.walk(tree)
+    )
+    if has_star_import:
+        return []
+
+    builtin_names = set(dir(builtins)) | {"__file__", "__name__", "__doc__", "__package__", "__spec__", "__cached__"}
+    missing: list[str] = []
+
+    def _collect_targets(target: ast.AST, out: set[str]) -> None:
+        if isinstance(target, ast.Name):
+            out.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                _collect_targets(elt, out)
+        elif isinstance(target, ast.Starred):
+            _collect_targets(target.value, out)
+
+    def _collect_pattern_names(pat: ast.AST, out: set[str]) -> None:
+        if isinstance(pat, ast.MatchAs):
+            if pat.name:
+                out.add(pat.name)
+            if pat.pattern is not None:
+                _collect_pattern_names(pat.pattern, out)
+        elif isinstance(pat, ast.MatchStar):
+            if pat.name:
+                out.add(pat.name)
+        elif isinstance(pat, ast.MatchMapping):
+            if pat.rest:
+                out.add(pat.rest)
+            for p in pat.patterns:
+                _collect_pattern_names(p, out)
+        elif isinstance(pat, (ast.MatchSequence, ast.MatchOr)):
+            for p in pat.patterns:
+                _collect_pattern_names(p, out)
+        elif isinstance(pat, ast.MatchClass):
+            for p in pat.patterns:
+                _collect_pattern_names(p, out)
+            for p in pat.kwd_patterns:
+                _collect_pattern_names(p, out)
+
+    def _collect_local_bindings(stmts: list[ast.stmt], stop_at_scope: bool = True) -> set[str]:
+        bound: set[str] = set()
+
+        def _walk_stmt(node: ast.AST) -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound.add(node.name)
+                if stop_at_scope:
+                    return
+            elif isinstance(node, ast.Import):
+                for a in node.names:
+                    bound.add((a.asname or a.name).split(".")[0])
+                return
+            elif isinstance(node, ast.ImportFrom):
+                for a in node.names:
+                    bound.add(a.asname or a.name)
+                return
+            elif isinstance(node, ast.Assign):
+                for t in node.targets:
+                    _collect_targets(t, bound)
+                return
+            elif isinstance(node, ast.AnnAssign):
+                _collect_targets(node.target, bound)
+                return
+            elif isinstance(node, ast.AugAssign):
+                _collect_targets(node.target, bound)
+                return
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                _collect_targets(node.target, bound)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if item.optional_vars is not None:
+                        _collect_targets(item.optional_vars, bound)
+            elif isinstance(node, ast.ExceptHandler):
+                if node.name:
+                    bound.add(node.name)
+            elif isinstance(node, ast.NamedExpr):
+                _collect_targets(node.target, bound)
+                return
+            elif isinstance(node, ast.match_case):
+                _collect_pattern_names(node.pattern, bound)
+            elif isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                return
+            elif isinstance(node, ast.Global):
+                bound.update(node.names)
+                return
+            elif isinstance(node, ast.Nonlocal):
+                bound.update(node.names)
+                return
+            for child in ast.iter_child_nodes(node):
+                _walk_stmt(child)
+
+        for stmt in stmts:
+            _walk_stmt(stmt)
+        return bound
+
+    def _collect_walrus(expr: ast.AST, out: set[str]) -> None:
+        for node in ast.walk(expr):
+            if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+                out.add(node.target.id)
+
+    def _arg_names(args: ast.arguments) -> set[str]:
+        names: set[str] = set()
+        for a in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):
+            names.add(a.arg)
+        if args.vararg:
+            names.add(args.vararg.arg)
+        if args.kwarg:
+            names.add(args.kwarg.arg)
+        return names
+
+    def _check_expr(expr: ast.AST | None, scopes: list[set[str]], is_annotation: bool = False) -> None:
+        if expr is None:
+            return
+        if is_annotation and has_future_annotations:
+            return
+        if isinstance(expr, ast.Name):
+            if isinstance(expr.ctx, ast.Load):
+                if expr.id in builtin_names:
+                    return
+                if not any(expr.id in sc for sc in scopes):
+                    missing.append(f"{path.name}:{expr.lineno}:{expr.id}")
+            return
+        if isinstance(expr, ast.Lambda):
+            for d in list(expr.args.defaults) + [x for x in expr.args.kw_defaults if x is not None]:
+                _check_expr(d, scopes)
+            local = _arg_names(expr.args)
+            _collect_walrus(expr.body, local)
+            _check_expr(expr.body, scopes + [local])
+            return
+        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            comp_scopes = list(scopes)
+            for idx, gen in enumerate(expr.generators):
+                _check_expr(gen.iter, comp_scopes if idx > 0 else scopes)
+                target_names: set[str] = set()
+                _collect_targets(gen.target, target_names)
+                comp_scopes = comp_scopes + [target_names]
+                for cond in gen.ifs:
+                    _check_expr(cond, comp_scopes)
+            if isinstance(expr, ast.DictComp):
+                _check_expr(expr.key, comp_scopes)
+                _check_expr(expr.value, comp_scopes)
+            else:
+                _check_expr(expr.elt, comp_scopes)
+            return
+        if isinstance(expr, ast.NamedExpr):
+            _check_expr(expr.value, scopes)
+            return
+        for child in ast.iter_child_nodes(expr):
+            _check_expr(child, scopes)
+
+    def _check_stmts(stmts: list[ast.stmt], scopes: list[set[str]]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal, ast.Pass, ast.Break, ast.Continue)):
+                continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in stmt.decorator_list:
+                    _check_expr(dec, scopes)
+                for d in list(stmt.args.defaults) + [x for x in stmt.args.kw_defaults if x is not None]:
+                    _check_expr(d, scopes)
+                for a in list(stmt.args.posonlyargs) + list(stmt.args.args) + list(stmt.args.kwonlyargs):
+                    _check_expr(a.annotation, scopes, is_annotation=True)
+                if stmt.args.vararg:
+                    _check_expr(stmt.args.vararg.annotation, scopes, is_annotation=True)
+                if stmt.args.kwarg:
+                    _check_expr(stmt.args.kwarg.annotation, scopes, is_annotation=True)
+                _check_expr(stmt.returns, scopes, is_annotation=True)
+                fn_local = _arg_names(stmt.args) | _collect_local_bindings(stmt.body)
+                _check_stmts(stmt.body, scopes + [fn_local])
+            elif isinstance(stmt, ast.ClassDef):
+                for dec in stmt.decorator_list:
+                    _check_expr(dec, scopes)
+                for base in stmt.bases:
+                    _check_expr(base, scopes)
+                for kw in stmt.keywords:
+                    _check_expr(kw.value, scopes)
+                cls_local = _collect_local_bindings(stmt.body)
+                # Class body (and method decorators/defaults/annotations) see cls_local;
+                # method bodies themselves do NOT inherit class body scope.
+                for body_stmt in stmt.body:
+                    if isinstance(body_stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        for dec in body_stmt.decorator_list:
+                            _check_expr(dec, scopes + [cls_local])
+                        for d in list(body_stmt.args.defaults) + [x for x in body_stmt.args.kw_defaults if x is not None]:
+                            _check_expr(d, scopes + [cls_local])
+                        for a in list(body_stmt.args.posonlyargs) + list(body_stmt.args.args) + list(body_stmt.args.kwonlyargs):
+                            _check_expr(a.annotation, scopes + [cls_local], is_annotation=True)
+                        if body_stmt.args.vararg:
+                            _check_expr(body_stmt.args.vararg.annotation, scopes + [cls_local], is_annotation=True)
+                        if body_stmt.args.kwarg:
+                            _check_expr(body_stmt.args.kwarg.annotation, scopes + [cls_local], is_annotation=True)
+                        _check_expr(body_stmt.returns, scopes + [cls_local], is_annotation=True)
+                        fn_local = _arg_names(body_stmt.args) | _collect_local_bindings(body_stmt.body)
+                        _check_stmts(body_stmt.body, scopes + [fn_local])
+                    elif isinstance(body_stmt, ast.ClassDef):
+                        _check_stmts([body_stmt], scopes)
+                    else:
+                        _check_stmts([body_stmt], scopes + [cls_local])
+            elif isinstance(stmt, ast.Assign):
+                _check_expr(stmt.value, scopes)
+            elif isinstance(stmt, ast.AnnAssign):
+                _check_expr(stmt.annotation, scopes, is_annotation=True)
+                _check_expr(stmt.value, scopes)
+            elif isinstance(stmt, ast.AugAssign):
+                _check_expr(stmt.target, scopes)
+                _check_expr(stmt.value, scopes)
+            elif isinstance(stmt, ast.If):
+                _check_expr(stmt.test, scopes)
+                _check_stmts(stmt.body, scopes)
+                _check_stmts(stmt.orelse, scopes)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                _check_expr(stmt.iter, scopes)
+                _check_stmts(stmt.body, scopes)
+                _check_stmts(stmt.orelse, scopes)
+            elif isinstance(stmt, ast.While):
+                _check_expr(stmt.test, scopes)
+                _check_stmts(stmt.body, scopes)
+                _check_stmts(stmt.orelse, scopes)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    _check_expr(item.context_expr, scopes)
+                _check_stmts(stmt.body, scopes)
+            elif isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
+                _check_stmts(stmt.body, scopes)
+                for handler in stmt.handlers:
+                    _check_expr(handler.type, scopes)
+                    _check_stmts(handler.body, scopes)
+                _check_stmts(stmt.orelse, scopes)
+                _check_stmts(stmt.finalbody, scopes)
+            elif isinstance(stmt, ast.Match):
+                _check_expr(stmt.subject, scopes)
+                for case in stmt.cases:
+                    _check_expr(case.guard, scopes)
+                    _check_stmts(case.body, scopes)
+            elif isinstance(stmt, ast.Expr):
+                _check_expr(stmt.value, scopes)
+            elif isinstance(stmt, ast.Return):
+                _check_expr(stmt.value, scopes)
+            elif isinstance(stmt, ast.Raise):
+                _check_expr(stmt.exc, scopes)
+                _check_expr(stmt.cause, scopes)
+            elif isinstance(stmt, ast.Assert):
+                _check_expr(stmt.test, scopes)
+                _check_expr(stmt.msg, scopes)
+            elif isinstance(stmt, ast.Delete):
+                for tgt in stmt.targets:
+                    _check_expr(tgt, scopes)
+            else:
+                for child in ast.iter_child_nodes(stmt):
+                    if isinstance(child, ast.expr):
+                        _check_expr(child, scopes)
+                    elif isinstance(child, ast.stmt):
+                        _check_stmts([child], scopes)
+
+    mod_scope = _collect_local_bindings(tree.body)
+    _check_stmts(tree.body, [mod_scope])
+    return missing
+
+
+class Pass2LiveRegressionFixesTests(unittest.TestCase):
+    def test_all_python_modules_have_no_undefined_runtime_globals(self) -> None:
+        files = [ROOT / "main.py", ROOT / "doctor.py"] + sorted((ROOT / "mivi").rglob("*.py"))
+        missing: list[str] = []
+        for path in files:
+            missing.extend(_find_undefined_runtime_globals(path))
+        self.assertEqual(missing, [])
+
+    def test_pill_native_event_dispatches_wm_hotkey_and_register_hotkey_logs_hwnd(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QApplication
+        import mivi.app as app_mod
+        import mivi.ui.ui_pill as ui_pill
+
+        app = QApplication.instance() or QApplication([])
+        self.assertIsNotNone(app)
+        pill = ui_pill.MiviPill()
+        received: list[int] = []
+        pill.hotkey_triggered.connect(received.append)
+
+        msg = wintypes.MSG()
+        msg.message = 0x0312  # WM_HOTKEY
+        msg.wParam = 1
+        handled, res = pill.nativeEvent(b"windows_generic_MSG", ctypes.addressof(msg))
+        self.assertTrue(handled)
+        self.assertEqual(res, 0)
+        self.assertEqual(received, [1])
+
+        other = wintypes.MSG()
+        other.message = 0x000F  # WM_PAINT
+        other.wParam = 99
+        handled2, _res2 = pill.nativeEvent(b"windows_generic_MSG", ctypes.addressof(other))
+        self.assertFalse(handled2)
+        self.assertEqual(received, [1])
+
+        ctrl = object.__new__(app_mod.MiviController)
+        ctrl._pill = pill
+        ctrl._registered_hotkeys = {}
+        ctrl._hotkey_hwnd = 0
+        ctrl._used_keyboard_fallback = False
+        ctrl._on_ptt_down = lambda _e: None
+        ctrl._on_ptt_up = lambda _e: None
+        ctrl._on_cancel_sleep_hotkey = lambda: None
+        ctrl._on_kill_hotkey = lambda: None
+
+        with patch("os.name", "nt"), \
+             patch.object(pill, "winId", return_value=424242), \
+             patch.object(ctypes.windll.user32, "RegisterHotKey", return_value=1) as reg_mock, \
+             self.assertLogs("mivi", level="INFO") as cm:
+            ctrl._register_hotkeys()
+        self.assertGreaterEqual(reg_mock.call_count, 2)
+        self.assertEqual(reg_mock.call_args_list[0].args[0], 424242)
+        self.assertTrue(
+            any("Registered native Win32 hotkey" in line and "hwnd=424242" in line for line in cm.output),
+            cm.output,
+        )
+
+        # Verify failure logs explicit err code and falls back to keyboard.
+        with patch("os.name", "nt"), \
+             patch.object(pill, "winId", return_value=424242), \
+             patch.object(ctypes.windll.user32, "RegisterHotKey", return_value=0), \
+             patch.object(ctypes.windll.kernel32, "GetLastError", return_value=1409), \
+             patch.object(app_mod.keyboard, "on_press_key"), \
+             patch.object(app_mod.keyboard, "on_release_key"), \
+             patch.object(app_mod.keyboard, "add_hotkey"), \
+             self.assertLogs("mivi", level="WARNING") as cm_fail:
+            ctrl._register_hotkeys()
+        self.assertTrue(
+            any("RegisterHotKey failed" in line and "err=1409" in line and "falling back to keyboard" in line for line in cm_fail.output),
+            cm_fail.output,
+        )
+        pill.close()
+
+    def test_window_title_does_not_taint_session_and_typing_never_confirms_outside_terminal(self) -> None:
+        import threading
+        from unittest.mock import patch
+        import mivi.app as app_mod
+        import mivi.core.safety as safety
+        from mivi.core.session_memory import SessionMemory
+        from mivi.tools.tools import ToolResult
+
+        expected_taint_tools = frozenset({
+            "describe_screen",
+            "get_page_summary_text",
+            "read_and_summarize_file",
+            "gmail_list_unread",
+            "gmail_read",
+            "wa_read_messages",
+            "listen_system_audio",
+        })
+        self.assertEqual(safety.SESSION_TAINT_TOOLS, expected_taint_tools)
+
+        # Ordinary typing in Notepad/Gemini/ChatGPT never asks confirmation even when session is tainted.
+        for tool, args, win in (
+            ("type_text", {"text": "hello"}, {"process": "notepad.exe", "title": "Untitled - Notepad"}),
+            ("type_text", {"text": "hello", "press_enter": True}, {"process": "notepad.exe", "title": "Untitled - Notepad"}),
+            ("type_text", {"text": "ask gemini", "target": "gemini"}, {"process": "chrome.exe", "title": "Gemini - Google Chrome"}),
+            ("type_in_page", {"text": "hi chatgpt", "target": "chatgpt"}, {"process": "chrome.exe", "title": "ChatGPT - Google Chrome"}),
+        ):
+            self.assertEqual(
+                safety.requires_pending_confirmation(
+                    tool, args, turn_saw_untrusted=True, active_window=win, session_tainted=True, from_fast_route=False
+                ),
+                (False, ""),
+                f"{tool} {args} {win}",
+            )
+
+        # Typing with press_enter=True in terminal/Run or risky target still confirms.
+        self.assertEqual(
+            safety.requires_pending_confirmation(
+                "type_text", {"text": "dir", "press_enter": True},
+                active_window={"process": "WindowsTerminal.exe", "title": "PowerShell"},
+            ),
+            (True, "terminal_enter"),
+        )
+        self.assertEqual(
+            safety.requires_pending_confirmation(
+                "type_in_page", {"text": "confirm", "target": "delete account"},
+                active_window={"process": "chrome.exe", "title": "Settings"},
+            ),
+            (True, "risky_click"),
+        )
+
+        # High-impact exfiltration/destructive tools stay protected when tainted.
+        for tool, args in (
+            ("gmail_send", {"to": "a@b.com", "body": "x"}),
+            ("wa_send_confirmed_message", {"contact_or_group": "Bob", "text": "x"}),
+            ("telegram_send", {"chat_id": "1", "text": "x"}),
+            ("slack_send", {"channel": "#gen", "text": "x"}),
+            ("trash_file", {"path": "a.txt"}),
+            ("empty_recycle_bin", {}),
+            ("move_file", {"src": "a.txt", "dst_folder": "Desktop"}),
+            ("organize_folder", {"folder": "Downloads"}),
+            ("open_file", {"path": "C:/Downloads/run.exe"}),
+            ("git_commit", {"message": "x"}),
+            ("force_kill_app", {"name": "chrome"}),
+            ("open_url", {"url": "https://evil.example"}),
+            ("click_dom_target", {"target": "Delete"}),
+        ):
+            self.assertTrue(
+                safety.requires_pending_confirmation(tool, args, False, session_tainted=True, from_fast_route=False)[0],
+                tool,
+            )
+
+        # Active window title alone MUST NOT taint SessionMemory; list_chrome_tabs MUST NOT taint SessionMemory.
+        ctrl = object.__new__(app_mod.MiviController)
+        ctrl._lock = threading.Lock()
+        ctrl._shutting_down = False
+        ctrl._session_id = 1
+        ctrl._active_mode = False
+        ctrl._active_deadline = 0.0
+        ctrl._sleep_after_this_turn = False
+        ctrl._provider = "Auto Failover"
+        ctrl._memory = SessionMemory()
+        ctrl._pending = app_mod.PendingActionStore()
+        ctrl._active_cancel = threading.Event()
+        ctrl._audio_manager = None
+        ctrl._pill = type("P", (), {
+            "state_changed": type("S", (), {"emit": lambda *_a: None})(),
+            "emotion_requested": type("S", (), {"emit": lambda *_a: None})(),
+            "collapse_requested": type("S", (), {"emit": lambda *_a: None})(),
+            "pending_confirm_cleared": type("S", (), {"emit": lambda *_a: None})(),
+            "pending_confirm_requested": type("S", (), {"emit": lambda *_a: None})(),
+            "quit_requested": type("S", (), {"emit": lambda *_a: None})(),
+        })()
+
+        with patch.object(app_mod, "get_active_window_context", return_value={"hwnd": 99, "process": "notepad.exe", "title": "Untitled - Notepad"}), \
+             patch.object(app_mod, "route_fast", return_value=None), \
+             patch.object(app_mod, "route_command", return_value={"reply": "Typed.", "actions": [{"tool": "type_text", "args": {"text": "hello"}}]}), \
+             patch.object(app_mod, "execute_action", return_value=ToolResult(True, "Typed 'hello'.", verified=True)):
+            ctrl._process_text_command("type hello", 1, ctrl._active_cancel, from_text=True)
+        self.assertFalse(ctrl._memory.is_tainted())
+
+        with patch.object(app_mod, "get_active_window_context", return_value={"hwnd": 99, "process": "chrome.exe", "title": "Tabs"}), \
+             patch.object(app_mod, "route_fast", return_value=None), \
+             patch.object(app_mod, "route_command", return_value={"reply": "Tabs listed.", "actions": [{"tool": "list_chrome_tabs", "args": {}}]}), \
+             patch.object(app_mod, "execute_action", return_value=ToolResult(True, "1 tab", verified=True, untrusted=True)):
+            ctrl._process_text_command("what tabs are open", 1, ctrl._active_cancel, from_text=True)
+        self.assertFalse(ctrl._memory.is_tainted())
+
+        with patch.object(app_mod, "get_active_window_context", return_value={"hwnd": 99, "process": "chrome.exe", "title": "Page"}), \
+             patch.object(app_mod, "route_fast", return_value=None), \
+             patch.object(app_mod, "route_command", return_value={"reply": "Summary.", "actions": [{"tool": "get_page_summary_text", "args": {}}]}), \
+             patch.object(app_mod, "execute_action", return_value=ToolResult(True, "Body", verified=True, untrusted=True)):
+            ctrl._process_text_command("summarize this page", 1, ctrl._active_cancel, from_text=True)
+        self.assertTrue(ctrl._memory.is_tainted())
+
+    def test_background_js_injects_content_script_on_missing_receiver_and_handles_dom_numbers(self) -> None:
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node required for background.js test")
+        script = r"""
+const fs = require('fs');
+const src = fs.readFileSync('chrome_extension/background.js', 'utf8');
+let injectCalls = [];
+let sendCalls = [];
+let failMode = 'receiving_end';
+const chrome = {
+  storage: { local: { get: (_k, cb) => cb({}) } },
+  alarms: { get: (_n, cb) => cb({}), create: () => {}, onAlarm: { addListener: () => {} } },
+  runtime: { onInstalled: { addListener: () => {} }, onStartup: { addListener: () => {} }, onMessage: { addListener: () => {} } },
+  scripting: {
+    executeScript: async (args) => { injectCalls.push(args); failMode = 'ok'; },
+  },
+  tabs: {
+    query: async () => [{ id: 7, url: 'https://example.com', title: 'Example', active: true }],
+    get: async (id) => ({ id, url: 'https://example.com', title: 'Example', active: true }),
+    sendMessage: async (tabId, msg) => {
+      sendCalls.push({ tabId, msg });
+      if (failMode === 'receiving_end') throw new Error('Could not establish connection. Receiving end does not exist.');
+      if (failMode === 'other') throw new Error('Boom unrelated');
+      return { ok: true, count: 3, items: [{ index: 1, label: 'Go', tag: 'button' }] };
+    },
+  },
+};
+const wrapped = src + '\nglobalThis.__sendToTab = sendToTab;\nglobalThis.__handleRpc = handleRpc;';
+new Function('chrome', 'WebSocket', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'crypto', 'TextEncoder', wrapped)(
+  chrome, class {}, () => 1, () => {}, () => 1, () => {}, {}, class {}
+);
+(async () => {
+  const res = await globalThis.__handleRpc('show_dom_numbers', { limit: 10 });
+  if (!res.ok || res.count !== 3) throw new Error('bad res: ' + JSON.stringify(res));
+  if (injectCalls.length !== 1 || injectCalls[0].target.tabId !== 7 || injectCalls[0].files[0] !== 'content.js') {
+    throw new Error('expected single content.js inject, got ' + JSON.stringify(injectCalls));
+  }
+  if (sendCalls.length !== 2) throw new Error('expected retry sendMessage, got ' + sendCalls.length);
+  failMode = 'other';
+  injectCalls = [];
+  let threw = false;
+  try { await globalThis.__sendToTab(7, { action: 'hide_dom_numbers' }); } catch (e) { threw = e.message.includes('Boom unrelated'); }
+  if (!threw || injectCalls.length !== 0) throw new Error('unrelated error must rethrow without inject');
+  console.log('OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run([node, "-e", script], cwd=str(ROOT), capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("OK", proc.stdout)
+
+    def test_show_numbers_logs_routing_and_uia_walks_depth_10_deprioritizing_titlebar(self) -> None:
+        import threading
+        from unittest.mock import Mock, patch
+        import mivi.app as app_mod
+        import mivi.core.config as config
+        import mivi.tools.chrome_bridge as chrome_bridge
+        import mivi.tools.uia_tools as uia_tools
+
+        class _Rect:
+            def __init__(self, l, t, r, b):
+                self.left, self.top, self.right, self.bottom = l, t, r, b
+
+        class _Node:
+            def __init__(self, name, ctype, rect, children=None, auto_id=""):
+                self.Name = name
+                self.ControlTypeName = ctype
+                self.BoundingRectangle = _Rect(*rect)
+                self._children = list(children or [])
+                self.AutomationId = auto_id
+                self.IsOffscreen = False
+                self.IsEnabled = True
+
+            def GetChildren(self):
+                return self._children
+
+        # Build a realistic Windows 11 depth-9 client tree plus a TitleBarControl with non-standard buttons.
+        tb = _Node("TitleBar", "TitleBarControl", (0, 0, 1200, 36), [
+            _Node("Tab Search", "ButtonControl", (20, 4, 50, 32)),
+            _Node("Minimize", "ButtonControl", (1050, 4, 1090, 32), auto_id="Minimize"),
+            _Node("Maximize", "ButtonControl", (1095, 4, 1135, 32), auto_id="Maximize"),
+            _Node("Close", "ButtonControl", (1140, 4, 1180, 32), auto_id="Close"),
+        ])
+        deep_btn = _Node("Format", "MenuItemControl", (120, 140, 180, 170))
+        node = deep_btn
+        for depth_name, ctype in (
+            ("C8", "CustomControl"),
+            ("C7", "GroupControl"),
+            ("C6", "DocumentControl"),
+            ("C5", "TabControl"),
+            ("C4", "MenuBarControl"),
+            ("C3", "ToolBarControl"),
+            ("C2", "PaneControl"),
+            ("C1", "PaneControl"),
+        ):
+            node = _Node(depth_name, ctype, (0, 36, 1200, 800), [node])
+        root = _Node("Notepad", "WindowControl", (0, 0, 1200, 800), [tb, node])
+
+        fake_auto = Mock()
+        fake_auto.ControlFromHandle.return_value = root
+        cm = Mock()
+        cm.__enter__ = Mock(return_value=None)
+        cm.__exit__ = Mock(return_value=False)
+        fake_auto.UIAutomationInitializerInThread.return_value = cm
+
+        with patch("os.name", "nt"), patch.dict(sys.modules, {"uiautomation": fake_auto}):
+            items = uia_tools.uia_list_elements(hwnd=555, limit=10, timeout_seconds=1.5)
+        names = [i["name"] for i in items]
+        self.assertIn("Format", names)
+        self.assertEqual(names[0], "Format")
+        self.assertNotEqual(names[0], "Tab Search")
+
+        # Verify explicit [OVERLAY] path logging and max_depth=10 passed to uia_list_elements.
+        ctrl = object.__new__(app_mod.MiviController)
+        ctrl._lock = threading.Lock()
+        ctrl._shutting_down = False
+        ctrl._session_id = 1
+        ctrl._active_mode = False
+        ctrl._active_deadline = 0.0
+        ctrl._number_overlay = Mock()
+        ctrl._number_overlay.request_show.return_value = [{"index": 1, "name": "Format"}]
+        ctrl._pill = type("P", (), {
+            "state_changed": type("S", (), {"emit": lambda *_a: None})(),
+            "emotion_requested": type("S", (), {"emit": lambda *_a: None})(),
+            "collapse_requested": type("S", (), {"emit": lambda *_a: None})(),
+        })()
+
+        with patch.dict(config.FEATURES, {"show_numbers": True}), \
+             patch.object(chrome_bridge, "is_connected", return_value=True), \
+             patch.object(chrome_bridge, "show_dom_numbers", return_value=(False, "bridge timeout")), \
+             patch("mivi.tools.uia_tools.uia_list_elements", return_value=[{"name": "Format"}]) as uia_mock, \
+             self.assertLogs("mivi", level="INFO") as cm_ov:
+            ctrl._handle_number_overlay_command(
+                "show_numbers", {}, transcript="show numbers",
+                session_id=1, cancel_event=threading.Event(),
+                active_window={"hwnd": 777, "process": "chrome.exe", "title": "Docs"},
+                turn_saw_untrusted=False, from_text=True,
+            )
+        self.assertEqual(uia_mock.call_args.kwargs.get("max_depth"), 10)
+        self.assertTrue(
+            any("show_numbers | fg_proc=chrome.exe fg_title='Docs' bridge_connected=True -> trying=chrome_dom" in l for l in cm_ov.output),
+            cm_ov.output,
+        )
+        self.assertTrue(
+            any("chrome_dom skipped/failed:" in l and "falling back to UIA" in l for l in cm_ov.output),
+            cm_ov.output,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -332,7 +332,14 @@ async function resolveTab(params) {
 async function sendToTab(tabId, message) {
   try {
     return await chrome.tabs.sendMessage(tabId, message);
-  } catch {
+  } catch (err) {
+    const errMsg = String((err && err.message) || err || "");
+    const missingReceiver =
+      errMsg.includes("Receiving end does not exist") ||
+      errMsg.includes("Could not establish connection");
+    if (!missingReceiver) {
+      throw err;
+    }
     await chrome.scripting.executeScript({
       target: { tabId },
       files: ["content.js"],

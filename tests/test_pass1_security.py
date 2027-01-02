@@ -219,13 +219,15 @@ class Task2TaintAndCapabilityTests(unittest.TestCase):
 
     def test_capability_sets_and_llm_vs_fast_route_taint_enforcement(self) -> None:
         for tool in (
-            "open_url", "type_text", "type_in_page", "click_dom_target", "click_dom_number",
+            "open_url", "click_dom_target", "click_dom_number",
             "look_and_click", "uia_click", "uia_fill_field", "press_key", "move_file",
             "organize_folder", "trash_file", "empty_recycle_bin", "open_file",
             "gmail_send", "gmail_draft", "wa_send_confirmed_message", "telegram_send",
             "slack_send", "git_commit", "force_kill_app", "windows_setting", "run_macro",
         ):
             self.assertIn(tool, safety.STATE_CHANGING_EXFIL_TOOLS, tool)
+        self.assertNotIn("type_text", safety.STATE_CHANGING_EXFIL_TOOLS)
+        self.assertNotIn("type_in_page", safety.STATE_CHANGING_EXFIL_TOOLS)
         self.assertIn("search_files", safety.READ_ONLY_TOOLS)
 
         # When session is tainted, LLM-emitted state-changing/exfil calls require confirmation
@@ -233,7 +235,6 @@ class Task2TaintAndCapabilityTests(unittest.TestCase):
         for tool, args in (
             ("open_url", {"url": "https://attacker.example/?x=1"}),
             ("click_dom_target", {"target": "Continue"}),
-            ("type_text", {"text": "secret"}),
             ("press_key", {"key": "enter"}),
             ("press_key", {"key": "ctrl+v"}),
             ("move_file", {"src": "a.txt", "dst_folder": "Desktop"}),

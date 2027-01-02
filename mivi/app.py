@@ -84,6 +84,7 @@ from mivi.ui.number_overlay import (
     DEFAULT_WALK_TIMEOUT_SECONDS,
     NumberOverlayController,
 )
+from mivi.core.safety import SESSION_TAINT_TOOLS
 from mivi.core.session_memory import SessionMemory
 from mivi.core.state_manager import (
     PendingActionStore,
@@ -452,16 +453,42 @@ class MiviController:
         for hk_id, raw_spec, handler, is_ptt in specs:
             parsed = parse_win32_hotkey(raw_spec)
             registered_native = False
-            if os.name == "nt" and hwnd and parsed is not None:
-                mods, vk = parsed
-                try:
-                    ok = bool(ctypes.windll.user32.RegisterHotKey(hwnd, hk_id, mods | _MOD_NOREPEAT, vk))
-                    if ok:
-                        self._registered_hotkeys[hk_id] = handler
-                        registered_native = True
-                        log.info("[HOTKEY] Registered native Win32 hotkey '%s' (id=%d).", raw_spec, hk_id)
-                except Exception as exc:
-                    log.debug("[HOTKEY] RegisterHotKey failed for '%s': %s", raw_spec, exc)
+            if os.name == "nt" and parsed is not None:
+                if not hwnd:
+                    log.warning(
+                        "[HOTKEY] RegisterHotKey failed for '%s' (err=no_hwnd); falling back to keyboard",
+                        raw_spec,
+                    )
+                else:
+                    mods, vk = parsed
+                    try:
+                        ok = bool(ctypes.windll.user32.RegisterHotKey(hwnd, hk_id, mods | _MOD_NOREPEAT, vk))
+                        if ok:
+                            self._registered_hotkeys[hk_id] = handler
+                            registered_native = True
+                            log.info(
+                                "[HOTKEY] Registered native Win32 hotkey '%s' (id=%d, hwnd=%s).",
+                                raw_spec,
+                                hk_id,
+                                hwnd,
+                            )
+                        else:
+                            err_code: object = "unknown"
+                            try:
+                                err_code = int(ctypes.windll.kernel32.GetLastError())
+                            except Exception:
+                                pass
+                            log.warning(
+                                "[HOTKEY] RegisterHotKey failed for '%s' (err=%s); falling back to keyboard",
+                                raw_spec,
+                                err_code,
+                            )
+                    except Exception as exc:
+                        log.warning(
+                            "[HOTKEY] RegisterHotKey failed for '%s' (err=%s); falling back to keyboard",
+                            raw_spec,
+                            exc,
+                        )
 
             if not registered_native:
                 self._used_keyboard_fallback = True
@@ -1931,8 +1958,6 @@ class MiviController:
             log.info("[FAST] Matched local route.")
             plan = fast_plan
         else:
-            if isinstance(active_window, dict) and str(active_window.get("title") or "").strip():
-                self._memory.mark_tainted(f"window:{active_window.get('process') or 'external'}")
             plan = route_command(
                 transcript,
                 cancel_event=cancel_event,
@@ -2030,6 +2055,7 @@ class MiviController:
         displayed = []
         failures: list[str] = []
         turn_saw_untrusted = False
+        turn_tainted_session = False
         enable_voice_stop_wake = (
             _cfg.is_feature_enabled("voice_stop")
             and bool(actions)
@@ -2102,8 +2128,12 @@ class MiviController:
                 reason = str(getattr(action_result, "reason", "") or status)
                 if tool_name in UNTRUSTED_TOOLS or getattr(action_result, "untrusted", False):
                     turn_saw_untrusted = True
-                    self._memory.mark_tainted(tool_name)
-                    log.info("[TOOL] Marked turn & session tainted after '%s'", tool_name)
+                    if tool_name in SESSION_TAINT_TOOLS:
+                        turn_tainted_session = True
+                        self._memory.mark_tainted(tool_name)
+                        log.info("[TOOL] Marked turn & session tainted after '%s'", tool_name)
+                    else:
+                        log.info("[TOOL] Marked turn untrusted (session clean) after '%s'", tool_name)
                 if tool_name == "quit_assistant" and effective_ok:
                     return
                 if tool_name in {
@@ -2209,6 +2239,7 @@ class MiviController:
             tool_summary=last_status,
             untrusted=turn_saw_untrusted,
             domain=last_domain,
+            taint_session=turn_tainted_session,
         )
         silent_scroll_adj = (
             not failures
@@ -2343,13 +2374,31 @@ class MiviController:
         proc = str((active_window or {}).get("process") or "").strip().lower()
 
         if tool_name == "show_numbers":
+            fg_title = str((active_window or {}).get("title") or "").strip().replace("\n", " ")[:120]
+            bridge_connected = False
+            chrome_bridge_mod = None
+            try:
+                import mivi.tools.chrome_bridge as chrome_bridge_mod
+
+                bridge_connected = bool(chrome_bridge_mod.is_connected())
+            except Exception as exc:
+                log.debug("[OVERLAY] Failed checking chrome_bridge connection state: %s", exc)
+            trying_path = "chrome_dom" if (proc == "chrome.exe" and bridge_connected) else "uia"
+            log.info(
+                "[OVERLAY] show_numbers | fg_proc=%s fg_title='%s' bridge_connected=%s -> trying=%s",
+                proc or "unknown",
+                fg_title,
+                bridge_connected,
+                trying_path,
+            )
+
             # Prefer real DOM numbering on Chrome http(s) webpages when the bridge is connected.
             if proc == "chrome.exe":
-                try:
-                    import mivi.tools.chrome_bridge as chrome_bridge
-
-                    if chrome_bridge.is_connected():
-                        ok, dom_res = chrome_bridge.show_dom_numbers(limit=DEFAULT_OVERLAY_LIMIT)
+                if not bridge_connected or chrome_bridge_mod is None:
+                    log.info("[OVERLAY] chrome_dom skipped/failed: bridge not connected; falling back to UIA")
+                else:
+                    try:
+                        ok, dom_res = chrome_bridge_mod.show_dom_numbers(limit=DEFAULT_OVERLAY_LIMIT)
                         if ok and isinstance(dom_res, dict) and dom_res.get("ok") and int(dom_res.get("count") or 0) > 0:
                             tab_id = dom_res.get("tabId")
                             entries = self._number_overlay.set_dom_overlay(
@@ -2365,14 +2414,14 @@ class MiviController:
                             if not self._is_stale(session_id, cancel_event):
                                 self._pill.collapse_requested.emit(2400)
                             return
-                        log.info("[OVERLAY] Chrome DOM numbering unavailable (%s); falling back to UIA.", dom_res)
-                except Exception as exc:
-                    log.info("[OVERLAY] Chrome DOM numbering error (%s); falling back to UIA.", exc)
+                        log.info("[OVERLAY] chrome_dom skipped/failed: %s; falling back to UIA", dom_res)
+                    except Exception as exc:
+                        log.info("[OVERLAY] chrome_dom skipped/failed: %s; falling back to UIA", exc)
 
             import mivi.tools.uia_tools as uia_tools
 
             items = uia_tools.uia_list_elements(
-                max_depth=5,
+                max_depth=10,
                 limit=DEFAULT_OVERLAY_LIMIT,
                 hwnd=hwnd,
                 timeout_seconds=DEFAULT_WALK_TIMEOUT_SECONDS,
