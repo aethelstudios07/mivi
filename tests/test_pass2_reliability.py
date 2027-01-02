@@ -372,5 +372,49 @@ class Task5ChromeBridgeAndContentJsTests(unittest.TestCase):
         asyncio.run(scenario())
 
 
+class Task6Win32ReliabilityTests(unittest.TestCase):
+    def test_parse_win32_hotkey_codes(self) -> None:
+        import mivi.app as app_mod
+
+        self.assertEqual(app_mod.parse_win32_hotkey("f8"), (0, 0x77))
+        self.assertEqual(app_mod.parse_win32_hotkey("shift+f8"), (0x0004, 0x77))
+        self.assertEqual(app_mod.parse_win32_hotkey("ctrl+shift+m"), (0x0002 | 0x0004, 0x4D))
+        self.assertIsNone(app_mod.parse_win32_hotkey("invalid_unknown_key"))
+
+    def test_sendinput_struct_is_40_bytes_and_preserves_cf_dib_clipboard(self) -> None:
+        import ctypes
+        from unittest.mock import patch
+        import mivi.audio.dictation as dictation
+        import mivi.tools.tools as tools
+
+        expected = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+        self.assertEqual(ctypes.sizeof(tools.INPUT), expected)
+
+        with patch.object(tools, "_verify_foreground_for_input", return_value=(True, "", {"hwnd": 1, "process": "notepad.exe", "title": "Untitled"})), \
+             patch.object(tools, "get_active_window_context", return_value={"hwnd": 1, "process": "notepad.exe", "title": "Untitled"}), \
+             patch.object(tools, "clipboard_has_non_text", return_value=True), \
+             patch.object(tools, "send_unicode_text", return_value=(True, "Typed via Unicode")) as uni_send, \
+             patch.object(tools.pyperclip, "copy") as clip_copy, \
+             patch.object(tools.pyautogui, "hotkey") as hk:
+            ok, _msg = tools.type_text("hello world")
+        self.assertTrue(ok)
+        uni_send.assert_called_once_with("hello world")
+        clip_copy.assert_not_called()
+        hk.assert_not_called()
+
+        with patch.object(tools, "clipboard_has_non_text", return_value=True), \
+             patch.object(tools, "send_unicode_text", return_value=(True, "Typed via Unicode")) as uni_send2, \
+             patch.object(dictation.pyperclip, "copy") as d_clip_copy:
+            self.assertTrue(dictation._paste_preserving_clipboard("dictated words"))
+        uni_send2.assert_called_once_with("dictated words")
+        d_clip_copy.assert_not_called()
+
+    def test_main_enables_faulthandler_only_outside_tests(self) -> None:
+        main_src = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("faulthandler.enable", main_src)
+        self.assertIn("crash.log", main_src)
+        self.assertIn("MIVI_TESTING", main_src)
+
+
 if __name__ == "__main__":
     unittest.main()

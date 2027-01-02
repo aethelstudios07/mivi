@@ -1715,6 +1715,27 @@ def type_text(
         if handled is not None:
             return handled
 
+    # Preserve non-text clipboard items (images/files) by typing directly via Win32 SendInput Unicode.
+    if clipboard_has_non_text():
+        fg_ok, fg_reason, _fg_now = _verify_foreground_for_input(target_hint=target_hint)
+        if not fg_ok and target_hint:
+            focus_ok, _focus_msg = focus_window("chrome" if target_hint in {"gemini", "chatgpt", "codex"} else target_hint)
+            if focus_ok:
+                time.sleep(0.15)
+                fg_ok, fg_reason, _fg_now = _verify_foreground_for_input(target_hint=target_hint)
+        if not fg_ok:
+            log.warning("[TOOL] type_text blocked before Unicode SendInput: %s", fg_reason)
+            return False, fg_reason
+        if is_chrome or target_hint:
+            time.sleep(0.15)
+        ok_uni, uni_msg = send_unicode_text(content)
+        if ok_uni:
+            if press_enter:
+                pyautogui.press("enter")
+            preview = content if len(content) <= 28 else content[:25] + "..."
+            return True, f"Typed: {preview}"
+        return False, uni_msg
+
     try:
         prev_clip = pyperclip.paste()
     except Exception:
@@ -2495,6 +2516,79 @@ class _INPUT(ctypes.Structure):
         ("type", ctypes.c_uint32),
         ("union", _INPUT_UNION),
     ]
+
+
+INPUT = _INPUT
+_INPUT_KEYBOARD = 1
+_KEYEVENTF_KEYUP = 0x0002
+_KEYEVENTF_UNICODE = 0x0004
+_VK_RETURN = 0x0D
+_CF_DIBV5 = 17
+
+
+def clipboard_has_non_text() -> bool:
+    """Return True if the Windows clipboard holds an image (CF_DIB/CF_DIBV5) or files (CF_HDROP)."""
+    if os.name != "nt":
+        return False
+    opened = False
+    try:
+        import win32clipboard
+        import win32con
+
+        win32clipboard.OpenClipboard()
+        opened = True
+        return bool(
+            win32clipboard.IsClipboardFormatAvailable(win32con.CF_DIB)
+            or win32clipboard.IsClipboardFormatAvailable(_CF_DIBV5)
+            or win32clipboard.IsClipboardFormatAvailable(win32con.CF_HDROP)
+        )
+    except Exception:
+        return False
+    finally:
+        if opened:
+            try:
+                import win32clipboard
+
+                win32clipboard.CloseClipboard()
+            except Exception:
+                pass
+
+
+def send_unicode_text(text: str) -> tuple[bool, str]:
+    """Type text directly via Win32 SendInput KEYEVENTF_UNICODE without touching the clipboard."""
+    if os.name != "nt":
+        return False, "Unicode SendInput is only supported on Windows."
+    raw = str(text or "")
+    if not raw:
+        return True, "Nothing to type"
+    send_input = ctypes.windll.user32.SendInput
+    idx = 0
+    while idx < len(raw):
+        ch = raw[idx]
+        idx += 1
+        if ch == "\r":
+            continue
+        if ch == "\n":
+            for flags in (0, _KEYEVENTF_KEYUP):
+                inp = _INPUT()
+                inp.type = _INPUT_KEYBOARD
+                inp.union.ki = _KEYBDINPUT(wVk=_VK_RETURN, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)
+                if int(send_input(1, ctypes.byref(inp), ctypes.sizeof(inp))) == 0:
+                    return False, "SendInput blocked (possible UIPI elevation mismatch)."
+            continue
+        encoded = ch.encode("utf-16-le")
+        for off in range(0, len(encoded), 2):
+            code_unit = int.from_bytes(encoded[off : off + 2], "little")
+            for flags in (_KEYEVENTF_UNICODE, _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP):
+                inp = _INPUT()
+                inp.type = _INPUT_KEYBOARD
+                inp.union.ki = _KEYBDINPUT(wVk=0, wScan=code_unit, dwFlags=flags, time=0, dwExtraInfo=0)
+                if int(send_input(1, ctypes.byref(inp), ctypes.sizeof(inp))) == 0:
+                    from mivi.core.logger_setup import get_logger
+
+                    get_logger("tools").warning("[TOOL] send_unicode_text | SendInput returned 0 (UIPI blocked?)")
+                    return False, "SendInput blocked (possible UIPI elevation mismatch)."
+    return True, "Typed via Unicode"
 
 
 def _is_process_elevated(pid: int) -> bool | None:

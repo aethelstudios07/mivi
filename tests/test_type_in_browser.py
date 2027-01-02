@@ -81,6 +81,7 @@ class TypeInBrowserTests(unittest.TestCase):
              patch.object(chrome_bridge, "is_connected", return_value=False), \
              patch.object(uia_tools, "uia_fill_field", return_value=(False, "No match")), \
              patch.object(vision_tools, "look_and_click", return_value=(True, "Clicked")) as vis_fn, \
+             patch.object(tools, "clipboard_has_non_text", return_value=False), \
              patch.object(tools.pyperclip, "paste", side_effect=["orig", "hello gemini"]), \
              patch.object(tools.pyperclip, "copy"), \
              patch.object(tools.time, "sleep", side_effect=sleeps.append), \

@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
+from typing import Callable
 
 
 def _enable_dpi_awareness() -> None:
@@ -207,6 +208,70 @@ def release_single_instance_mutex(handle) -> None:
         pass
 
 
+_MOD_ALT = 0x0001
+_MOD_CONTROL = 0x0002
+_MOD_SHIFT = 0x0004
+_MOD_WIN = 0x0008
+_MOD_NOREPEAT = 0x4000
+
+_VK_SPECIAL: dict[str, int] = {
+    "space": 0x20,
+    "enter": 0x0D,
+    "return": 0x0D,
+    "esc": 0x1B,
+    "escape": 0x1B,
+    "tab": 0x09,
+    "backspace": 0x08,
+    "delete": 0x2E,
+    "del": 0x2E,
+    "insert": 0x2D,
+    "home": 0x24,
+    "end": 0x23,
+    "pageup": 0x21,
+    "pagedown": 0x22,
+    "left": 0x25,
+    "up": 0x26,
+    "right": 0x27,
+    "down": 0x28,
+}
+
+
+def parse_win32_hotkey(spec: str) -> tuple[int, int] | None:
+    """Parse a hotkey string (e.g. 'f8', 'shift+f8', 'ctrl+shift+m') to (MOD_*, VK_*)."""
+    raw = str(spec or "").strip().lower()
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.split("+") if p.strip()]
+    if not parts:
+        return None
+    mods = 0
+    key_tok = ""
+    for part in parts:
+        if part in {"ctrl", "control"}:
+            mods |= _MOD_CONTROL
+        elif part == "shift":
+            mods |= _MOD_SHIFT
+        elif part == "alt":
+            mods |= _MOD_ALT
+        elif part in {"win", "windows", "super", "meta"}:
+            mods |= _MOD_WIN
+        elif not key_tok:
+            key_tok = part
+        else:
+            return None
+    if not key_tok:
+        return None
+    if key_tok in _VK_SPECIAL:
+        return mods, _VK_SPECIAL[key_tok]
+    if re.fullmatch(r"f([1-9]|1[0-9]|2[0-4])", key_tok):
+        return mods, 0x6F + int(key_tok[1:])
+    if len(key_tok) == 1 and "a" <= key_tok <= "z":
+        return mods, ord(key_tok.upper())
+    if len(key_tok) == 1 and "0" <= key_tok <= "9":
+        return mods, ord(key_tok)
+    return None
+
+
 class MiviController:
     """Connects global hotkeys, audio I/O, LLM router, tools, and the notch pill UI."""
 
@@ -276,7 +341,11 @@ class MiviController:
         self._pill.reload_config_requested.connect(self.reload_config_and_macros)
         self._pill.stop_recording_requested.connect(self._stop_active_recording)
         self._pill.stop_scroll_requested.connect(self._stop_auto_scroll)
+        self._pill.hotkey_triggered.connect(self._on_win32_hotkey)
         self._pill.record_toggled.connect(self._toggle_screen_recording)
+        self._registered_hotkeys: dict[int, Callable[[], None]] = {}
+        self._hotkey_hwnd = 0
+        self._used_keyboard_fallback = False
         self._pill.set_wake_word_enabled(self._wake_enabled)
         self._pill.set_voice_provider(self._tts.provider)
         self._pill.set_live_mode_enabled(False)
@@ -357,17 +426,56 @@ class MiviController:
         log.info("Right-click pill or tray icon to Quit.")
         log.info("=" * 48)
 
+    def _on_win32_hotkey(self, hk_id: int) -> None:
+        handler = self._registered_hotkeys.get(int(hk_id))
+        if handler is not None:
+            handler()
+
     def _register_hotkeys(self) -> None:
-        try:
-            keyboard.on_press_key(PTT_HOTKEY, self._on_ptt_down, suppress=False)
-            keyboard.on_release_key(PTT_HOTKEY, self._on_ptt_up, suppress=False)
-            if _cfg.CANCEL_SLEEP_HOTKEY:
-                keyboard.add_hotkey(_cfg.CANCEL_SLEEP_HOTKEY, self._on_cancel_sleep_hotkey, suppress=False)
-            keyboard.add_hotkey(KILL_HOTKEY, self._on_kill_hotkey, suppress=False)
-        except Exception as exc:
-            log.error("[ERROR] Failed to register global hotkeys: %s", exc)
-            self._pill.state_changed.emit("error", "", f"Hotkey error: {exc}")
-            self._pill.collapse_requested.emit(4000)
+        specs: list[tuple[int, str, Callable[[], None], bool]] = [
+            (1, PTT_HOTKEY, lambda: self._on_ptt_down(None), True),
+        ]
+        if _cfg.CANCEL_SLEEP_HOTKEY:
+            specs.append((2, _cfg.CANCEL_SLEEP_HOTKEY, self._on_cancel_sleep_hotkey, False))
+        specs.append((3, KILL_HOTKEY, self._on_kill_hotkey, False))
+
+        hwnd = 0
+        if os.name == "nt":
+            try:
+                hwnd = int(self._pill.winId())
+            except Exception:
+                hwnd = 0
+        self._hotkey_hwnd = hwnd
+        self._registered_hotkeys.clear()
+        self._used_keyboard_fallback = False
+
+        for hk_id, raw_spec, handler, is_ptt in specs:
+            parsed = parse_win32_hotkey(raw_spec)
+            registered_native = False
+            if os.name == "nt" and hwnd and parsed is not None:
+                mods, vk = parsed
+                try:
+                    ok = bool(ctypes.windll.user32.RegisterHotKey(hwnd, hk_id, mods | _MOD_NOREPEAT, vk))
+                    if ok:
+                        self._registered_hotkeys[hk_id] = handler
+                        registered_native = True
+                        log.info("[HOTKEY] Registered native Win32 hotkey '%s' (id=%d).", raw_spec, hk_id)
+                except Exception as exc:
+                    log.debug("[HOTKEY] RegisterHotKey failed for '%s': %s", raw_spec, exc)
+
+            if not registered_native:
+                self._used_keyboard_fallback = True
+                try:
+                    if is_ptt:
+                        keyboard.on_press_key(raw_spec, self._on_ptt_down, suppress=False)
+                        keyboard.on_release_key(raw_spec, self._on_ptt_up, suppress=False)
+                    else:
+                        keyboard.add_hotkey(raw_spec, handler, suppress=False)
+                    log.info("[HOTKEY] Registered fallback keyboard hook for '%s'.", raw_spec)
+                except Exception as exc:
+                    log.error("[ERROR] Failed to register global hotkey '%s': %s", raw_spec, exc)
+                    self._pill.state_changed.emit("error", "", f"Hotkey error: {exc}")
+                    self._pill.collapse_requested.emit(4000)
 
     def _cleanup_hooks(self) -> None:
         with self._lock:
@@ -405,10 +513,19 @@ class MiviController:
             pass
         cancel_all_timers()
         set_failover_callback(None)
-        try:
-            keyboard.unhook_all()
-        except Exception:
-            pass
+        if os.name == "nt" and self._hotkey_hwnd and self._registered_hotkeys:
+            for hk_id in list(self._registered_hotkeys):
+                try:
+                    ctypes.windll.user32.UnregisterHotKey(self._hotkey_hwnd, hk_id)
+                except Exception:
+                    pass
+            self._registered_hotkeys.clear()
+        if self._used_keyboard_fallback:
+            try:
+                keyboard.unhook_all()
+            except Exception:
+                pass
+            self._used_keyboard_fallback = False
         self._recorder.cancel()
         self._tts.stop()
         shutdown_edge_tts_loop()

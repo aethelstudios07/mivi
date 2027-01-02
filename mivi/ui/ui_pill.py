@@ -638,6 +638,7 @@ class MiviPill(QWidget):
     dictating_indicator_requested = pyqtSignal(bool)
     auto_scroll_indicator_requested = pyqtSignal(bool, str, int, bool)
     stop_scroll_requested = pyqtSignal()
+    hotkey_triggered = pyqtSignal(int)
     stop_recording_requested = pyqtSignal()
     record_toggled = pyqtSignal()
 
@@ -2354,3 +2355,17 @@ class MiviPill(QWidget):
                 painter.drawPath(lid)
 
         painter.restore()
+
+    def nativeEvent(self, eventType, message):  # noqa: N802
+        if sys.platform == "win32" and eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == 0x0312:  # WM_HOTKEY
+                    self.hotkey_triggered.emit(int(msg.wParam))
+                    return True, 0
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)

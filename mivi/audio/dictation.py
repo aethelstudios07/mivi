@@ -48,6 +48,16 @@ def classify_dictation_utterance(text: str) -> tuple[str, str]:
 
 
 def _paste_preserving_clipboard(text: str) -> bool:
+    import mivi.tools.tools as _tools
+
+    # Never overwrite images/files on the clipboard; use SendInput Unicode directly.
+    if _tools.clipboard_has_non_text():
+        ok_uni, _msg = _tools.send_unicode_text(text)
+        if ok_uni:
+            return True
+        log.warning("[DICTATION] Aborted clipboard overwrite because non-text data is present.")
+        return False
+
     try:
         prev_clip = pyperclip.paste()
     except Exception:
