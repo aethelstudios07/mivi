@@ -14,7 +14,9 @@ import os
 import re
 import secrets
 import threading
+import time
 import uuid
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -187,6 +189,15 @@ def verify_client_proof(secret: str, server_nonce: str, client_nonce: str, proof
     return hmac.compare_digest(expected, str(proof).strip().lower())
 
 
+@dataclass
+class _BridgeConn:
+    conn_id: int
+    ws: Any
+    last_active_at: float = field(default_factory=time.monotonic)
+    pending: dict[str, asyncio.Future[Any]] = field(default_factory=dict)
+    tab_titles: list[str] = field(default_factory=list)
+
+
 class ChromeBridgeServer:
     """Thread-safe background asyncio WebSocket server talking to chrome_extension/."""
 
@@ -206,9 +217,43 @@ class ChromeBridgeServer:
         self._client = None
         self._client_conn_id = 0
         self._next_conn_id = 0
+        self._clients: dict[int, _BridgeConn] = {}
         self._pending: dict[str, asyncio.Future[Any]] = {}
         self._lock = threading.Lock()
         self._last_error = ""
+
+    def connection_count(self) -> int:
+        with self._lock:
+            return len(self._clients) if self._clients else (1 if self._client is not None else 0)
+
+    def _select_connection(self, target_title: str = "") -> _BridgeConn | None:
+        title_hint = str(target_title or "").strip().lower()
+        if not title_hint:
+            try:
+                import mivi.tools.tools as _tools
+
+                ctx = _tools.get_active_window_context()
+                if str(ctx.get("process") or "").strip().lower() == "chrome.exe":
+                    title_hint = str(ctx.get("title") or "").strip().lower()
+            except Exception:
+                title_hint = ""
+        with self._lock:
+            if self._clients:
+                conns = list(self._clients.values())
+                if len(conns) == 1:
+                    return conns[0]
+                if title_hint:
+                    for conn in sorted(conns, key=lambda c: c.last_active_at, reverse=True):
+                        if any(t and t in title_hint for t in conn.tab_titles):
+                            return conn
+                return max(conns, key=lambda c: c.last_active_at)
+            if self._client is not None:
+                return _BridgeConn(
+                    conn_id=self._client_conn_id,
+                    ws=self._client,
+                    pending=self._pending,
+                )
+            return None
 
     @property
     def host(self) -> str:
@@ -227,8 +272,7 @@ class ChromeBridgeServer:
 
     def is_connected(self) -> bool:
         with self._lock:
-            client = self._client
-        return client is not None
+            return bool(self._clients) or self._client is not None
 
     def start(self, port: int | None = None) -> bool:
         if self.is_running():
@@ -257,7 +301,14 @@ class ChromeBridgeServer:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.5)
         with self._lock:
+            for conn in list(self._clients.values()):
+                for req_id, fut in list(conn.pending.items()):
+                    if not fut.done():
+                        fut.set_exception(RuntimeError("Chrome extension stopped."))
+                    conn.pending.pop(req_id, None)
+            self._clients.clear()
             self._client = None
+            self._client_conn_id = 0
             self._pending.clear()
         self._thread = None
 
@@ -302,20 +353,32 @@ class ChromeBridgeServer:
             self._started.set()
 
     def _release_client(self, ws, conn_id: int) -> None:
-        """Clear active socket only if it still owns the active connection slot."""
+        """Remove disconnected socket from pool and fail only its pending futures immediately."""
+        released = False
         with self._lock:
+            conn = self._clients.get(conn_id)
+            if conn is not None and conn.ws is ws:
+                self._clients.pop(conn_id, None)
+                for req_id, fut in list(conn.pending.items()):
+                    if not fut.done():
+                        fut.set_exception(RuntimeError("Chrome extension disconnected."))
+                    conn.pending.pop(req_id, None)
+                released = True
             if self._client is ws and self._client_conn_id == conn_id:
-                self._client = None
-                self._client_conn_id = 0
                 for req_id, fut in list(self._pending.items()):
                     if not fut.done():
                         fut.set_exception(RuntimeError("Chrome extension disconnected."))
                     self._pending.pop(req_id, None)
+                if self._clients:
+                    newest = max(self._clients.values(), key=lambda c: c.last_active_at)
+                    self._client = newest.ws
+                    self._client_conn_id = newest.conn_id
+                else:
+                    self._client = None
+                    self._client_conn_id = 0
                 released = True
-            else:
-                released = False
         if released:
-            log.info("[TOOL] Chrome extension disconnected.")
+            log.info("[TOOL] Chrome extension disconnected (conn=%d).", conn_id)
 
     async def _authenticate_client(self, ws) -> bool:
         """Perform mutual HMAC-SHA256 challenge-response handshake before accepting RPCs."""
@@ -356,15 +419,11 @@ class ChromeBridgeServer:
         with self._lock:
             self._next_conn_id += 1
             conn_id = self._next_conn_id
-            old_client = self._client
+            conn = _BridgeConn(conn_id=conn_id, ws=ws, last_active_at=time.monotonic())
+            self._clients[conn_id] = conn
             self._client = ws
             self._client_conn_id = conn_id
-        if old_client is not None and old_client is not ws:
-            try:
-                await old_client.close(code=1000, reason="Replaced by newer connection")
-            except Exception:
-                pass
-        log.info("[TOOL] Chrome extension authenticated and connected (conn=%d).", conn_id)
+        log.info("[TOOL] Chrome extension authenticated and connected (conn=%d, total=%d).", conn_id, self.connection_count())
         try:
             async for raw in ws:
                 try:
@@ -373,6 +432,8 @@ class ChromeBridgeServer:
                     continue
                 if not isinstance(msg, dict):
                     continue
+                with self._lock:
+                    conn.last_active_at = time.monotonic()
                 msg_type = msg.get("type")
                 if msg_type == "ping":
                     try:
@@ -386,21 +447,28 @@ class ChromeBridgeServer:
                 if req_id is None:
                     continue
                 with self._lock:
-                    fut = self._pending.pop(str(req_id), None)
+                    fut = conn.pending.pop(str(req_id), None)
+                    if fut is None:
+                        fut = self._pending.pop(str(req_id), None)
                 if fut is not None and not fut.done():
                     if msg.get("ok"):
-                        fut.set_result(msg.get("result"))
+                        res_val = msg.get("result")
+                        if isinstance(res_val, list) and res_val and isinstance(res_val[0], dict) and "url" in res_val[0]:
+                            titles = [str(t.get("title") or "").strip().lower() for t in res_val if str(t.get("title") or "").strip()]
+                            with self._lock:
+                                conn.tab_titles = titles
+                        fut.set_result(res_val)
                     else:
                         fut.set_exception(RuntimeError(str(msg.get("error") or "Bridge error")))
         finally:
             self._release_client(ws, conn_id)
 
     async def _send_rpc(self, method: str, params: dict[str, Any], timeout: float) -> Any:
-        with self._lock:
-            ws = self._client
-            conn_id = self._client_conn_id
-        if ws is None:
+        conn = self._select_connection()
+        if conn is None or conn.ws is None:
             raise RuntimeError("Chrome extension bridge is not connected.")
+        ws = conn.ws
+        conn_id = conn.conn_id
         ws_state = getattr(ws, "state", None)
         ws_state_name = getattr(ws_state, "name", "")
         if ws_state_name and ws_state_name.upper() != "OPEN":
@@ -409,8 +477,12 @@ class ChromeBridgeServer:
         req_id = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Any] = loop.create_future()
+        t0 = time.monotonic()
         with self._lock:
-            self._pending[req_id] = fut
+            conn.pending[req_id] = fut
+            if conn.pending is not self._pending:
+                self._pending[req_id] = fut
+        ok_rpc = False
         try:
             try:
                 await ws.send(json.dumps({"id": req_id, "method": method, "params": params}))
@@ -423,7 +495,9 @@ class ChromeBridgeServer:
                 )
                 self._release_client(ws, conn_id)
                 raise
-            return await asyncio.wait_for(fut, timeout=timeout)
+            result = await asyncio.wait_for(fut, timeout=timeout)
+            ok_rpc = not (isinstance(result, dict) and result.get("ok") is False)
+            return result
         except asyncio.TimeoutError:
             log.warning(
                 "[TOOL] Chrome bridge RPC timeout | method=%s id=%s timeout=%.1fs conn=%d",
@@ -443,8 +517,18 @@ class ChromeBridgeServer:
             )
             raise
         finally:
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
             with self._lock:
+                conn.pending.pop(req_id, None)
                 self._pending.pop(req_id, None)
+            log.info(
+                "[BRIDGE] rpc method=%s id=%s conn=%d elapsed_ms=%d ok=%s",
+                method,
+                req_id[:8],
+                conn_id,
+                elapsed_ms,
+                ok_rpc,
+            )
 
     def call(
         self,

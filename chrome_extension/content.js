@@ -1,10 +1,40 @@
 "use strict";
 
 (() => {
-  if (window.__miviBridgeInstalled) {
+  if (window.__miviContentLoaded) {
     return;
   }
-  window.__miviBridgeInstalled = true;
+  window.__miviContentLoaded = true;
+
+  function querySelectorAllDeep(root, selector, _visited, _depth) {
+    const out = [];
+    if (!root || !selector) return out;
+    const visited = _visited || new Set();
+    const depth = _depth || 0;
+    if (depth > 12 || visited.has(root)) return out;
+    visited.add(root);
+    try {
+      if (root.querySelectorAll) {
+        const direct = root.querySelectorAll(selector);
+        for (let i = 0; i < direct.length; i += 1) {
+          out.push(direct[i]);
+        }
+        const all = root.querySelectorAll("*");
+        for (let i = 0; i < all.length; i += 1) {
+          const el = all[i];
+          if (el && el.shadowRoot) {
+            const nested = querySelectorAllDeep(el.shadowRoot, selector, visited, depth + 1);
+            for (let j = 0; j < nested.length; j += 1) {
+              out.push(nested[j]);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore closed/inaccessible DOM roots.
+    }
+    return out;
+  }
 
   function isVisible(el) {
     if (!el) return false;
@@ -83,7 +113,7 @@
     }
 
     for (const sel of prioritySelectors) {
-      const matches = Array.from(document.querySelectorAll(sel)).filter(
+      const matches = querySelectorAllDeep(document, sel).filter(
         (el) => isVisible(el) && !el.disabled && !el.readOnly && !isSensitiveInput(el)
       );
       if (matches.length > 0) {
@@ -92,10 +122,9 @@
     }
 
     // Fallback: score all visible editable inputs, preferring large bottom-anchored composers.
-    const generic = Array.from(
-      document.querySelectorAll(
-        '[contenteditable="true"][role="textbox"], textarea, [contenteditable="true"], input[type="text"], input[type="search"], input:not([type])'
-      )
+    const generic = querySelectorAllDeep(
+      document,
+      '[contenteditable="true"][role="textbox"], textarea, [contenteditable="true"], input[type="text"], input[type="search"], input:not([type])'
     ).filter((el) => isVisible(el) && !el.disabled && !el.readOnly && !isSensitiveInput(el));
 
     if (!generic.length) {
@@ -320,7 +349,7 @@
     ];
 
     const byKey = new Map();
-    const cards = Array.from(document.querySelectorAll(cardSelector));
+    const cards = querySelectorAllDeep(document, cardSelector);
     for (const card of cards) {
       if (
         card.closest(
@@ -848,7 +877,7 @@
     const maxItems = Math.max(1, Math.min(80, Number(limit || 40)));
     const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
     const vh = window.innerHeight || document.documentElement.clientHeight || 720;
-    const nodes = Array.from(document.querySelectorAll(NUMBER_SELECTOR));
+    const nodes = querySelectorAllDeep(document, NUMBER_SELECTOR);
     const candidates = [];
 
     for (const el of nodes) {

@@ -251,5 +251,126 @@ class Task4ReliableTtsPlaybackTests(unittest.TestCase):
         self.assertTrue(loaded_args[0][0].endswith(".mp3"))
 
 
+class Task5ChromeBridgeAndContentJsTests(unittest.TestCase):
+    def test_manifest_and_content_js_guards_and_shadow_dom_helper(self) -> None:
+        import json
+
+        manifest = json.loads((ROOT / "chrome_extension" / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest.get("minimum_chrome_version"), "116")
+
+        content_src = (ROOT / "chrome_extension" / "content.js").read_text(encoding="utf-8")
+        self.assertIn("window.__miviContentLoaded", content_src)
+        self.assertIn("function querySelectorAllDeep(", content_src)
+        self.assertIn(".shadowRoot", content_src)
+
+        bg_src = (ROOT / "chrome_extension" / "background.js").read_text(encoding="utf-8")
+        self.assertIn("HEARTBEAT_MS = 20000", bg_src)
+        self.assertIn('type: "ping"', bg_src)
+        self.assertIn("chrome.alarms", bg_src)
+
+    def test_bridge_multi_profile_pool_routing_ping_pong_and_fast_fail_disconnect(self) -> None:
+        import asyncio
+        import json
+        import tempfile
+        from unittest.mock import patch
+        import mivi.tools.chrome_bridge as chrome_bridge
+
+        valid_origin = "chrome-extension://" + "a" * 32
+
+        class _PoolWs:
+            def __init__(self, label: str):
+                self.label = label
+                self.sent: list[dict] = []
+                self.incoming: asyncio.Queue = asyncio.Queue()
+                self.closed_code = None
+                self.state = type("S", (), {"name": "OPEN"})()
+                self.request = type("Req", (), {"headers": {"Origin": valid_origin}})()
+
+            async def send(self, data: str):
+                msg = json.loads(data)
+                self.sent.append(msg)
+                # Auto-respond to RPCs when authenticated.
+                if "method" in msg and msg["method"] == "list_tabs":
+                    await self.incoming.put(json.dumps({
+                        "id": msg["id"],
+                        "ok": True,
+                        "result": [{"id": 1, "active": True, "title": f"{self.label} Tab", "url": "https://example.com"}],
+                    }))
+
+            async def recv(self):
+                return await self.incoming.get()
+
+            async def close(self, code=1000, reason=""):
+                self.closed_code = code
+                self.state = type("S", (), {"name": "CLOSED"})()
+                await self.incoming.put(None)
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                item = await self.incoming.get()
+                if item is None:
+                    raise StopAsyncIteration
+                return item
+
+        async def scenario():
+            with tempfile.TemporaryDirectory() as tmp:
+                sp = Path(tmp) / "bridge_secret.bin"
+                with patch("win32crypt.CryptProtectData", side_effect=lambda d, *_: b"DPAPI:" + d), \
+                     patch("win32crypt.CryptUnprotectData", side_effect=lambda b, *_: ("desc", b[6:])):
+                    secret = chrome_bridge.load_or_create_bridge_secret(sp)
+                    srv = chrome_bridge.ChromeBridgeServer(secret_path=sp)
+
+                    ws1 = _PoolWs("Work")
+                    ws2 = _PoolWs("Personal")
+
+                    t1 = asyncio.create_task(srv._handle_client(ws1))
+                    await asyncio.sleep(0.02)
+                    p1 = chrome_bridge.compute_client_proof(secret, ws1.sent[0]["server_nonce"], "c1")
+                    await ws1.incoming.put(json.dumps({"type": "auth_response", "client_nonce": "c1", "client_proof": p1}))
+                    await asyncio.sleep(0.02)
+
+                    t2 = asyncio.create_task(srv._handle_client(ws2))
+                    await asyncio.sleep(0.02)
+                    p2 = chrome_bridge.compute_client_proof(secret, ws2.sent[0]["server_nonce"], "c2")
+                    await ws2.incoming.put(json.dumps({"type": "auth_response", "client_nonce": "c2", "client_proof": p2}))
+                    await asyncio.sleep(0.02)
+
+                    # BOTH connections stay alive simultaneously (no overwrite/disconnect).
+                    self.assertIsNone(ws1.closed_code)
+                    self.assertIsNone(ws2.closed_code)
+                    self.assertEqual(srv.connection_count(), 2)
+
+                    # Ping/pong works on ws1.
+                    await ws1.incoming.put(json.dumps({"type": "ping"}))
+                    await asyncio.sleep(0.02)
+                    self.assertIn({"type": "pong"}, ws1.sent)
+
+                    # Populate cached titles and verify routing by foreground Chrome title.
+                    srv._clients[1].tab_titles = ["work dashboard"]
+                    srv._clients[2].tab_titles = ["personal youtube"]
+                    with patch("mivi.tools.tools.get_active_window_context", return_value={"process": "chrome.exe", "title": "Work Dashboard - Google Chrome"}):
+                        chosen = srv._select_connection()
+                    self.assertIs(chosen.ws, ws1)
+                    with patch("mivi.tools.tools.get_active_window_context", return_value={"process": "chrome.exe", "title": "Personal YouTube - Google Chrome"}):
+                        chosen2 = srv._select_connection()
+                    self.assertIs(chosen2.ws, ws2)
+
+                    # Disconnect ws1 fails its pending future immediately without dropping ws2.
+                    fut = asyncio.get_running_loop().create_future()
+                    srv._clients[1].pending["req-drop"] = fut
+                    await ws1.close()
+                    await t1
+                    self.assertTrue(fut.done())
+                    with self.assertRaises(RuntimeError):
+                        fut.result()
+                    self.assertEqual(srv.connection_count(), 1)
+                    await ws2.close()
+                    await t2
+
+        asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     unittest.main()

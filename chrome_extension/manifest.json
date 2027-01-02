@@ -1,5 +1,6 @@
 {
   "manifest_version": 3,
+  "minimum_chrome_version": "116",
   "name": "Mivi Chrome Bridge",
   "version": "1.0.0",
   "description": "Lightweight local WebSocket bridge allowing Mivi to control tabs in your daily Chrome profile.",
